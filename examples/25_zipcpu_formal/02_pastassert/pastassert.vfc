@@ -1,0 +1,11 @@
+contract ZipCpuPastAssert for pastassert {
+    clock posedge i_clk;
+
+    invariant counter_bounded: counter < 16'b0000000000010110;
+    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
+    invariant start_loads_max: prev(i_start_signal && counter == 16'b0000000000000000) => counter == 16'b0000000000010101;
+    invariant countdown_step: prev(counter != 16'b0000000000000000) => counter == prev(counter) - 16'b0000000000000001;
+
+    cover active_busy: o_busy;
+    cover complete_cycle: fell(o_busy);
+}

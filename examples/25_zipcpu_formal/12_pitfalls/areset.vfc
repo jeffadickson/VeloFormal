@@ -1,0 +1,11 @@
+contract ZipCpuAreset for areset {
+    clock posedge i_clk;
+
+    invariant async_reset_forces_high: !i_areset_n => o_reset && sync_fifo == 2'b11;
+    invariant valid_sync_states: sync_fifo != 2'b01;
+    invariant released_implies_zero_fifo: !o_reset => sync_fifo == 2'b00;
+    invariant msb_holds_reset: sync_fifo[1] => o_reset;
+    invariant sync_release_shifts: i_areset_n && prev(i_areset_n) => o_reset == prev(sync_fifo[1]) && sync_fifo[1] == prev(sync_fifo[0]) && !sync_fifo[0];
+
+    cover releases_reset: !o_reset;
+}

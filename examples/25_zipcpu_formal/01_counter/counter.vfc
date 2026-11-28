@@ -1,0 +1,12 @@
+contract ZipCpuCounter for counter {
+    clock posedge i_clk;
+
+    invariant counter_bounded: counter < 16'b0000000000010110;
+    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
+    invariant start_loads_max: prev(i_start_signal && !o_busy) => counter == 16'b0000000000010101 && o_busy;
+    invariant countdown_step: prev(o_busy) => counter == prev(counter) - 16'b0000000000000001;
+    invariant idle_holds_zero: prev(!i_start_signal && !o_busy) => counter == 16'b0000000000000000 && !o_busy;
+
+    cover becomes_busy: o_busy;
+    cover finishes_countdown: fell(o_busy);
+}

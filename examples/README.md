@@ -1,8 +1,8 @@
 # VeloFormal Examples
 
-Twenty-two self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0 Contract DSL vs traditional SVA, industry-standard formats, and reusable `vip/` QFL checkers.
+Twenty-five self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0 Contract DSL vs traditional SVA, ZipCPU's formal verification corpus, industry-standard formats, and reusable `vip/` QFL checkers.
 
-All examples are executed continuously in CI via [`examples_suite.rs`](../crates/vf-cli/tests/examples_suite.rs), [`dsl_and_standards.rs`](../crates/vf-cli/tests/dsl_and_standards.rs), [`flagship_tracks.rs`](../crates/vf-cli/tests/flagship_tracks.rs), [`questa_deep_gaps.rs`](../crates/vf-cli/tests/questa_deep_gaps.rs), and [`agentic_formal.rs`](../crates/vf-cli/tests/agentic_formal.rs).
+All examples are executed continuously in CI via [`examples_suite.rs`](../crates/vf-cli/tests/examples_suite.rs), [`dsl_and_standards.rs`](../crates/vf-cli/tests/dsl_and_standards.rs), [`flagship_tracks.rs`](../crates/vf-cli/tests/flagship_tracks.rs), [`questa_deep_gaps.rs`](../crates/vf-cli/tests/questa_deep_gaps.rs), [`agentic_formal.rs`](../crates/vf-cli/tests/agentic_formal.rs), [`silicon_gauntlet.rs`](../crates/vf-cli/tests/silicon_gauntlet.rs), [`v1_platform_suite.rs`](../crates/vf-cli/tests/v1_platform_suite.rs), and [`zipcpu_formal.rs`](../crates/vf-cli/tests/zipcpu_formal.rs).
 
 | # | Example | Feature / App | Expected Result |
 |---|---------|---------------|-----------------|
@@ -28,6 +28,9 @@ All examples are executed continuously in CI via [`examples_suite.rs`](../crates
 | 20 | [`20_riscv_rv32i_formal`](20_riscv_rv32i_formal/) | Real 2-stage pipelined RV32I RISC-V Core verified via `.vfc` ISA contract + X-Check | `PROVED`, `X-FREE`, `REACHED` |
 | 21 | [`21_questa_parity`](21_questa_parity/) | ISO 26262 `fault` (TMR/Parity), UPF `powercheck`, SLEC LPGC, APB3 `regcheck`, `deadend`, AutoCheck FSM livelock/unreachable/shift | `SAFE/MASKED`, `DETECTED`, `PASS`, `EQUIVALENT`, `DEAD-END` |
 | 22 | [`22_dsl_vs_sva_showcase`](22_dsl_vs_sva_showcase/) | 3-Tier Side-by-Side `.vfc` DSL vs Traditional SVA (`handshake_pipe` → `packet_fifo` → `secure_crypto_engine`) | All 3 tiers `PROVED`, `NON-VACUOUS`, `X-FREE`, `SECURE` |
+| 23 | [`23_silicon_gauntlet`](23_silicon_gauntlet/) | OpenTitan-style SV packages, 2D packed arrays, `interface`/`modport`, streaming & `case inside` | `PROVED`, `NON-VACUOUS`, `AutoCheck SAFE` |
+| 24 | [`24_hierarchical_compose`](24_hierarchical_compose/) | Automated Assume-Guarantee blackbox composition (`compose`) & traceable `vplan.json` | Clean `PROVED` & bad-caller `FAILED` |
+| 25 | [`25_zipcpu_formal`](25_zipcpu_formal/) | ZipCPU Formal Verification Corpus (12 iconic courseware & blog examples: native `.sby`/Verilog + `.vfc` DSL + `audit` + `compose`) | All 12 verified (`PROVED`, `NON-VACUOUS`, `AUDIT TRUSTWORTHY`, pitfalls caught) |
 
 ## Commands
 
@@ -111,6 +114,16 @@ veloformal tcl examples/19_industry_standards/questa_signoff.do --format sarif -
 
 # 20: Real 2-Stage Pipelined RV32I RISC-V Core Formal ISA Verification + X-Check
 veloformal contract examples/20_riscv_rv32i_formal/rv32i_core.sv --spec examples/20_riscv_rv32i_formal/rv32i_isa.vfc --report rv32i_signoff.html
+
+# 25: ZipCPU Formal Verification Corpus (native .sby/Verilog + VeloFormal .vfc DSL + Trust Audit + Compose)
+veloformal contract examples/25_zipcpu_formal/01_counter/counter_fixed.v --spec examples/25_zipcpu_formal/01_counter/counter.vfc --depth 25 --vacuity
+veloformal contract examples/25_zipcpu_formal/06_reqarb/reqarb.v --no-formal --spec examples/25_zipcpu_formal/06_reqarb/reqarb.vfc --vacuity
+veloformal prove examples/25_zipcpu_formal/11_sfifo/sfifo.v
+veloformal contract examples/25_zipcpu_formal/11_sfifo/sfifo.v -G LGFLEN=2 --no-formal --spec examples/25_zipcpu_formal/11_sfifo/sfifo.vfc --engine pdr --vacuity
+veloformal audit examples/25_zipcpu_formal/12_pitfalls/contradiction.v
+veloformal compose examples/25_zipcpu_formal/12_pitfalls/skynet.v --top cyberdyne_systems --no-formal \
+    --spec examples/25_zipcpu_formal/12_pitfalls/cyberdyne.vfc \
+    --sub determine_fate_of_humanity=examples/25_zipcpu_formal/12_pitfalls/skynet.v:skynet:examples/25_zipcpu_formal/12_pitfalls/skynet.vfc
 
 # Scalability & Sign-Off Coverage (Portfolio, Case-Splitting, COI Cache, Proof Core, Mutation Testing)
 veloformal prove tests/verilog/pdr_non_inductive.sv --engine portfolio --cache-dir .vf-cache

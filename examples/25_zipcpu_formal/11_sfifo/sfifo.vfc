@@ -1,0 +1,13 @@
+contract ZipCpuSfifo for sfifo {
+    clock posedge i_clk;
+
+    invariant not_full_and_empty: !(o_full && o_empty);
+    invariant fill_bounded: unsigned(o_fill) <= 4;
+    invariant full_matches_fill: o_full == (unsigned(o_fill) == 4);
+    invariant empty_matches_fill: o_empty == (unsigned(o_fill) == 0);
+
+    cover reaches_full: o_full;
+    cover simultaneous_rw: i_wr && i_rd && !o_full && !o_empty;
+
+    use fifo_scoreboard(i_wr, i_data, i_rd, o_data, o_full, o_empty, 4);
+}

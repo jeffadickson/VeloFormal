@@ -138,10 +138,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
             }
             match sec_lower.as_str() {
                 "options" => {
-                    for raw in lines {
-                        let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
-                            continue;
-                        };
+                    for line in filter_section_lines(lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         match parts.as_slice() {
                             ["mode", "bmc"] => mode = SbyMode::Bmc,
@@ -170,16 +167,15 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "engines" => {
-                    for raw in lines {
-                        let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
-                            continue;
-                        };
+                    for line in filter_section_lines(lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         if parts.is_empty() {
                             continue;
                         }
                         if parts[0] == "abc" && parts.get(1).copied() == Some("pdr") {
-                            engines.push(SbyEngine::AbcPdr);
+                            if !engines.contains(&SbyEngine::AbcPdr) {
+                                engines.push(SbyEngine::AbcPdr);
+                            }
                         } else if parts[0] == "smtbmc" || parts[0] == "btor" {
                             let mut solver = "z3".to_string();
                             for &tok in &parts[1..] {
@@ -187,15 +183,15 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                                     solver = tok.to_string();
                                 }
                             }
-                            engines.push(SbyEngine::SmtBmc { solver });
+                            let eng = SbyEngine::SmtBmc { solver };
+                            if !engines.contains(&eng) {
+                                engines.push(eng);
+                            }
                         }
                     }
                 }
                 "script" => {
-                    for raw in lines {
-                        let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
-                            continue;
-                        };
+                    for line in filter_section_lines(lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         if parts.is_empty() {
                             continue;
@@ -207,15 +203,25 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                                     if parts[i] == "-top" && i + 1 < parts.len() {
                                         top = Some(parts[i + 1].to_string());
                                         i += 2;
+                                    } else if parts[i] == "-chparam" && i + 2 < parts.len() {
+                                        params.push(format!("{}={}", parts[i + 1], parts[i + 2]));
+                                        i += 3;
                                     } else {
                                         i += 1;
                                     }
                                 }
                             }
                             "read" | "read_verilog" => {
-                                for &tok in &parts[1..] {
-                                    if let Some(def) = tok.strip_prefix("-D") {
+                                let mut i = 1;
+                                while i < parts.len() {
+                                    if parts[i] == "-define" && i + 1 < parts.len() {
+                                        defines.push(parts[i + 1].to_string());
+                                        i += 2;
+                                    } else if let Some(def) = parts[i].strip_prefix("-D") {
                                         defines.push(def.to_string());
+                                        i += 1;
+                                    } else {
+                                        i += 1;
                                     }
                                 }
                             }
@@ -242,10 +248,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "files" => {
-                    for raw in lines {
-                        let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
-                            continue;
-                        };
+                    for line in filter_section_lines(lines, &tags) {
                         let candidate = PathBuf::from(line);
                         let resolved = if candidate.is_absolute() {
                             candidate
@@ -573,31 +576,58 @@ fn strip_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or("").trim()
 }
 
-fn match_tag_line<'a>(line: &'a str, tags: &HashSet<String>) -> Option<&'a str> {
-    if line.is_empty() {
-        return None;
-    }
-    // Check for `tag1 tag2: body` or `~tag: body` conditional prefix (note: avoid colon inside paths like C:\)
-    if let Some((prefix, rest)) = line.split_once(':') {
-        let p = prefix.trim();
-        let valid_prefix = !p.is_empty()
-            && !p.contains('/')
-            && !p.contains('\\')
-            && p.split_whitespace()
-                .all(|t| t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '~' || c == '-'));
-        // Only treat as tag prefix when tasks/tags exist or prefix starts with `~` or matches a known tag.
-        if valid_prefix && (!tags.is_empty() || p.starts_with('~')) {
-            let matched = p.split_whitespace().any(|tok| {
-                if let Some(neg_tok) = tok.strip_prefix('~') {
-                    !tags.contains(neg_tok)
-                } else {
-                    tags.contains(tok)
+fn tags_match_prefix(prefix: &str, tags: &HashSet<String>) -> bool {
+    prefix.split_whitespace().any(|tok| {
+        if let Some(neg_tok) = tok.strip_prefix('~') {
+            !tags.contains(neg_tok)
+        } else {
+            tags.contains(tok)
+        }
+    })
+}
+
+fn is_valid_tag_prefix(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains('/')
+        && !p.contains('\\')
+        && p.split_whitespace()
+            .all(|t| t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '~' || c == '-'))
+}
+
+/// Filter lines in an `.sby` section, supporting both single-line `tag: body`
+/// prefixes and multi-line `tag:` ... `--` blocks (SymbiYosys syntax).
+fn filter_section_lines<'a>(lines: &'a [String], tags: &HashSet<String>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut block_active: Option<bool> = None;
+
+    for raw in lines {
+        let line = strip_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if line == "--" {
+            block_active = None;
+            continue;
+        }
+        if let Some((prefix, rest)) = line.split_once(':') {
+            let p = prefix.trim();
+            let r = rest.trim();
+            if is_valid_tag_prefix(p) && (!tags.is_empty() || p.starts_with('~')) {
+                let matched = tags_match_prefix(p, tags);
+                if r.is_empty() {
+                    // Start of multi-line tag block (`tag:` ... `--`)
+                    block_active = Some(matched);
+                } else if matched && block_active.unwrap_or(true) {
+                    out.push(r);
                 }
-            });
-            return if matched { Some(rest.trim()) } else { None };
+                continue;
+            }
+        }
+        if block_active.unwrap_or(true) {
+            out.push(line);
         }
     }
-    Some(line)
+    out
 }
 
 fn parse_chformal(args: &[&str]) -> Option<ScriptPass> {

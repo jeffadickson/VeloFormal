@@ -1,0 +1,10 @@
+contract ZipCpuLfsrEquiv for lfsr_equiv {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    invariant hold_when_ce_low: prev(!i_ce) => stable(fib.sreg) && stable(gal.sreg);
+    invariant outputs_equivalent: !o_bit;
+
+    cover active_output_high: i_ce && fib_bit;
+    cover active_output_low: i_ce && !fib_bit;
+}

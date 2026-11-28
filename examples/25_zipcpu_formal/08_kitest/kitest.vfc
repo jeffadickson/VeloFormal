@@ -1,0 +1,10 @@
+contract ZipCpuKiTest for kitest {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    invariant outputs_equal: !o_bit;
+    invariant shift_regs_equal: sa == sb;
+    invariant hold_when_ce_low: prev(!i_ce) => stable(sa) && stable(sb);
+
+    cover shifted_bit_out: sa[15] && sb[15];
+}

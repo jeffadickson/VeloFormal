@@ -85,6 +85,10 @@ struct SourceArgs {
     /// Enable multi-clock clk2fflogic transformation
     #[arg(long)]
     multiclock: bool,
+
+    /// Do not automatically define `-DFORMAL` (useful when running `.vfc` contracts on RTL that also contains legacy `ifdef FORMAL blocks)
+    #[arg(long)]
+    no_formal: bool,
 }
 
 impl SourceArgs {
@@ -95,7 +99,7 @@ impl SourceArgs {
             defines: self.defines.clone(),
             include_dirs: self.include_dirs.clone(),
             params: self.params.clone(),
-            formal_mode: true,
+            formal_mode: !self.no_formal,
         }
     }
 

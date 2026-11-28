@@ -1,0 +1,18 @@
+contract ZipCpuWbPriArbiter for wbpriarbiter {
+    clock posedge i_clk;
+
+    require a_stb_implies_cyc: i_a_stb => i_a_cyc;
+    require b_stb_implies_cyc: i_b_stb => i_b_cyc;
+
+    invariant mutex_ack: !(o_a_ack && o_b_ack);
+    invariant mutex_err: !(o_a_err && o_b_err);
+    invariant mutex_grant: o_a_stall || o_b_stall;
+    invariant idle_returns_to_a: prev(!i_b_cyc) => r_a_owner;
+    invariant b_keeps_bus_while_cyc: prev(!r_a_owner && i_b_cyc) => !r_a_owner;
+    invariant b_wins_when_a_idle: prev(i_b_cyc && i_b_stb && !i_a_cyc) => !r_a_owner;
+    invariant route_master_a: r_a_owner => o_cyc == i_a_cyc && o_stb == i_a_stb && o_we == i_a_we && o_adr == i_a_adr && o_dat == i_a_dat && o_a_ack == i_ack && !o_b_ack && o_b_stall;
+    invariant route_master_b: !r_a_owner => o_cyc == i_b_cyc && o_stb == i_b_stb && o_we == i_b_we && o_adr == i_b_adr && o_dat == i_b_dat && o_b_ack == i_ack && !o_a_ack && o_a_stall;
+
+    cover master_a_transfer: r_a_owner && i_a_cyc && i_a_stb && !o_a_stall && o_a_ack;
+    cover master_b_transfer: !r_a_owner && i_b_cyc && i_b_stb && !o_b_stall && o_b_ack;
+}

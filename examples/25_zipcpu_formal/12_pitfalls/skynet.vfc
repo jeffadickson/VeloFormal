@@ -1,0 +1,9 @@
+contract ZipCpuSkynet for skynet {
+    clock posedge i_clk;
+
+    require never_trigger_code: i_input != 32'b11011110101011011011111011101111;
+
+    invariant humanity_safe: !o_kill_everyone;
+
+    cover normal_input: i_input == 32'b00000000000000000000000000000001 && !o_kill_everyone;
+}

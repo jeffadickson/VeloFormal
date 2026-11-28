@@ -1,0 +1,5 @@
+contract CyberdyneSafety for cyberdyne_systems {
+    clock posedge i_clk;
+
+    invariant humanity_safe: !o_kill_everyone;
+}

@@ -1,0 +1,19 @@
+contract ZipCpuAxis18 for axis18 {
+    clock posedge S_AXI_ACLK;
+    ghost first_cycle: logic[1] = true;
+
+    update {
+        first_cycle <= false;
+    }
+
+    require start_in_reset: first_cycle => !S_AXI_ARESETN;
+    require s_axis_reset_low: first_cycle || prev(!S_AXI_ARESETN) => !S_AXIS_TVALID;
+    require s_axis_stable: !first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXIS_TVALID && !S_AXIS_TREADY) => S_AXIS_TVALID && stable(S_AXIS_TDATA) && stable(S_AXIS_TLAST);
+
+    invariant reset_clears_master: prev(!S_AXI_ARESETN) => !M_AXIS_TVALID && !S_AXIS_TREADY;
+    invariant m_axis_stable: !first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY) => M_AXIS_TVALID && stable(M_AXIS_TDATA) && stable(M_AXIS_TLAST);
+    invariant data_integrity: !first_cycle && S_AXI_ARESETN && S_AXIS_TREADY => M_AXIS_TVALID && S_AXIS_TVALID && S_AXIS_TDATA == M_AXIS_TDATA && S_AXIS_TLAST == M_AXIS_TLAST;
+
+    cover full_beat_with_tlast: !first_cycle && S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY && M_AXIS_TLAST;
+    cover slave_handshake: !first_cycle && S_AXI_ARESETN && S_AXIS_TVALID && S_AXIS_TREADY;
+}

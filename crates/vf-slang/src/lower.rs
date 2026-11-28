@@ -433,6 +433,26 @@ impl Lowerer {
                             }
                         }
                     }
+                    Expr::Concat {
+                        width, operands, ..
+                    } => {
+                        if let Some(c) = self.try_eval_const(rhs, *width, false) {
+                            let mut offset = 0usize;
+                            for op in operands {
+                                let op_w = op.width() as usize;
+                                if offset + op_w <= c.bits.len() {
+                                    let slice = &c.bits[offset..offset + op_w];
+                                    if let Expr::Ref { name, .. } = op {
+                                        if let Some(sig) = self.module.find_signal(name) {
+                                            self.inits
+                                                .insert(sig, ConstBits::new(op_w as u32, slice));
+                                        }
+                                    }
+                                }
+                                offset += op_w;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())

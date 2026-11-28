@@ -1,0 +1,8 @@
+contract ZipCpuDblShift for dblshift {
+    clock posedge i_clk;
+
+    invariant output_zero: o_bit == 1'b0;
+    invariant mirror_invariant: sa[15] == sb[0] && sa[14] == sb[1] && sa[13] == sb[2] && sa[12] == sb[3] && sa[11] == sb[4] && sa[10] == sb[5] && sa[9] == sb[6] && sa[8] == sb[7] && sa[7] == sb[8] && sa[6] == sb[9] && sa[5] == sb[10] && sa[4] == sb[11] && sa[3] == sb[12] && sa[2] == sb[13] && sa[1] == sb[14] && sa[0] == sb[15];
+
+    cover nonzero_shifted_bits: sa[0] && sb[15];
+}

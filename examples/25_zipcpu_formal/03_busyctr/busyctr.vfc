@@ -1,0 +1,18 @@
+contract ZipCpuBusyCtr for busyctr {
+    clock posedge i_clk;
+
+    require start_held_until_accepted: !i_reset && prev(!i_reset && i_start_signal && o_busy) => i_start_signal;
+
+    invariant reset_clears_counter: prev(i_reset) => counter == 16'b0000000000000000 && !o_busy;
+    invariant counter_bounded: counter < 16'b0000000000010110;
+    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
+    invariant counts_down_when_nonzero: prev(!i_reset && counter != 16'b0000000000000000) => counter == prev(counter) - 16'b0000000000000001;
+    invariant idle_holds_zero: prev(!i_reset && !i_start_signal && !o_busy) => counter == 16'b0000000000000000 && !o_busy;
+
+    operation start when !i_reset && i_start_signal && !o_busy {
+        ensure loads_max after 1 cycles: counter == 16'b0000000000010101 && o_busy;
+    }
+
+    cover active_countdown: !i_reset && o_busy && counter == 16'b0000000000010100;
+    cover returns_idle: !i_reset && fell(o_busy);
+}
