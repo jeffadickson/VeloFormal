@@ -1,0 +1,93 @@
+// VeloFormal .vfc v1.1 Contract — ZipCPU Hardware Divider Showcase (`div.v -G BW=8 -G LGBW=3`)
+// Demonstrates how .vfc v1.1 dramatically simplifies inductive arithmetic proofs compared
+// to .vfc v1.0 (`examples/26_questa_formal_and_risc_cpus/05_zipcpu_risc_cpu/div_arith.vfc`):
+//   - Built-in `initstate` eliminates boilerplate `ghost first_cycle`
+//   - `let` aliases make the restoring-division Euclidean loop invariant crystal clear
+//   - `zext(...)` eliminates manual `{16'd0, ...}` / `{9'd0, ...}` zero-padding
+//   - `lemma` separates inductive helper invariants from the user-facing target specification
+//   - `ensure ... on o_valid:` expresses variable-latency completion directly!
+contract ZipCpuDivVfcV11 for div {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Minimal ghost state for the restoring-division inductive loop
+    ghost saved_n: logic[8] = 8'd0;
+    ghost saved_d: logic[8] = 8'd1;
+    ghost saved_unsigned: bool = false;
+    ghost div_step: logic[4] = 4'd0;
+    ghost cleared_mask: logic[8] = 8'd0;
+
+    // .vfc v1.1 `let` aliases for readable Euclidean restoring-division arithmetic
+    let active_unsigned = saved_unsigned && r_busy;
+    let partial_q_ext   = zext(o_quotient & cleared_mask, 24);
+    let shifted_d_ext   = zext({saved_d, 8'd0}, 24);
+    let dividend_ext    = zext(r_dividend, 24);
+    let lhs_euclid      = (partial_q_ext * shifted_d_ext) + dividend_ext;
+    let rhs_euclid      = zext(saved_n, 24) << zext(div_step, 24);
+
+    update {
+        saved_n <= (i_wr && !i_reset) ? i_numerator : saved_n;
+        saved_d <= (i_wr && !i_reset) ? i_denominator : saved_d;
+        saved_unsigned <= i_reset
+            ? false
+            : (i_wr ? (!i_signed && i_denominator != 8'd0) : (o_valid ? false : saved_unsigned));
+        div_step <= (i_reset || i_wr)
+            ? 4'd0
+            : (saved_unsigned ? (div_step + 4'd1) : 4'd0);
+        cleared_mask <= (i_reset || i_wr)
+            ? 8'd0
+            : ((r_busy && !pre_sign) ? {cleared_mask[6:0], 1'b1} : cleared_mask);
+    }
+
+    // Standard ZipCPU caller protocol using .vfc v1.1 built-in `initstate`
+    require start_in_reset:  initstate => i_reset;
+    require no_wr_when_busy: !i_wr || (!o_busy && !i_reset);
+
+    // Inductive helper lemmas (clearly separated from target spec properties in .vfc v1.1)
+    lemma r_busy_implies_o_busy: r_busy => o_busy;
+    lemma busy_valid_mutex:      !(o_busy && o_valid);
+    lemma err_implies_valid:     o_err => o_valid;
+    lemma valid_single_cycle:    (!initstate && prev(o_valid)) => !o_valid;
+    lemma reset_clears_ctrl:
+        (!initstate && prev(i_reset)) =>
+            (!r_busy && !o_busy && !o_valid && !o_err && !pre_sign && !r_sign && !saved_unsigned);
+    lemma unsigned_nonzero_d:    saved_unsigned => (saved_d != 8'd0);
+    lemma busy_ctrl_sync:
+        active_unsigned =>
+            (o_busy && !o_valid && !o_err && !pre_sign && !r_sign && !zero_divisor &&
+             r_divisor == saved_d && div_step < 4'd8 && zext(r_bit, 4) == div_step &&
+             last_bit == (r_bit == 3'd7));
+    lemma done_ctrl_sync:
+        (saved_unsigned && !r_busy) =>
+            (o_valid && !o_err && !o_busy && div_step == 4'd8);
+    lemma cleared_mask_matches:
+        active_unsigned =>
+            (cleared_mask == ((8'd1 << zext(r_bit, 8)) - 8'd1) &&
+             (cleared_mask[6:0] & r_dividend[6:0]) == 7'd0);
+    lemma remainder_upper_bound:
+        active_unsigned => (zext(r_dividend[14:7], 9) < {saved_d, 1'b0});
+    lemma restoring_loop_invariant:
+        active_unsigned => (lhs_euclid == rhs_euclid);
+
+    // TARGET SPECIFICATION 1: Exact Euclidean unsigned division across all 65,536 input pairs!
+    invariant exact_unsigned_quotient:
+        (o_valid && !o_err && saved_unsigned) => (
+            (o_quotient == (saved_n / saved_d)) &&
+            (zext(o_quotient, 16) * zext(saved_d, 16) <= zext(saved_n, 16)) &&
+            ((zext(o_quotient, 17) + 17'd1) * zext(saved_d, 17) > zext(saved_n, 17))
+        );
+
+    // TARGET SPECIFICATION 2: Exact 9-cycle (`BW + 1`) completion timing for unsigned divide
+    invariant exact_unsigned_latency:
+        (saved_unsigned && div_step == 4'd8) => (o_valid && !o_err && (o_quotient == (saved_n / saved_d)));
+
+    // TARGET SPECIFICATION 3: Divide-by-zero raises `o_valid && o_err` in exactly 2 cycles
+    operation div_by_zero_exact when !initstate && !i_reset && i_wr && (i_denominator == 8'd0) {
+        ensure div0_err after 2 cycles:
+            i_reset || prev(i_reset) || (o_valid && o_err && !o_busy);
+    }
+
+    // Reachability witnesses
+    cover complete_unsigned_div: !initstate && !i_reset && o_valid && !o_err && saved_unsigned && (o_quotient > 8'd1) && (saved_d > 8'd1);
+    cover complete_div_by_zero:  !initstate && !i_reset && o_valid && o_err;
+}

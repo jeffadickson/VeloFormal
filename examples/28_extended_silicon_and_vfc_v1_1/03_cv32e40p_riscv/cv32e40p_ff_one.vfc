@@ -1,0 +1,21 @@
+// VeloFormal .vfc v1.1 Contract — OpenHW Group CV32E40P 32-bit Find-First-One (`cv32e40p_ff_one.sv`)
+// Uses .vfc v1.1 `forall i in 0..32 { ... }` compile-time unrolling to state the COMPLETE
+// mathematical specification of a 32-bit LSB-first priority encoder in 4 lines, proved across
+// all 2^32 input vectors on verbatim unmodified SHL-0.51 RTL.
+contract Cv32e40pFfOne for cv32e40p_ff_one {
+    // `no_ones_o` is asserted if and only if the entire 32-bit input vector is zero
+    invariant no_ones_iff_zero: no_ones_o == (in_i == 32'd0);
+
+    // Complete Find-First-One specification via .vfc v1.1 `forall` unrolling:
+    //   1. The reported index bit `in_i[first_one_o]` MUST be 1
+    //   2. Every strictly lower bit `j < first_one_o` MUST be 0
+    forall i in 0..32 {
+        invariant selected_bit_is_one: (!no_ones_o && first_one_o == i) => (((in_i >> i) & 32'd1) != 32'd0);
+        invariant lower_bits_are_zero: (!no_ones_o && first_one_o > i) => (((in_i >> i) & 32'd1) == 32'd0);
+    }
+
+    // Reachability witnesses: bit 0 set, bit 31 only, and all-zero input
+    cover hit_lsb:  !no_ones_o && first_one_o == 5'd0;
+    cover hit_msb:  !no_ones_o && first_one_o == 5'd31;
+    cover hit_zero: no_ones_o;
+}

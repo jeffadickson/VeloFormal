@@ -106,8 +106,10 @@ impl Parser {
             reset: None,
             symbolics: Vec::new(),
             ghosts: Vec::new(),
+            lets: Vec::new(),
             updates: Vec::new(),
             requires: Vec::new(),
+            lemmas: Vec::new(),
             invariants: Vec::new(),
             operations: Vec::new(),
             fairs: Vec::new(),
@@ -135,14 +137,20 @@ impl Parser {
                 contract.symbolics.push(self.parse_symbolic()?);
             } else if self.at_kw("ghost") {
                 contract.ghosts.push(self.parse_ghost()?);
+            } else if self.at_kw("let") {
+                contract.lets.push(self.parse_let()?);
             } else if self.at_kw("update") {
                 contract.updates.push(self.parse_update()?);
             } else if self.at_kw("require") {
                 contract.requires.push(self.parse_labeled_expr("require")?);
+            } else if self.at_kw("lemma") {
+                contract.lemmas.push(self.parse_labeled_expr("lemma")?);
             } else if self.at_kw("invariant") {
                 contract
                     .invariants
                     .push(self.parse_labeled_expr("invariant")?);
+            } else if self.at_kw("forall") {
+                self.parse_forall(&mut contract)?;
             } else if self.at_kw("operation") {
                 contract.operations.push(self.parse_operation()?);
             } else if self.at_kw("fair") {
@@ -422,12 +430,16 @@ impl Parser {
             self.next();
             let event = self.parse_expr()?;
             EnsureTiming::Until(event)
+        } else if self.at_kw("on") {
+            self.next();
+            let event = self.parse_expr()?;
+            EnsureTiming::On(event)
         } else if self.at_kw("eventually") {
             self.next();
             EnsureTiming::Eventually
         } else {
             bail!(
-                "expected `after`, `within`, `until`, or `eventually` in `ensure {label}` at {}",
+                "expected `after`, `within`, `until`, `on`, or `eventually` in `ensure {label}` at {}",
                 self.peek().span
             );
         };
@@ -440,6 +452,66 @@ impl Parser {
             response,
             span,
         })
+    }
+
+    fn parse_let(&mut self) -> Result<LetDecl> {
+        let span = self.expect_kw("let")?;
+        let (name, _) = self.expect_ident()?;
+        self.expect(TokenKind::Eq)?;
+        let expr = self.parse_expr()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(LetDecl { name, expr, span })
+    }
+
+    fn parse_forall(&mut self, contract: &mut Contract) -> Result<()> {
+        let span = self.expect_kw("forall")?;
+        let (var, _) = self.expect_ident()?;
+        self.expect_kw("in")?;
+        let (lo, _) = self.expect_u32()?;
+        self.expect(TokenKind::DotDot)?;
+        let (hi, hsp) = self.expect_u32()?;
+        if lo >= hi {
+            bail!("empty or inverted `forall {var} in {lo}..{hi}` range at {hsp}");
+        }
+        if hi - lo > 256 {
+            bail!("`forall {var} in {lo}..{hi}` exceeds maximum unroll limit (256) at {span}");
+        }
+        self.expect(TokenKind::LBrace)?;
+        let mut items: Vec<(&'static str, LabeledExpr)> = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            if self.at_kw("require") {
+                items.push(("require", self.parse_labeled_expr("require")?));
+            } else if self.at_kw("lemma") {
+                items.push(("lemma", self.parse_labeled_expr("lemma")?));
+            } else if self.at_kw("invariant") {
+                items.push(("invariant", self.parse_labeled_expr("invariant")?));
+            } else if self.at_kw("cover") {
+                items.push(("cover", self.parse_labeled_expr("cover")?));
+            } else {
+                bail!(
+                    "expected `require`, `lemma`, `invariant`, or `cover` inside `forall` at {}",
+                    self.peek().span
+                );
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        for i in lo..hi {
+            for (kind, item) in &items {
+                let unrolled = LabeledExpr {
+                    label: format!("{}_{i}", item.label),
+                    expr: subst_expr_int(&item.expr, &var, i as u64),
+                    span: item.span,
+                };
+                match *kind {
+                    "require" => contract.requires.push(unrolled),
+                    "lemma" => contract.lemmas.push(unrolled),
+                    "invariant" => contract.invariants.push(unrolled),
+                    "cover" => contract.covers.push(unrolled),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn parse_use(&mut self) -> Result<UseClause> {
@@ -701,6 +773,7 @@ impl Parser {
             let op = match self.peek().kind {
                 TokenKind::Shl => BinOp::Shl,
                 TokenKind::Shr => BinOp::Shr,
+                TokenKind::AShr => BinOp::AShr,
                 _ => break,
             };
             let span = self.next().span;
@@ -842,6 +915,12 @@ impl Parser {
                         span: tok.span,
                     });
                 }
+                if name == "initstate" {
+                    return Ok(Expr {
+                        kind: ExprKind::InitState,
+                        span: tok.span,
+                    });
+                }
                 if self.at(&TokenKind::LParen) {
                     self.next();
                     let mut args = Vec::new();
@@ -873,6 +952,51 @@ impl Parser {
                 Ok(inner)
             }
             TokenKind::LBrace => {
+                // Support SystemVerilog-style replication `{N{expr}}` (and `{N{a, b}}`).
+                if let TokenKind::Int(n) = self.peek().kind {
+                    if self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::LBrace)
+                    {
+                        let n_span = self.next().span;
+                        let count = u32::try_from(n).map_err(|_| {
+                            anyhow::anyhow!("replication count {n} exceeds u32 at {n_span}")
+                        })?;
+                        if count == 0 || count > 256 {
+                            bail!(
+                                "replication count {count} out of range 1..=256 at {n_span}"
+                            );
+                        }
+                        self.expect(TokenKind::LBrace)?;
+                        let mut inner_parts = Vec::new();
+                        loop {
+                            inner_parts.push(self.parse_expr()?);
+                            if self.at(&TokenKind::Comma) {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(TokenKind::RBrace)?;
+                        self.expect(TokenKind::RBrace)?;
+                        let inner = if inner_parts.len() == 1 {
+                            inner_parts.pop().unwrap()
+                        } else {
+                            Expr {
+                                kind: ExprKind::Concat(inner_parts),
+                                span: tok.span,
+                            }
+                        };
+                        return Ok(Expr {
+                            kind: ExprKind::Replicate {
+                                count,
+                                expr: Box::new(inner),
+                            },
+                            span: tok.span,
+                        });
+                    }
+                }
                 let mut parts = Vec::new();
                 if !self.at(&TokenKind::RBrace) {
                     loop {
@@ -895,6 +1019,55 @@ impl Parser {
             }
             other => bail!("unexpected token {:?} in expression at {}", other, tok.span),
         }
+    }
+}
+
+fn subst_expr_int(expr: &Expr, var: &str, val: u64) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Ident(n) if n == var => ExprKind::Int(val),
+        ExprKind::Bool(_)
+        | ExprKind::InitState
+        | ExprKind::Int(_)
+        | ExprKind::SizedLit { .. }
+        | ExprKind::Ident(_) => expr.kind.clone(),
+        ExprKind::Unary { op, expr: e } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_expr_int(e, var, val)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(subst_expr_int(left, var, val)),
+            right: Box::new(subst_expr_int(right, var, val)),
+        },
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => ExprKind::Ternary {
+            cond: Box::new(subst_expr_int(cond, var, val)),
+            then_expr: Box::new(subst_expr_int(then_expr, var, val)),
+            else_expr: Box::new(subst_expr_int(else_expr, var, val)),
+        },
+        ExprKind::Call { name, args } => ExprKind::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_expr_int(a, var, val)).collect(),
+        },
+        ExprKind::Slice { expr: e, hi, lo } => ExprKind::Slice {
+            expr: Box::new(subst_expr_int(e, var, val)),
+            hi: *hi,
+            lo: *lo,
+        },
+        ExprKind::Concat(parts) => ExprKind::Concat(
+            parts.iter().map(|p| subst_expr_int(p, var, val)).collect(),
+        ),
+        ExprKind::Replicate { count, expr: e } => ExprKind::Replicate {
+            count: *count,
+            expr: Box::new(subst_expr_int(e, var, val)),
+        },
+    };
+    Expr {
+        kind,
+        span: expr.span,
     }
 }
 
@@ -962,6 +1135,46 @@ contract /* inline block */ CommentedSpec for my_rtl { // trailing line comment
             msg.contains("unterminated block comment") && msg.contains("2:5"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[test]
+    fn parses_and_formats_vfc_v1_1_enhancements() {
+        let src = r#"
+// Exercise all .vfc v1.1 ergonomic enhancements
+contract VfcV11Showcase for my_div {
+    clock posedge clk;
+    let is_ready = !initstate && !rst;
+    let sign_ext = sext(a, 16) >>> 2;
+    let rep_mask = {4{en}};
+
+    require start_in_rst: initstate => rst;
+
+    lemma helper_ok: is_ready => (zext(a, 16) == {8'd0, a});
+
+    forall i in 0..4 {
+        invariant lane_ok: is_ready => ((rep_mask >> i) & 1) == (en ? 1 : 0);
+        cover lane_hit: is_ready && ((rep_mask >> i) & 1) == 1;
+    }
+
+    operation run_op when is_ready && start {
+        ensure done_matches on done: out == (at_trigger(a) + at_trigger(b));
+    }
+}
+"#;
+        let c = parse_contract(src).expect("vfc v1.1 contract must parse cleanly");
+        assert_eq!(c.lets.len(), 3);
+        assert_eq!(c.lemmas.len(), 1);
+        assert_eq!(c.invariants.len(), 4);
+        assert_eq!(c.covers.len(), 4);
+        assert_eq!(c.operations.len(), 1);
+
+        let f1 = format_contract(&c);
+        let c2 = parse_contract(&f1).expect("formatted vfc v1.1 must re-parse");
+        let f2 = format_contract(&c2);
+        assert_eq!(f1, f2, "format_contract must be idempotent for v1.1");
+
+        let sva = crate::emit_sva::emit_sva(&c, None);
+        assert!(sva.contains("$initstate") && sva.contains("lemma_helper_ok") && sva.contains("[->1]"), "{sva}");
     }
 }
 

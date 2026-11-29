@@ -1,0 +1,48 @@
+// VeloFormal .vfc v1.1 Contract — Google/XLSynth Bedrock-RTL Wrapping Counter (`br_counter.sv`)
+// Verifies the exact modulo-8 wrapping arithmetic (`-G MaxValue=7 -G MaxChange=3`) of
+// `br_counter` on verbatim unmodified Apache-2.0 RTL without touching the source file.
+// Showcases .vfc v1.1 `initstate`, `let` combinational aliases, `zext`, and `lemma`.
+contract BedrockCounterMod8 for br_counter {
+    clock posedge clk;
+
+    // .vfc v1.1 `let` aliases keep arithmetic specs readable and DRY
+    let base_val      = reinit ? initial_value : value;
+    let inc_amt       = incr_valid ? zext(incr, 3) : 3'd0;
+    let dec_amt       = decr_valid ? zext(decr, 3) : 3'd0;
+    let expected_next = base_val + inc_amt - dec_amt;
+
+    // Standard synchronous reset at time 0 (using .vfc v1.1 built-in `initstate`)
+    require start_in_reset: initstate => rst;
+
+    // Bedrock-RTL integration preconditions: incr/decr within MaxChange=3
+    require incr_in_range: incr_valid => (incr <= 2'd3);
+    require decr_in_range: decr_valid => (decr <= 2'd3);
+
+    // Exact combinational next-value theorem (modulo-8 wrap-around for both normal and reinit)
+    invariant exact_value_next:
+        !rst => (value_next == expected_next);
+
+    // Registered state tracks `value_next` on normal cycles and `initial_value` on reset
+    invariant reset_loads_initial:
+        (!initstate && prev(rst)) => (value == prev(initial_value));
+
+    invariant state_tracks_value_next:
+        (!initstate && !prev(rst)) => (value == prev(value_next));
+
+    // Operational timing check: increment-only (no reinit/decr) advances `value` by `incr` in 1 cycle
+    operation inc_only when !rst && !reinit && incr_valid && !decr_valid {
+        ensure advances_by_incr after 1 cycles:
+            rst || (value == (at_trigger(value) + zext(at_trigger(incr), 3)));
+    }
+
+    // Operational timing check: reinit + simultaneous increment applies to `initial_value`
+    operation reinit_with_inc when !rst && reinit && incr_valid && !decr_valid {
+        ensure reinit_plus_incr after 1 cycles:
+            rst || (value == (at_trigger(initial_value) + zext(at_trigger(incr), 3)));
+    }
+
+    // Non-trivial reachability witnesses (wrap overflow, underflow, reinit+change)
+    cover wrap_overflow:  !rst && !reinit && incr_valid && !decr_valid && (value == 3'd6) && (incr == 2'd3) && (value_next == 3'd1);
+    cover wrap_underflow: !rst && !reinit && !incr_valid && decr_valid && (value == 3'd1) && (decr == 2'd3) && (value_next == 3'd6);
+    cover reinit_change:  !rst && reinit && incr_valid && (incr == 2'd2);
+}

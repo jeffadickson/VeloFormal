@@ -10,8 +10,10 @@ pub struct Contract {
     pub reset: Option<ResetDecl>,
     pub symbolics: Vec<SymbolicDecl>,
     pub ghosts: Vec<GhostDecl>,
+    pub lets: Vec<LetDecl>,
     pub updates: Vec<UpdateBlock>,
     pub requires: Vec<LabeledExpr>,
+    pub lemmas: Vec<LabeledExpr>,
     pub invariants: Vec<LabeledExpr>,
     pub operations: Vec<Operation>,
     pub fairs: Vec<LabeledExpr>,
@@ -73,6 +75,13 @@ pub struct GhostDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct LetDecl {
+    pub name: String,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpdateBlock {
     pub stmts: Vec<UpdateStmt>,
     pub span: Span,
@@ -113,6 +122,7 @@ pub enum EnsureTiming {
     After(u32),
     Within(u32, u32),
     Until(Expr),
+    On(Expr),
     Eventually,
 }
 
@@ -168,6 +178,7 @@ pub enum BinOp {
     Ge,
     Shl,
     Shr,
+    AShr,
     Add,
     Sub,
     Mul,
@@ -184,6 +195,7 @@ pub struct Expr {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Bool(bool),
+    InitState,
     Int(u64),
     SizedLit {
         width: u32,
@@ -215,4 +227,8 @@ pub enum ExprKind {
         lo: u32,
     },
     Concat(Vec<Expr>),
+    Replicate {
+        count: u32,
+        expr: Box<Expr>,
+    },
 }

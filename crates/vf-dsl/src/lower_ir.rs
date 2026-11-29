@@ -75,6 +75,9 @@ struct LowerCtx<'a> {
     params: HashMap<String, i64>,
     ghost_sigs: HashMap<String, SignalId>,
     symbolic_sigs: HashMap<String, SignalId>,
+    let_map: HashMap<String, &'a Expr>,
+    let_stack: Vec<String>,
+    initstate_sig: Option<SignalId>,
     rst_expr: ExprId,
     active_expr: ExprId,
     /// Cached post-reset history valid flags: `hist_valid[k]` is true iff >= k active cycles elapsed before now.
@@ -207,6 +210,13 @@ impl<'a> LowerCtx<'a> {
         }
 
         let zero_b = module.c_bool(false);
+        let mut let_map = HashMap::new();
+        for ld in &contract.lets {
+            if let_map.insert(ld.name.clone(), &ld.expr).is_some() {
+                bail!("duplicate `let` declaration '{}' at {}", ld.name, ld.span);
+            }
+        }
+
         let one_b = module.c_bool(true);
         let init_aux = module.signals.len();
         let mut ctx = Self {
@@ -217,6 +227,9 @@ impl<'a> LowerCtx<'a> {
             params,
             ghost_sigs,
             symbolic_sigs,
+            let_map,
+            let_stack: Vec::new(),
+            initstate_sig: None,
             rst_expr: zero_b,
             active_expr: one_b,
             hist_valid: Vec::new(),
@@ -262,11 +275,24 @@ impl<'a> LowerCtx<'a> {
             });
         }
 
-        // 3. Lower `invariant` clauses.
+        // 3. Lower `lemma` (inductive helper) & `invariant` clauses (both are proved!).
         let guar_kind = match self.role {
             ContractRole::Provider => PropertyKind::Assert,
             ContractRole::Caller => PropertyKind::Assume,
         };
+        for lem in &self.contract.lemmas {
+            self.cur_max_prev = 0;
+            let cond = self.lower_bool(&lem.expr)?;
+            let hist_ok = self.get_hist_valid(self.cur_max_prev);
+            let en = self.module.logic_and(self.active_expr, hist_ok);
+            self.module.properties.push(Property {
+                name: format!("lemma_{}", lem.label),
+                kind: guar_kind,
+                cond,
+                en,
+                source: Some(format!("{}", lem.span)),
+            });
+        }
         for inv in &self.contract.invariants {
             self.cur_max_prev = 0;
             let cond = self.lower_bool(&inv.expr)?;
@@ -470,7 +496,7 @@ impl<'a> LowerCtx<'a> {
         for ens in &op.ensures {
             // Collect all `at_trigger(...)` expressions in `ens.response` in deterministic traversal order.
             let mut at_trig_exprs = Vec::new();
-            collect_at_triggers(&ens.response, &mut at_trig_exprs);
+            collect_at_triggers(&ens.response, &self.let_map, &mut at_trig_exprs);
             let mut captured_at_t0 = Vec::with_capacity(at_trig_exprs.len());
             for ae in &at_trig_exprs {
                 captured_at_t0.push(self.lower_expr(ae)?);
@@ -605,6 +631,61 @@ impl<'a> LowerCtx<'a> {
 
                     let en1 = self.module.logic_and(act_e, self.active_expr);
                     let en = self.module.logic_and(en1, not_ev);
+                    self.module.properties.push(Property {
+                        name: prop_name,
+                        kind: guar_kind,
+                        cond: resp,
+                        en,
+                        source: Some(format!("{}", ens.span)),
+                    });
+                }
+                EnsureTiming::On(ev_expr) => {
+                    let ev = self.lower_bool(ev_expr)?;
+
+                    // Variable-latency completion: latch active flag + `at_trigger(...)` captures
+                    // on `eff_trig`, hold across arbitrary cycles until `ev` fires (or reset), and
+                    // check `response` on the cycle `on_act && ev`.
+                    let act_sig = self.add_aux_reg("on_act", 1, Some(ConstBits::zero(1)));
+                    let act_e = self.module.sig_expr(act_sig);
+
+                    let mut cap_regs = Vec::with_capacity(captured_at_t0.len());
+                    for (i, cap) in captured_at_t0.iter().enumerate() {
+                        let csig = self.add_aux_reg(&format!("on_cap{i}"), cap.width, None);
+                        let ce = self.module.sig_expr(csig);
+                        let next_c = self.module.mux(eff_trig, cap.expr, ce);
+                        self.module.ffs.push(Ff {
+                            signal: csig,
+                            next: next_c,
+                            init: None,
+                            clock: None,
+                            async_reset: None,
+                        });
+                        cap_regs.push(TypedVal { expr: ce, ..*cap });
+                    }
+
+                    // Next active state: reset -> 0, eff_trig -> 1, ev -> 0, else hold.
+                    let zero = self.module.c_bool(false);
+                    let one = self.module.c_bool(true);
+                    let after_ev = self.module.mux(ev, zero, act_e);
+                    let after_trig = self.module.mux(eff_trig, one, after_ev);
+                    let next_act = self.module.mux(self.rst_expr, zero, after_trig);
+                    self.module.ffs.push(Ff {
+                        signal: act_sig,
+                        next: next_act,
+                        init: Some(ConstBits::zero(1)),
+                        clock: None,
+                        async_reset: None,
+                    });
+
+                    let cap_map: HashMap<usize, TypedVal> =
+                        cap_regs.into_iter().enumerate().collect();
+                    self.trigger_captures = Some(cap_map);
+                    self.trigger_idx = 0;
+                    let resp = self.lower_bool(&ens.response)?;
+                    self.trigger_captures = None;
+
+                    let en1 = self.module.logic_and(act_e, self.active_expr);
+                    let en = self.module.logic_and(en1, ev);
                     self.module.properties.push(Property {
                         name: prop_name,
                         kind: guar_kind,
@@ -994,6 +1075,30 @@ impl<'a> LowerCtx<'a> {
                     })
                 }
             }
+            ExprKind::InitState => {
+                let sid = match self.initstate_sig {
+                    Some(s) => s,
+                    None => {
+                        let s = self.add_aux_reg("initstate", 1, Some(ConstBits::one(1)));
+                        let zero = self.module.c_bool(false);
+                        self.module.ffs.push(Ff {
+                            signal: s,
+                            next: zero,
+                            init: Some(ConstBits::one(1)),
+                            clock: None,
+                            async_reset: None,
+                        });
+                        self.initstate_sig = Some(s);
+                        s
+                    }
+                };
+                Ok(TypedVal {
+                    expr: self.module.sig_expr(sid),
+                    width: 1,
+                    signed: false,
+                    unsized_val: None,
+                })
+            }
             ExprKind::SizedLit {
                 width,
                 signed,
@@ -1005,6 +1110,15 @@ impl<'a> LowerCtx<'a> {
                 unsized_val: None,
             }),
             ExprKind::Ident(name) => {
+                if let Some(&let_expr) = self.let_map.get(name) {
+                    if self.let_stack.iter().any(|s| s == name) {
+                        bail!("cyclic `let` reference '{name}' at {}", expr.span);
+                    }
+                    self.let_stack.push(name.clone());
+                    let res = self.lower_expr_expected(let_expr, expected);
+                    self.let_stack.pop();
+                    return res;
+                }
                 if let Some(&pv) = self.params.get(name) {
                     if let Some((w, s)) = expected {
                         if !s && pv < 0 {
@@ -1163,12 +1277,13 @@ impl<'a> LowerCtx<'a> {
                         unsized_val: None,
                     })
                 }
-                BinOp::Shl | BinOp::Shr => {
+                BinOp::Shl | BinOp::Shr | BinOp::AShr => {
                     let lv = self.lower_expr_expected(left, expected)?;
                     let rv = self.lower_expr_expected(right, Some((lv.width, false)))?;
                     let r_resized = self.module.resize(rv.expr, lv.width, false);
                     let res = match op {
                         BinOp::Shl => self.module.intern(lv.width, IrExpr::Shl(lv.expr, r_resized)),
+                        BinOp::AShr => self.module.intern(lv.width, IrExpr::Ashr(lv.expr, r_resized)),
                         BinOp::Shr => self.module.intern(
                             lv.width,
                             if lv.signed {
@@ -1275,6 +1390,17 @@ impl<'a> LowerCtx<'a> {
                     unsized_val: None,
                 })
             }
+            ExprKind::Replicate { count, expr: inner } => {
+                let tv = self.lower_expr(inner)?;
+                let n = *count as usize;
+                let parts = vec![tv.expr; n];
+                Ok(TypedVal {
+                    expr: self.module.concat(parts),
+                    width: tv.width * (*count),
+                    signed: false,
+                    unsized_val: None,
+                })
+            }
             ExprKind::Call { name, args } => self.lower_call(name, args, expr.span),
         }
     }
@@ -1324,6 +1450,40 @@ impl<'a> LowerCtx<'a> {
                     expr: self.module.resize(v.expr, w32, v.signed),
                     width: w32,
                     signed: v.signed,
+                    unsized_val: None,
+                })
+            }
+            "sext" => {
+                if args.len() != 2 {
+                    bail!("`sext(expr, width)` expects 2 arguments at {span}");
+                }
+                let w = eval_const_i64(&args[1], &self.params)?;
+                if w <= 0 || w > 256 {
+                    bail!("`sext` target width {w} must be in 1..=256 at {span}");
+                }
+                let w32 = w as u32;
+                let v = self.lower_expr(&args[0])?;
+                Ok(TypedVal {
+                    expr: self.module.resize(v.expr, w32, true),
+                    width: w32,
+                    signed: false,
+                    unsized_val: None,
+                })
+            }
+            "zext" => {
+                if args.len() != 2 {
+                    bail!("`zext(expr, width)` expects 2 arguments at {span}");
+                }
+                let w = eval_const_i64(&args[1], &self.params)?;
+                if w <= 0 || w > 256 {
+                    bail!("`zext` target width {w} must be in 1..=256 at {span}");
+                }
+                let w32 = w as u32;
+                let v = self.lower_expr(&args[0])?;
+                Ok(TypedVal {
+                    expr: self.module.resize(v.expr, w32, false),
+                    width: w32,
+                    signed: false,
                     unsized_val: None,
                 })
             }
@@ -1587,35 +1747,61 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-fn collect_at_triggers(expr: &Expr, out: &mut Vec<Expr>) {
+fn collect_at_triggers<'a>(
+    expr: &Expr,
+    let_map: &HashMap<String, &'a Expr>,
+    out: &mut Vec<Expr>,
+) {
+    let mut visited = Vec::new();
+    collect_at_triggers_inner(expr, let_map, &mut visited, out);
+}
+
+fn collect_at_triggers_inner<'a>(
+    expr: &Expr,
+    let_map: &HashMap<String, &'a Expr>,
+    visited: &mut Vec<String>,
+    out: &mut Vec<Expr>,
+) {
     match &expr.kind {
         ExprKind::Call { name, args } if name == "at_trigger" => {
             if let Some(a) = args.first() {
                 out.push(a.clone());
             }
         }
-        ExprKind::Unary { expr: e, .. } | ExprKind::Slice { expr: e, .. } => {
-            collect_at_triggers(e, out)
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Slice { expr: e, .. }
+        | ExprKind::Replicate { expr: e, .. } => {
+            collect_at_triggers_inner(e, let_map, visited, out)
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_at_triggers(left, out);
-            collect_at_triggers(right, out);
+            collect_at_triggers_inner(left, let_map, visited, out);
+            collect_at_triggers_inner(right, let_map, visited, out);
         }
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            collect_at_triggers(cond, out);
-            collect_at_triggers(then_expr, out);
-            collect_at_triggers(else_expr, out);
+            collect_at_triggers_inner(cond, let_map, visited, out);
+            collect_at_triggers_inner(then_expr, let_map, visited, out);
+            collect_at_triggers_inner(else_expr, let_map, visited, out);
         }
         ExprKind::Call { args, .. } | ExprKind::Concat(args) => {
             for a in args {
-                collect_at_triggers(a, out);
+                collect_at_triggers_inner(a, let_map, visited, out);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SizedLit { .. } | ExprKind::Ident(_) => {}
+        ExprKind::Ident(name) => {
+            if let Some(&le) = let_map.get(name) {
+                if !visited.iter().any(|v| v == name) {
+                    visited.push(name.clone());
+                    collect_at_triggers_inner(le, let_map, visited, out);
+                    visited.pop();
+                }
+            }
+        }
+        ExprKind::Bool(_) | ExprKind::InitState | ExprKind::Int(_) | ExprKind::SizedLit { .. } => {
+        }
     }
 }
 
@@ -1670,7 +1856,7 @@ fn eval_const_i64(expr: &Expr, params: &HashMap<String, i64>) -> Result<i64> {
                 BinOp::BitOr => l | r,
                 BinOp::BitXor => l ^ r,
                 BinOp::Shl => l << r,
-                BinOp::Shr => l >> r,
+                BinOp::Shr | BinOp::AShr => l >> r,
             })
         }
         _ => bail!("expression at {} must be a static constant", expr.span),

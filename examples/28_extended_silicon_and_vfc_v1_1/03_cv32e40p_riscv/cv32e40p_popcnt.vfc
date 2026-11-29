@@ -1,0 +1,24 @@
+// VeloFormal .vfc v1.1 Contract — OpenHW Group CV32E40P 32-bit Popcount (`cv32e40p_popcnt.sv`)
+// Proves exact bit-population count across all 2^32 (4.29 billion) 32-bit inputs on verbatim
+// unmodified SHL-0.51 RTL, showcasing .vfc v1.1 `let` aliases and `forall` bit-slice checks.
+contract Cv32e40pPopcnt for cv32e40p_popcnt {
+    // .vfc v1.1 `let` alias for the exact reference population count
+    let ref_popcnt = countones(in_i);
+
+    // Exact functional equivalence across all 2^32 input vectors
+    invariant exact_popcnt: result_o == ref_popcnt;
+
+    // Range & boundary corollaries
+    invariant range_0_to_32: result_o <= 6'd32;
+    invariant zero_iff_all_zero: (result_o == 6'd0) == (in_i == 32'd0);
+    invariant full_iff_all_ones: (result_o == 6'd32) == (in_i == 32'hffffffff);
+
+    // .vfc v1.1 `forall` loop: every single-bit-set input vector produces popcount == 1
+    forall i in 0..32 {
+        invariant onehot_bit_counts_one: (in_i == (32'd1 << i)) => (result_o == 6'd1);
+    }
+
+    // Reachability witnesses
+    cover half_bits_set: result_o == 6'd16;
+    cover all_bits_set:  result_o == 6'd32;
+}

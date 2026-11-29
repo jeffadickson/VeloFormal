@@ -1,0 +1,47 @@
+// VeloFormal .vfc v1.1 Contract — Google/XLSynth Bedrock-RTL Forward Register (`br_flow_reg_fwd.sv`)
+// Verifies ready/valid protocol compliance, zero-bubble ready pass-through, backpressure
+// stability, and exact 1-cycle data transfer on verbatim unmodified Bedrock-RTL (`-G Width=8`).
+// Showcases .vfc v1.1 `initstate`, `let` aliases, and `ensure ... on <event>:` variable-latency checks.
+contract BedrockFlowRegFwd for br_flow_reg_fwd {
+    clock posedge clk;
+    reset when rst;
+
+    // Handshake fire predicates using .vfc v1.1 `let` aliases
+    let push_fire = push_valid && push_ready;
+    let pop_fire  = pop_valid && pop_ready;
+    let stalled   = pop_valid && !pop_ready;
+
+    // Standard synchronous reset at time 0
+    require start_in_reset: initstate => rst;
+
+    // Ready-valid input stability assumption (standard Bedrock-RTL / AXI-Stream rule)
+    require push_valid_stable: (!initstate && !prev(rst) && prev(push_valid && !push_ready)) => push_valid;
+    require push_data_stable:  (!initstate && !prev(rst) && prev(push_valid && !push_ready)) => stable(push_data);
+
+    // Zero-bubble combinational ready pass-through: always ready when empty or draining
+    invariant ready_when_empty_or_pop: push_ready == (!pop_valid || pop_ready);
+
+    // Reset immediately clears `pop_valid`
+    invariant reset_clears_pop_valid: (!initstate && prev(rst)) => !pop_valid;
+
+    // Downstream ready-valid stability under backpressure
+    invariant pop_valid_holds_on_stall: (!initstate && !prev(rst) && prev(stalled)) => pop_valid;
+    invariant pop_data_holds_on_stall:  (!initstate && !prev(rst) && prev(stalled)) => stable(pop_data);
+
+    // Exact 1-cycle data integrity on every accepted push
+    operation push_transfer when !rst && push_fire {
+        ensure data_arrives_next_cycle after 1 cycles:
+            pop_valid && (pop_data == at_trigger(push_data));
+    }
+
+    // Variable-latency end-to-end delivery: whenever a push is accepted, the next `pop_fire`
+    // (whether 1 cycle later or after arbitrary backpressure stalls) outputs the exact pushed data!
+    operation push_to_pop_delivery when !rst && push_fire {
+        ensure exact_data_on_pop on pop_fire:
+            pop_data == at_trigger(push_data);
+    }
+
+    // Witnesses: back-to-back streaming and stall-then-drain
+    cover streaming_fire:  !rst && push_fire && pop_fire;
+    cover stall_and_drain: !rst && prev(stalled) && pop_fire;
+}

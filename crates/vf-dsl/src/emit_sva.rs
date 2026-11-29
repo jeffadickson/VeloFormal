@@ -21,6 +21,9 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
     for g in &contract.ghosts {
         local_names.insert(g.name.clone());
     }
+    for l in &contract.lets {
+        local_names.insert(l.name.clone());
+    }
 
     let mut ports: BTreeSet<String> = BTreeSet::new();
     if let Some(clk) = &contract.clock {
@@ -29,8 +32,14 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
     if let Some(rst) = &contract.reset {
         collect_idents(&rst.cond, &local_names, &mut ports);
     }
+    for l in &contract.lets {
+        collect_idents(&l.expr, &local_names, &mut ports);
+    }
     for r in &contract.requires {
         collect_idents(&r.expr, &local_names, &mut ports);
+    }
+    for lem in &contract.lemmas {
+        collect_idents(&lem.expr, &local_names, &mut ports);
     }
     for inv in &contract.invariants {
         collect_idents(&inv.expr, &local_names, &mut ports);
@@ -38,7 +47,7 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
     for op in &contract.operations {
         collect_idents(&op.trigger, &local_names, &mut ports);
         for ens in &op.ensures {
-            if let EnsureTiming::Until(ev) = &ens.timing {
+            if let EnsureTiming::Until(ev) | EnsureTiming::On(ev) = &ens.timing {
                 collect_idents(ev, &local_names, &mut ports);
             }
             collect_idents(&ens.response, &local_names, &mut ports);
@@ -170,6 +179,11 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
         let _ = writeln!(out, "    end\n");
     }
 
+    // `let` aliases -> SystemVerilog `let` declarations
+    for l in &contract.lets {
+        let _ = writeln!(out, "    let {} = {};", l.name, expr_to_sv(&l.expr));
+    }
+
     // `require` -> `assume property`
     for r in &contract.requires {
         let _ = writeln!(
@@ -177,6 +191,22 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
             "    require_{}: assume property ({clk_event} disable iff ({rst_sv}) ({}));",
             r.label,
             expr_to_sv(&r.expr)
+        );
+    }
+
+    // `lemma` -> `assert property`
+    for lem in &contract.lemmas {
+        let d = max_prev_depth(&lem.expr);
+        let guard = if d > 0 {
+            format!("(vf_hist >= 8'd{d}) |-> ")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "    lemma_{}: assert property ({clk_event} disable iff ({rst_sv}) {guard}({}));",
+            lem.label,
+            expr_to_sv(&lem.expr)
         );
     }
 
@@ -222,6 +252,14 @@ pub fn emit_sva(contract: &Contract, target_module_ir: Option<&Module>) -> Strin
                     let _ = writeln!(
                         out,
                         "    {pname}: assert property ({clk_event} disable iff ({rst_sv}) ({trig_sv}) |=> (({resp_sv}) until ({ev_sv})));"
+                    );
+                }
+                EnsureTiming::On(ev) => {
+                    let ev_sv = expr_to_sv(ev);
+                    let resp_sv = expr_to_sv(&ens.response);
+                    let _ = writeln!(
+                        out,
+                        "    {pname}: assert property ({clk_event} disable iff ({rst_sv}) ({trig_sv}) |=> ({ev_sv})[->1] |-> ({resp_sv}));"
                     );
                 }
                 EnsureTiming::Eventually => {
@@ -312,6 +350,7 @@ fn expr_to_sv(e: &Expr) -> String {
 fn expr_to_sv_with_past(e: &Expr, trig_delay: u32) -> String {
     match &e.kind {
         ExprKind::Bool(b) => if *b { "1'b1" } else { "1'b0" }.to_string(),
+        ExprKind::InitState => "$initstate".to_string(),
         ExprKind::Int(v) => v.to_string(),
         ExprKind::SizedLit {
             width,
@@ -350,6 +389,7 @@ fn expr_to_sv_with_past(e: &Expr, trig_delay: u32) -> String {
                 BinOp::Ge => ">=",
                 BinOp::Shl => "<<",
                 BinOp::Shr => ">>",
+                BinOp::AShr => ">>>",
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
@@ -384,6 +424,9 @@ fn expr_to_sv_with_past(e: &Expr, trig_delay: u32) -> String {
                 .collect();
             format!("{{{}}}", ps.join(", "))
         }
+        ExprKind::Replicate { count, expr } => {
+            format!("{{{count}{{{}}}}}", expr_to_sv_with_past(expr, trig_delay))
+        }
         ExprKind::Call { name, args } => match name.as_str() {
             "at_trigger" => {
                 let inner = expr_to_sv_with_past(&args[0], trig_delay);
@@ -406,8 +449,13 @@ fn expr_to_sv_with_past(e: &Expr, trig_delay: u32) -> String {
             "countones" => format!("$countones({})", expr_to_sv_with_past(&args[0], trig_delay)),
             "unsigned" => format!("$unsigned({})", expr_to_sv_with_past(&args[0], trig_delay)),
             "signed" => format!("$signed({})", expr_to_sv_with_past(&args[0], trig_delay)),
-            "resize" => format!(
+            "resize" | "zext" => format!(
                 "{}'({})",
+                expr_to_sv_with_past(&args[1], trig_delay),
+                expr_to_sv_with_past(&args[0], trig_delay)
+            ),
+            "sext" => format!(
+                "{}'($signed({}))",
                 expr_to_sv_with_past(&args[1], trig_delay),
                 expr_to_sv_with_past(&args[0], trig_delay)
             ),
@@ -435,9 +483,9 @@ fn collect_idents(e: &Expr, locals: &BTreeSet<String>, out: &mut BTreeSet<String
                 out.insert(s.clone());
             }
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Slice { expr, .. } => {
-            collect_idents(expr, locals, out)
-        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Slice { expr, .. }
+        | ExprKind::Replicate { expr, .. } => collect_idents(expr, locals, out),
         ExprKind::Binary { left, right, .. } => {
             collect_idents(left, locals, out);
             collect_idents(right, locals, out);
@@ -456,7 +504,8 @@ fn collect_idents(e: &Expr, locals: &BTreeSet<String>, out: &mut BTreeSet<String
                 collect_idents(a, locals, out);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SizedLit { .. } => {}
+        ExprKind::Bool(_) | ExprKind::InitState | ExprKind::Int(_) | ExprKind::SizedLit { .. } => {
+        }
     }
 }
 
@@ -500,7 +549,9 @@ fn max_prev_depth(e: &Expr) -> u32 {
                 .map(max_prev_depth)
                 .fold(self_d, std::cmp::max)
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Slice { expr, .. } => max_prev_depth(expr),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Slice { expr, .. }
+        | ExprKind::Replicate { expr, .. } => max_prev_depth(expr),
         ExprKind::Binary { left, right, .. } => max_prev_depth(left).max(max_prev_depth(right)),
         ExprKind::Ternary {
             cond,

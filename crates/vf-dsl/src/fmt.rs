@@ -45,6 +45,9 @@ pub fn format_contract(c: &Contract) -> String {
         }
         out.push_str(";\n");
     }
+    for l in &c.lets {
+        let _ = writeln!(out, "    let {} = {};", l.name, fmt_expr(&l.expr, 0));
+    }
     for u in &c.updates {
         out.push_str("\n    update {\n");
         fmt_update_stmts(&u.stmts, 2, &mut out);
@@ -55,6 +58,12 @@ pub fn format_contract(c: &Contract) -> String {
         out.push('\n');
         for r in &c.requires {
             let _ = writeln!(out, "    require {}: {};", r.label, fmt_expr(&r.expr, 0));
+        }
+    }
+    if !c.lemmas.is_empty() {
+        out.push('\n');
+        for lem in &c.lemmas {
+            let _ = writeln!(out, "    lemma {}: {};", lem.label, fmt_expr(&lem.expr, 0));
         }
     }
     if !c.invariants.is_empty() {
@@ -86,6 +95,9 @@ pub fn format_contract(c: &Contract) -> String {
                 }
                 EnsureTiming::Until(ev) => {
                     let _ = write!(out, "until {}", fmt_expr(ev, 0));
+                }
+                EnsureTiming::On(ev) => {
+                    let _ = write!(out, "on {}", fmt_expr(ev, 0));
                 }
                 EnsureTiming::Eventually => {
                     out.push_str("eventually");
@@ -206,7 +218,7 @@ fn prec(op: BinOp) -> u8 {
         BinOp::BitAnd => 7,
         BinOp::Eq | BinOp::Ne => 8,
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 9,
-        BinOp::Shl | BinOp::Shr => 10,
+        BinOp::Shl | BinOp::Shr | BinOp::AShr => 10,
         BinOp::Add | BinOp::Sub => 11,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 12,
     }
@@ -228,6 +240,7 @@ fn op_str(op: BinOp) -> &'static str {
         BinOp::Ge => ">=",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::AShr => ">>>",
         BinOp::Add => "+",
         BinOp::Sub => "-",
         BinOp::Mul => "*",
@@ -239,6 +252,7 @@ fn op_str(op: BinOp) -> &'static str {
 pub fn fmt_expr(e: &Expr, min_prec: u8) -> String {
     match &e.kind {
         ExprKind::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        ExprKind::InitState => "initstate".to_string(),
         ExprKind::Int(v) => v.to_string(),
         ExprKind::SizedLit {
             width,
@@ -303,6 +317,9 @@ pub fn fmt_expr(e: &Expr, min_prec: u8) -> String {
         ExprKind::Concat(parts) => {
             let ps: Vec<String> = parts.iter().map(|x| fmt_expr(x, 0)).collect();
             format!("{{{}}}", ps.join(", "))
+        }
+        ExprKind::Replicate { count, expr } => {
+            format!("{{{count}{{{}}}}}", fmt_expr(expr, 0))
         }
     }
 }

@@ -182,9 +182,17 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                                 if tok == "z3"
                                     || tok == "bitwuzla"
                                     || tok == "cvc5"
-                                    || tok == "boolector"
                                 {
                                     solver = tok.to_string();
+                                } else if tok == "boolector" {
+                                    // Bitwuzla is the official SMT-LIB2 successor to Boolector
+                                    // (distro packages often ship legacy Boolector 1.5 which lacks
+                                    // incremental SMT-LIB2 `declare-const`/`set-option`).
+                                    if vf_smt::solver::is_solver_available("bitwuzla") {
+                                        solver = "bitwuzla".to_string();
+                                    } else {
+                                        solver = "z3".to_string();
+                                    }
                                 }
                             }
                             let eng = SbyEngine::SmtBmc { solver };

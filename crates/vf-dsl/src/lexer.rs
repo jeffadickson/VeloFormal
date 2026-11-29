@@ -46,6 +46,7 @@ pub enum TokenKind {
     Gt,       // >
     Shl,      // <<
     Shr,      // >>
+    AShr,     // >>>
     Pipe,     // |
     Caret,    // ^
     Amp,      // &
@@ -231,6 +232,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 .map_err(|_| anyhow::anyhow!("invalid integer literal '{num}' at {span}"))?;
             out.push(Token {
                 kind: TokenKind::Int(val),
+                span,
+            });
+            continue;
+        }
+
+        // Three-character tokens
+        if b == b'>' && bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'>') {
+            advance(&mut i, &mut line, &mut col);
+            advance(&mut i, &mut line, &mut col);
+            advance(&mut i, &mut line, &mut col);
+            out.push(Token {
+                kind: TokenKind::AShr,
                 span,
             });
             continue;

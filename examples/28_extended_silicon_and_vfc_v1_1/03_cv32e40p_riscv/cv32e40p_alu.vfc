@@ -1,0 +1,42 @@
+// VeloFormal .vfc v1.1 Contract — OpenHW Group CV32E40P Full RISC-V ALU (`cv32e40p_alu.sv`)
+// Proves exact 32-bit RV32I + PULP bitmanip/SIMD ALU semantics on the full unmodified
+// 5-file CV32E40P ALU hierarchy (`cv32e40p_pkg`, `popcnt`, `ff_one`, `alu_div`, `alu`).
+// Showcases .vfc v1.1 `let` aliases, `>>>` arithmetic right shift, `sext`/`zext`, and `{N{expr}}`.
+contract Cv32e40pAlu for cv32e40p_alu {
+    clock posedge clk;
+
+    // Scalar 32-bit RV32I mode (`VEC_MODE32 = 2'b00`, no post-add shift `bmask_b_i == 0`, non-complex)
+    let scalar_mode = enable_i && (vector_mode_i == 2'b00) && (bmask_b_i == 5'd0) && (clpx_shift_i == 2'd0) && !is_clpx_i && !is_subrot_i;
+    let shamt       = zext(operand_b_i[4:0], 32);
+
+    // Exact RV32I arithmetic & bitwise operations (across all 2^64 operand pairs!)
+    invariant rv32i_add:  (scalar_mode && operator_i == 7'b0011000) => (result_o == (operand_a_i + operand_b_i));
+    invariant rv32i_sub:  (scalar_mode && operator_i == 7'b0011001) => (result_o == (operand_a_i - operand_b_i));
+    invariant rv32i_xor:  (scalar_mode && operator_i == 7'b0101111) => (result_o == (operand_a_i ^ operand_b_i));
+    invariant rv32i_or:   (scalar_mode && operator_i == 7'b0101110) => (result_o == (operand_a_i | operand_b_i));
+    invariant rv32i_and:  (scalar_mode && operator_i == 7'b0010101) => (result_o == (operand_a_i & operand_b_i));
+
+    // Exact 32-bit shifts — showcasing .vfc v1.1 `>>>` (signed arithmetic right shift)!
+    invariant rv32i_sll:  (scalar_mode && operator_i == 7'b0100111) => (result_o == (operand_a_i << shamt));
+    invariant rv32i_srl:  (scalar_mode && operator_i == 7'b0100101) => (result_o == (operand_a_i >> shamt));
+    invariant rv32i_sra:  (scalar_mode && operator_i == 7'b0100100) => (result_o == (operand_a_i >>> shamt));
+
+    // Exact signed/unsigned comparisons (`SLT`, `SLTU`, `EQ`, `NE`)
+    invariant rv32i_sltu: (scalar_mode && operator_i == 7'b0000011) => (result_o == (operand_a_i < operand_b_i ? 32'd1 : 32'd0));
+    invariant rv32i_slts: (scalar_mode && operator_i == 7'b0000010) => (result_o == (signed(operand_a_i) < signed(operand_b_i) ? 32'd1 : 32'd0));
+    invariant rv32i_eq:   (scalar_mode && operator_i == 7'b0001100) => (comparison_result_o == (operand_a_i == operand_b_i));
+    invariant rv32i_ne:   (scalar_mode && operator_i == 7'b0001101) => (comparison_result_o == (operand_a_i != operand_b_i));
+
+    // PULP extensions: `ALU_CNT` (32-bit popcount), `ALU_MINU`, `ALU_MAXU`, `ALU_ABS`
+    invariant pulp_cnt:   (scalar_mode && operator_i == 7'b0110100) => (result_o == zext(countones(operand_a_i), 32));
+    invariant pulp_minu:  (scalar_mode && operator_i == 7'b0010001) => (result_o == (operand_a_i < operand_b_i ? operand_a_i : operand_b_i));
+    invariant pulp_maxu:  (scalar_mode && operator_i == 7'b0010011) => (result_o == (operand_a_i > operand_b_i ? operand_a_i : operand_b_i));
+    invariant pulp_abs:   (scalar_mode && operator_i == 7'b0010100 && operand_b_i == 32'd0) =>
+        (result_o == (operand_a_i[31] ? (32'd0 - operand_a_i) : operand_a_i));
+
+    // Non-trivial reachability witnesses (negative SRA sign-extension & popcount)
+    cover sra_negative_sign_ext:
+        scalar_mode && (operator_i == 7'b0100100) && operand_a_i[31] && (operand_b_i[4:0] == 5'd4) && (result_o[31:28] == {4{1'b1}});
+    cover popcnt_nonzero:
+        scalar_mode && (operator_i == 7'b0110100) && (result_o == 32'd16);
+}

@@ -1266,15 +1266,35 @@ public:
                     jw.writeProperty("body");
                     emitStmt(sub->getBody());
                 } else {
-                    jw.writeProperty("kind"); jw.writeValue(std::string_view("call"));
-                    jw.writeProperty("name"); jw.writeValue(call.getSubroutineName());
-                    jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
-                    jw.writeProperty("signed"); jw.writeValue(isSigned);
-                    jw.writeProperty("args");
-                    jw.startArray();
-                    for (auto* a : call.arguments())
-                        emitExpr(*a);
-                    jw.endArray();
+                    std::string_view sysName = call.getSubroutineName();
+                    bool isStaticQuery = (sysName == "$high" || sysName == "$low" ||
+                                          sysName == "$left" || sysName == "$right" ||
+                                          sysName == "$size" || sysName == "$bits" ||
+                                          sysName == "$clog2" || sysName == "$dimensions" ||
+                                          sysName == "$unpacked_dimensions");
+                    bool folded = false;
+                    if (isStaticQuery) {
+                        EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                        auto cv = expr.eval(evalCtx);
+                        if (cv.isInteger()) {
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                            jw.writeProperty("signed"); jw.writeValue(isSigned);
+                            jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                            folded = true;
+                        }
+                    }
+                    if (!folded) {
+                        jw.writeProperty("kind"); jw.writeValue(std::string_view("call"));
+                        jw.writeProperty("name"); jw.writeValue(sysName);
+                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                        jw.writeProperty("signed"); jw.writeValue(isSigned);
+                        jw.writeProperty("args");
+                        jw.startArray();
+                        for (auto* a : call.arguments())
+                            emitExpr(*a);
+                        jw.endArray();
+                    }
                 }
                 break;
             }

@@ -1,0 +1,52 @@
+// VeloFormal .vfc v1.1 Contract — ZipCPU/wbuart32 Synchronous UART FIFO (`ufifo.v`)
+// Replaces the inline `ifdef FORMAL block (verified with `--no-formal`) using a non-invasive
+// .vfc v1.1 contract with `initstate`, `let` aliases, `lemma` inductive helpers, and
+// 1-cycle push-to-empty data visibility on verbatim unmodified GPL-v3 RTL.
+// Note: `ufifo.v` (default `LGFLEN=4`) is a circular buffer with `FLEN-1 = 15` usable slots
+// (`wr_addr == rd_addr` means empty; `wr_addr + 1 == rd_addr` sets `will_overflow`).
+contract Wbuart32Ufifo for ufifo {
+    clock posedge i_clk;
+
+    // Ghost occupancy counter tracking exact FIFO fill level (`0..=15`)
+    ghost fill: logic[5] = 5'd0;
+
+    // .vfc v1.1 `let` aliases for clean FIFO event predicates
+    let full      = (fill == 5'd15);
+    let empty     = (fill == 5'd0);
+    let do_wr     = !i_reset && i_wr && (!full || i_rd);
+    let do_rd     = !i_reset && i_rd && !empty;
+    let fill_diff = zext(wr_addr - rd_addr, 5);
+
+    update {
+        fill <= i_reset ? 5'd0
+              : (do_wr && !do_rd) ? (fill + 5'd1)
+              : (!do_wr && do_rd) ? (fill - 5'd1)
+              : fill;
+    }
+
+    // Standard ZipCPU reset-at-initstate assumption
+    require start_in_reset: initstate => i_reset;
+
+    // Inductive helper lemmas (clearly separated from target properties in .vfc v1.1!)
+    lemma fill_in_bounds:     fill <= 5'd15;
+    lemma ptr_diff_matches:   fill == fill_diff;
+    lemma r_next_tracks_rd:   r_next == (rd_addr + 4'd1);
+    lemma will_ovf_matches:   will_overflow == (fill == 5'd15);
+    lemma will_udf_matches:   will_underflow == (fill == 5'd0);
+
+    // Target FIFO safety & status invariants
+    invariant empty_n_exact:      o_empty_n == !empty;
+    invariant reset_empties_fifo: (!initstate && prev(i_reset)) => (!o_empty_n && fill == 5'd0);
+    invariant o_err_exact:        o_err == (i_wr && full && !i_rd);
+
+    // Push-to-empty immediately exposes the written byte at `o_data` on the next cycle
+    operation push_into_empty when !i_reset && empty && i_wr && !i_rd {
+        ensure byte_visible_next after 1 cycles:
+            i_reset || (o_empty_n && (o_data == at_trigger(i_data)));
+    }
+
+    // Reachability witnesses: fill to full (15 entries), simultaneous read+write, and overflow error
+    cover reach_full:       !i_reset && full;
+    cover simultaneous_rw:  !i_reset && do_wr && do_rd && !empty;
+    cover hit_overflow_err: !i_reset && o_err;
+}
