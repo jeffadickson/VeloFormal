@@ -31,7 +31,7 @@ All examples are executed continuously in CI via [`examples_suite.rs`](../crates
 | 23 | [`23_silicon_gauntlet`](23_silicon_gauntlet/) | OpenTitan-style SV packages, 2D packed arrays, `interface`/`modport`, streaming & `case inside` | `PROVED`, `NON-VACUOUS`, `AutoCheck SAFE` |
 | 24 | [`24_hierarchical_compose`](24_hierarchical_compose/) | Automated Assume-Guarantee blackbox composition (`compose`) & traceable `vplan.json` | Clean `PROVED` & bad-caller `FAILED` |
 | 25 | [`25_zipcpu_formal`](25_zipcpu_formal/) | ZipCPU Formal Verification Corpus (12 iconic courseware & blog examples: native `.sby`/Verilog + `.vfc` DSL + `audit` + `compose`) | All 12 verified (`PROVED`, `NON-VACUOUS`, `AUDIT TRUSTWORTHY`, pitfalls caught) |
-| 26 | [`26_questa_formal_and_risc_cpus`](26_questa_formal_and_risc_cpus/) | Real-World Questa Formal (`formal_axi`, ICCAD '24 `eXpect`) & Formally Verified RISC / RISC-V CPUs (`YosysHQ/nerv`, `lowRISC/ibex`, `ZipCPU/zipcpu`) — Native vs `.vfc` | All 5 targets verified (`PROVED`, `NON-VACUOUS`, `X-FREE`, `AUDIT TRUSTWORTHY`) |
+| 26 | [`26_questa_formal_and_risc_cpus`](26_questa_formal_and_risc_cpus/) | Real-World Questa Formal (`formal_axi` + `demofull.v`, ICCAD '24 `eXpect` + `easyaxil.v`) & RISC / RISC-V CPUs (37-op RV32I `YosysHQ/nerv` + `bitwuzla` `riscv-formal`, full 20-file OpenTitan `lowRISC/ibex_core`, `ZipCPU` + exact Euclidean `div`) | All 5 targets verified (`PROVED`, `NON-VACUOUS`, `X-FREE`, up to `100%` mutation `AUDIT TRUSTWORTHY`) |
 
 ## Commands
 

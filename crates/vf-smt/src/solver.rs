@@ -77,6 +77,37 @@ pub struct TraceFrame {
     pub values: Vec<(String, ConstBits)>,
 }
 
+/// Resolve a solver binary name on `PATH`, falling back to `$HOME/.local/bin/<bin>`.
+pub fn resolve_solver_bin(solver_bin: &str) -> String {
+    let p = std::path::Path::new(solver_bin);
+    if p.components().count() > 1 {
+        return solver_bin.to_string();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(solver_bin);
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local = std::path::PathBuf::from(home)
+            .join(".local/bin")
+            .join(solver_bin);
+        if local.is_file() {
+            return local.to_string_lossy().into_owned();
+        }
+    }
+    solver_bin.to_string()
+}
+
+/// Returns true if `solver_bin` exists on `PATH` or in `$HOME/.local/bin`.
+pub fn is_solver_available(solver_bin: &str) -> bool {
+    let resolved = resolve_solver_bin(solver_bin);
+    std::path::Path::new(&resolved).is_file()
+}
+
 pub struct SmtSolver {
     child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
@@ -95,12 +126,16 @@ impl SmtSolver {
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             bail!("solver cancelled before spawn");
         }
-        let mut cmd = Command::new(solver_bin);
+        let resolved_bin = resolve_solver_bin(solver_bin);
+        let mut cmd = Command::new(&resolved_bin);
         let is_z3 = if solver_bin.contains("bitwuzla") {
-            cmd.args(["--smt2", "--incremental"]);
+            cmd.args(["--lang", "smt2", "--produce-models"]);
             false
         } else if solver_bin.contains("cvc5") {
             cmd.args(["--incremental", "--lang", "smt2"]);
+            false
+        } else if solver_bin.contains("boolector") {
+            cmd.args(["--smt2", "--incremental", "--model-gen"]);
             false
         } else {
             // Z3 default

@@ -358,7 +358,12 @@ pub fn coi_prune(m: &mut Module) {
             ExprKind::MemRead { mem, addr } => {
                 work_exprs.push(*addr);
                 if needed_mems.insert(*mem) {
-                    for mw in m.mem_writes.iter().filter(|w| w.mem == *mem) {
+                    for mw in m
+                        .mem_writes
+                        .iter()
+                        .chain(m.comb_mem_writes.iter())
+                        .filter(|w| w.mem == *mem)
+                    {
                         work_exprs.push(mw.addr);
                         work_exprs.push(mw.data);
                         work_exprs.push(mw.enable);
@@ -411,6 +416,7 @@ pub fn coi_prune(m: &mut Module) {
     m.comb.retain(|c| needed_sigs.contains(&c.signal));
     m.ffs.retain(|f| needed_sigs.contains(&f.signal));
     m.mem_writes.retain(|w| needed_mems.contains(&w.mem));
+    m.comb_mem_writes.retain(|w| needed_mems.contains(&w.mem));
 }
 
 /// Assume-guarantee blackboxing pass: abstracts every signal driven inside submodule instance

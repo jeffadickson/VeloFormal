@@ -1,0 +1,48 @@
+// VeloFormal .vfc v1.0 Contract — Unmodified ZipCPU/wb2axip Full AXI4 Subordinate (`demofull.v`)
+// Non-invasive 5-channel AXI4 contract verifying reset clearance, B/R backpressure payload
+// stability, legal OKAY/SLVERR responses (never EXOKAY 2'b01), low-power zeroing when !RVALID,
+// and real multi-beat burst completion on the production Apache-2.0 `demofull.v` RTL.
+contract Wb2AxipDemofullAxi4 for demofull {
+    clock posedge S_AXI_ACLK;
+
+    // Require active-low reset on cycle 0 and legal AXI4 manager channel stability
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !S_AXI_ARESETN;
+
+    require aw_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_AWVALID) && !prev(S_AXI_AWREADY))
+        => (S_AXI_AWVALID && S_AXI_AWADDR == prev(S_AXI_AWADDR) && S_AXI_AWID == prev(S_AXI_AWID) && S_AXI_AWLEN == prev(S_AXI_AWLEN) && S_AXI_AWBURST == prev(S_AXI_AWBURST));
+    require w_stable:  (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_WVALID) && !prev(S_AXI_WREADY))
+        => (S_AXI_WVALID && S_AXI_WDATA == prev(S_AXI_WDATA) && S_AXI_WSTRB == prev(S_AXI_WSTRB) && S_AXI_WLAST == prev(S_AXI_WLAST));
+    require ar_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_ARVALID) && !prev(S_AXI_ARREADY))
+        => (S_AXI_ARVALID && S_AXI_ARADDR == prev(S_AXI_ARADDR) && S_AXI_ARID == prev(S_AXI_ARID) && S_AXI_ARLEN == prev(S_AXI_ARLEN) && S_AXI_ARBURST == prev(S_AXI_ARBURST));
+
+    // Legal AXI4 bursts (2'b11 reserved)
+    require aw_burst_legal: S_AXI_AWVALID => S_AXI_AWBURST != 2'b11;
+    require ar_burst_legal: S_AXI_ARVALID => S_AXI_ARBURST != 2'b11;
+
+    // 1. Reset clears subordinate-driven VALID outputs on the cycle after reset
+    invariant rst_clears_valid: (!first_cycle && !prev(S_AXI_ARESETN)) => (!S_AXI_BVALID && !S_AXI_RVALID);
+
+    // 2. B-channel backpressure stability (VALID, BID, BRESP hold until BREADY)
+    invariant b_valid_holds: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_BVALID) && !prev(S_AXI_BREADY))
+        => (S_AXI_BVALID && S_AXI_BID == prev(S_AXI_BID) && S_AXI_BRESP == prev(S_AXI_BRESP));
+
+    // 3. R-channel backpressure stability (VALID, RID, RDATA, RRESP, RLAST hold until RREADY)
+    invariant r_valid_holds: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => (S_AXI_RVALID && S_AXI_RID == prev(S_AXI_RID) && S_AXI_RRESP == prev(S_AXI_RRESP) && S_AXI_RLAST == prev(S_AXI_RLAST));
+
+    // 4. Legal AXI4 responses (OKAY 2'b00; never EXOKAY 2'b01 when OPT_LOCK=0)
+    invariant bresp_okay: (!first_cycle && S_AXI_ARESETN && S_AXI_BVALID) => S_AXI_BRESP == 2'b00;
+    invariant rresp_okay: (!first_cycle && S_AXI_ARESETN && S_AXI_RVALID) => S_AXI_RRESP == 2'b00;
+
+    // 5. Backing RAM write enable never asserts during reset
+    invariant no_we_in_reset: (!first_cycle && !prev(S_AXI_ARESETN)) => !o_we;
+
+    // Witnesses: write response handshake and multi-beat read completion
+    cover b_handshake:   !first_cycle && S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY;
+    cover r_last_beat:   !first_cycle && S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY && S_AXI_RLAST;
+    cover mem_write_hit: !first_cycle && S_AXI_ARESETN && o_we && o_wstrb != 4'd0;
+}

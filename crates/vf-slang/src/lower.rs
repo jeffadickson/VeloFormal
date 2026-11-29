@@ -178,6 +178,7 @@ impl Lowerer {
         }
 
         let ff_sigs: HashSet<SignalId> = self.module.ffs.iter().map(|f| f.signal).collect();
+        let mut comb_sigs: HashSet<SignalId> = HashSet::new();
         for (sig, val) in std::mem::take(&mut self.comb_drivers) {
             if ff_sigs.contains(&sig) {
                 if self.inst.multi_driver_checks {
@@ -187,10 +188,37 @@ impl Lowerer {
                     );
                 }
             } else {
+                comb_sigs.insert(sig);
                 self.module.comb.push(CombAssign {
                     signal: sig,
                     value: val,
                 });
+            }
+        }
+
+        // Undriven internal `reg`/`logic` variables (!is_net, not top-level ports, not
+        // explicitly marked anyseq) retain their initial value across cycles:
+        // - with an explicit initializer `c`: constant `c`
+        // - without an initializer (e.g. riscv-formal `rvformal_rand_const_reg`): `AnyConst`
+        for s_decl in &design.signals {
+            if s_decl.is_net {
+                continue;
+            }
+            if let Some(sig) = self.module.find_signal(&s_decl.name) {
+                if ff_sigs.contains(&sig) || comb_sigs.contains(&sig) {
+                    continue;
+                }
+                if self.module.signal(sig).kind == SignalKind::Wire {
+                    if let Some(init_c) = self.inits.get(&sig).cloned() {
+                        let c_expr = self.module.intern(init_c.width, ExprKind::Const(init_c));
+                        self.module.comb.push(CombAssign {
+                            signal: sig,
+                            value: c_expr,
+                        });
+                    } else {
+                        self.module.signal_mut(sig).kind = SignalKind::AnyConst;
+                    }
+                }
             }
         }
 
@@ -364,6 +392,31 @@ impl Lowerer {
                     }
                 }
                 bail!("unsupported range-select in continuous assignment LHS")
+            }
+            Expr::MemSelect {
+                value, selector, ..
+            } => {
+                if let Expr::Ref { name, .. } = value.as_ref() {
+                    if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                        let mem = self.module.memory(mem_id);
+                        let aw = mem.addr_width;
+                        let dw = mem.data_width;
+                        let empty_env = HashMap::new();
+                        let addr_raw = self.lower_expr(selector, &empty_env)?;
+                        let addr = self.module.resize(addr_raw, aw, false);
+                        let data = self.module.resize(rhs, dw, false);
+                        let enable = self.module.c_bool(true);
+                        self.module.comb_mem_writes.push(MemWrite {
+                            mem: mem_id,
+                            addr,
+                            data,
+                            enable,
+                            clock: None,
+                        });
+                        return Ok(());
+                    }
+                }
+                bail!("unknown memory in continuous assignment LHS")
             }
             _ => bail!("unsupported continuous assignment LHS: {lhs:?}"),
         }
@@ -568,6 +621,7 @@ impl Lowerer {
         let mut mem_writes: Vec<MemWrite> = Vec::new();
         let en = self.module.c_bool(true);
         self.lower_stmt(stmt, en, &mut env, &mut nba_writes, &mut mem_writes, false, None)?;
+        self.module.comb_mem_writes.extend(mem_writes);
         for (sig, val) in nba_writes {
             env.entry(sig).or_insert(val);
         }
@@ -761,6 +815,15 @@ impl Lowerer {
                 then,
                 else_branch,
             } => {
+                if let Some(const_cond) = self.try_eval_i64(cond) {
+                    if const_cond != 0 {
+                        return self.lower_stmt(then, guard, env, nba, mem_writes, is_clocked, clock);
+                    } else if let Some(eb) = else_branch {
+                        return self.lower_stmt(eb, guard, env, nba, mem_writes, is_clocked, clock);
+                    } else {
+                        return Ok(());
+                    }
+                }
                 let saved_g = self.cur_guard;
                 self.cur_guard = guard;
                 let cond_raw = self.lower_expr(cond, env)?;
@@ -1719,6 +1782,32 @@ impl Lowerer {
         }
     }
 
+    /// Evaluate the current value of an LHS base expression for read-modify-write updates
+    /// (handles signals, procedural local variables, packed struct fields, and unpacked memories).
+    fn lower_lhs_base(
+        &mut self,
+        lhs: &Expr,
+        target: &HashMap<SignalId, ExprId>,
+        is_nba: bool,
+    ) -> Result<ExprId> {
+        if let Expr::Ref { name, width, .. } = lhs {
+            if let Some(sig) = self.module.find_signal(name) {
+                return Ok(target
+                    .get(&sig)
+                    .copied()
+                    .unwrap_or_else(|| self.module.sig_expr(sig)));
+            }
+            if !is_nba {
+                return Ok(self
+                    .local_exprs
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| self.module.c_u64((*width).max(1), 0)));
+            }
+        }
+        self.lower_expr(lhs, target)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_write(
         &mut self,
@@ -1766,20 +1855,11 @@ impl Lowerer {
                 width,
                 ..
             } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let base = target
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.sig_expr(sig));
-                        let lo = *bit_offset as u32;
-                        let hi = lo + *width - 1;
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        target.insert(sig, updated);
-                        return Ok(());
-                    }
-                }
-                bail!("unsupported packed struct field assignment LHS")
+                let base = self.lower_lhs_base(value, target, is_nba)?;
+                let lo = *bit_offset as u32;
+                let hi = lo + *width - 1;
+                let updated = self.module.update_slice(base, hi, lo, rhs);
+                self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock)
             }
             Expr::BitSelect {
                 width,
@@ -1789,61 +1869,51 @@ impl Lowerer {
                 range_right,
                 ..
             } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let base = target
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.sig_expr(sig));
-                        let elem_w = (*width).max(1);
-                        if let Some(idx) =
-                            self.try_eval_const(selector, 32, true).and_then(|c| c.to_u64())
-                        {
-                            let elem_idx =
-                                self.normalize_bit_index(idx as i64, *range_left, *range_right);
-                            let lo = elem_idx * elem_w;
-                            let hi = lo + elem_w - 1;
-                            let updated = self.module.update_slice(base, hi, lo, rhs);
-                            target.insert(sig, updated);
-                            return Ok(());
-                        } else {
-                            let w = self.module.signal(sig).width;
-                            let num_elems = (w / elem_w).max(1);
-                            let sel_e = self.lower_expr(selector, target)?;
-                            if self.inst.oob_bitselect_checks {
-                                self.emit_bitselect_oob_check(
-                                    "write",
-                                    sel_e,
-                                    selector.is_signed(),
-                                    num_elems,
-                                    *range_left,
-                                    *range_right,
-                                    guard,
-                                );
-                            }
-                            let sel_w = self.module.resize(sel_e, w, false);
-                            let bit_shift = if elem_w == 1 {
-                                sel_w
-                            } else {
-                                let ew_c = self.module.c_u64(w, elem_w as u64);
-                                self.module.intern(w, ExprKind::Mul(sel_w, ew_c))
-                            };
-                            let elem_mask = self.module.c_bits(
-                                ConstBits::new(elem_w, "1".repeat(elem_w as usize)).resize_zext(w),
-                            );
-                            let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
-                            let not_mask = self.module.not(mask);
-                            let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
-                            let rhs_sized = self.module.resize(rhs, elem_w, false);
-                            let rhs_zext = self.module.resize(rhs_sized, w, false);
-                            let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
-                            let updated = self.module.intern(w, ExprKind::Or(cleared, shifted));
-                            target.insert(sig, updated);
-                            return Ok(());
-                        }
+                let base = self.lower_lhs_base(value, target, is_nba)?;
+                let w = self.module.width(base);
+                let elem_w = (*width).max(1);
+                let updated = if let Some(idx) = self
+                    .try_eval_const(selector, 32, true)
+                    .and_then(|c| c.to_u64())
+                {
+                    let elem_idx =
+                        self.normalize_bit_index(idx as i64, *range_left, *range_right);
+                    let lo = elem_idx * elem_w;
+                    let hi = lo + elem_w - 1;
+                    self.module.update_slice(base, hi, lo, rhs)
+                } else {
+                    let num_elems = (w / elem_w).max(1);
+                    let sel_e = self.lower_expr(selector, target)?;
+                    if self.inst.oob_bitselect_checks {
+                        self.emit_bitselect_oob_check(
+                            "write",
+                            sel_e,
+                            selector.is_signed(),
+                            num_elems,
+                            *range_left,
+                            *range_right,
+                            guard,
+                        );
                     }
-                }
-                bail!("unsupported bit-select assignment LHS")
+                    let sel_w = self.module.resize(sel_e, w, false);
+                    let bit_shift = if elem_w == 1 {
+                        sel_w
+                    } else {
+                        let ew_c = self.module.c_u64(w, elem_w as u64);
+                        self.module.intern(w, ExprKind::Mul(sel_w, ew_c))
+                    };
+                    let elem_mask = self.module.c_bits(
+                        ConstBits::new(elem_w, "1".repeat(elem_w as usize)).resize_zext(w),
+                    );
+                    let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
+                    let not_mask = self.module.not(mask);
+                    let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
+                    let rhs_sized = self.module.resize(rhs, elem_w, false);
+                    let rhs_zext = self.module.resize(rhs_sized, w, false);
+                    let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
+                    self.module.intern(w, ExprKind::Or(cleared, shifted))
+                };
+                self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock)
             }
             Expr::RangeSelect {
                 width,
@@ -1856,83 +1926,57 @@ impl Lowerer {
                 range_right,
                 ..
             } => {
-                if let Expr::Ref { name, width: val_w, .. } = value.as_ref() {
-                    let sig_opt = self.module.find_signal(name);
-                    let base_opt = if let Some(sig) = sig_opt {
-                        Some(
-                            target
-                                .get(&sig)
-                                .copied()
-                                .unwrap_or_else(|| self.module.sig_expr(sig)),
-                        )
-                    } else if !is_nba {
-                        Some(
-                            self.local_exprs
-                                .get(name)
-                                .copied()
-                                .unwrap_or_else(|| self.module.c_u64((*val_w).max(1), 0)),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(base) = base_opt {
-                        let w = self.module.width(base);
-                        let slice_w = (*width).max(1);
-                        let eff_left_const = left_const
-                            .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
-                        let updated_opt = match (sel_kind.as_str(), eff_left_const, right_const) {
-                            ("simple", Some(l), Some(r)) => {
-                                let hi = self.normalize_bit_index(l, *range_left, *range_right);
-                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                                let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                                Some(self.module.update_slice(base, hi, lo, rhs))
-                            }
-                            ("indexed_up", Some(base_idx), _) => {
-                                let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                                let hi = lo + slice_w - 1;
-                                Some(self.module.update_slice(base, hi, lo, rhs))
-                            }
-                            ("indexed_down", Some(base_idx), _) => {
-                                let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                                let lo = hi + 1 - slice_w;
-                                Some(self.module.update_slice(base, hi, lo, rhs))
-                            }
-                            ("indexed_up" | "indexed_down", None, _) => {
-                                if let Some(base_expr) = left.as_ref() {
-                                    let shift_raw = self.lower_expr(base_expr, target)?;
-                                    let shift_w = self.module.resize(shift_raw, w, false);
-                                    let bit_shift = if sel_kind == "indexed_down" {
-                                        let off = self.module.c_u64(w, (slice_w - 1) as u64);
-                                        self.module.intern(w, ExprKind::Sub(shift_w, off))
-                                    } else {
-                                        shift_w
-                                    };
-                                    let elem_mask = self.module.c_bits(
-                                        ConstBits::new(slice_w, "1".repeat(slice_w as usize))
-                                            .resize_zext(w),
-                                    );
-                                    let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
-                                    let not_mask = self.module.not(mask);
-                                    let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
-                                    let rhs_sized = self.module.resize(rhs, slice_w, false);
-                                    let rhs_zext = self.module.resize(rhs_sized, w, false);
-                                    let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
-                                    Some(self.module.intern(w, ExprKind::Or(cleared, shifted)))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(updated) = updated_opt {
-                            if let Some(sig) = sig_opt {
-                                target.insert(sig, updated);
+                let base = self.lower_lhs_base(value, target, is_nba)?;
+                let w = self.module.width(base);
+                let slice_w = (*width).max(1);
+                let eff_left_const = left_const
+                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                let updated_opt = match (sel_kind.as_str(), eff_left_const, right_const) {
+                    ("simple", Some(l), Some(r)) => {
+                        let hi = self.normalize_bit_index(l, *range_left, *range_right);
+                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                        let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+                        Some(self.module.update_slice(base, hi, lo, rhs))
+                    }
+                    ("indexed_up", Some(base_idx), _) => {
+                        let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let hi = lo + slice_w - 1;
+                        Some(self.module.update_slice(base, hi, lo, rhs))
+                    }
+                    ("indexed_down", Some(base_idx), _) => {
+                        let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let lo = hi + 1 - slice_w;
+                        Some(self.module.update_slice(base, hi, lo, rhs))
+                    }
+                    ("indexed_up" | "indexed_down", None, _) => {
+                        if let Some(base_expr) = left.as_ref() {
+                            let shift_raw = self.lower_expr(base_expr, target)?;
+                            let shift_w = self.module.resize(shift_raw, w, false);
+                            let bit_shift = if sel_kind == "indexed_down" {
+                                let off = self.module.c_u64(w, (slice_w - 1) as u64);
+                                self.module.intern(w, ExprKind::Sub(shift_w, off))
                             } else {
-                                self.local_exprs.insert(name.clone(), updated);
-                            }
-                            return Ok(());
+                                shift_w
+                            };
+                            let elem_mask = self.module.c_bits(
+                                ConstBits::new(slice_w, "1".repeat(slice_w as usize))
+                                    .resize_zext(w),
+                            );
+                            let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
+                            let not_mask = self.module.not(mask);
+                            let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
+                            let rhs_sized = self.module.resize(rhs, slice_w, false);
+                            let rhs_zext = self.module.resize(rhs_sized, w, false);
+                            let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
+                            Some(self.module.intern(w, ExprKind::Or(cleared, shifted)))
+                        } else {
+                            None
                         }
                     }
+                    _ => None,
+                };
+                if let Some(updated) = updated_opt {
+                    return self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock);
                 }
                 bail!("unsupported range-select assignment LHS")
             }

@@ -18,6 +18,8 @@ pub struct SignalDecl {
     pub init: Option<Expr>,
     #[serde(default)]
     pub attrs: Vec<String>,
+    #[serde(default)]
+    pub is_net: bool,
 }
 
 #[derive(Debug, Deserialize)]

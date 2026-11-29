@@ -69,6 +69,39 @@ pub fn encode_step(
         let rhs = emit_expr_dag(m, ca.value, step, &comb_tag, &mut expr_names, &mut out);
         let _ = writeln!(out, "(assert (= {} {rhs}))", sig_name(ca.signal, step));
     }
+    for mem in &m.memories {
+        let cwrites: Vec<&vf_ir::MemWrite> = m
+            .comb_mem_writes
+            .iter()
+            .filter(|w| w.mem == mem.id)
+            .collect();
+        if !cwrites.is_empty() {
+            let base = format!("m{}_cbase_t{step}", mem.id.0);
+            let _ = writeln!(
+                out,
+                "(declare-fun {base} () (Array (_ BitVec {}) (_ BitVec {})))",
+                mem.addr_width, mem.data_width
+            );
+            let mut cur = base;
+            for (wi, mw) in cwrites.iter().enumerate() {
+                let addr = emit_expr_dag(m, mw.addr, step, &comb_tag, &mut expr_names, &mut out);
+                let data = emit_expr_dag(m, mw.data, step, &comb_tag, &mut expr_names, &mut out);
+                let en = emit_expr_dag(m, mw.enable, step, &comb_tag, &mut expr_names, &mut out);
+                let next_arr = format!("m{}_cw{wi}_t{step}", mem.id.0);
+                let _ = writeln!(
+                    out,
+                    "(declare-fun {next_arr} () (Array (_ BitVec {}) (_ BitVec {})))",
+                    mem.addr_width, mem.data_width
+                );
+                let _ = writeln!(
+                    out,
+                    "(assert (= {next_arr} (ite (= {en} #b1) (store {cur} {addr} {data}) {cur})))"
+                );
+                cur = next_arr;
+            }
+            let _ = writeln!(out, "(assert (= {} {cur}))", mem_name(mem.id, step));
+        }
+    }
 
     // 4. Initial state constraints.
     if apply_init {
@@ -123,14 +156,27 @@ pub fn encode_step(
             );
         }
 
-        // Memory transitions (apply all writes to each memory sequentially in `prev` frame).
+        // Memory transitions (apply all writes to each sequential memory in `prev` frame).
         for mem in &m.memories {
+            if m.comb_mem_writes.iter().any(|w| w.mem == mem.id) {
+                continue;
+            }
             let mut cur = mem_name(mem.id, prev);
-            for mw in m.mem_writes.iter().filter(|w| w.mem == mem.id) {
+            for (wi, mw) in m.mem_writes.iter().filter(|w| w.mem == mem.id).enumerate() {
                 let addr = emit_expr_dag(m, mw.addr, prev, &next_tag, &mut prev_cache, &mut out);
                 let data = emit_expr_dag(m, mw.data, prev, &next_tag, &mut prev_cache, &mut out);
                 let en = emit_expr_dag(m, mw.enable, prev, &next_tag, &mut prev_cache, &mut out);
-                cur = format!("(ite (= {en} #b1) (store {cur} {addr} {data}) {cur})");
+                let next_arr = format!("m{}_sw{wi}_t{step}", mem.id.0);
+                let _ = writeln!(
+                    out,
+                    "(declare-fun {next_arr} () (Array (_ BitVec {}) (_ BitVec {})))",
+                    mem.addr_width, mem.data_width
+                );
+                let _ = writeln!(
+                    out,
+                    "(assert (= {next_arr} (ite (= {en} #b1) (store {cur} {addr} {data}) {cur})))"
+                );
+                cur = next_arr;
             }
             let _ = writeln!(out, "(assert (= {} {cur}))", mem_name(mem.id, step));
         }

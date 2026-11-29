@@ -179,7 +179,11 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                         } else if parts[0] == "smtbmc" || parts[0] == "btor" {
                             let mut solver = "z3".to_string();
                             for &tok in &parts[1..] {
-                                if tok == "z3" || tok == "bitwuzla" || tok == "cvc5" {
+                                if tok == "z3"
+                                    || tok == "bitwuzla"
+                                    || tok == "cvc5"
+                                    || tok == "boolector"
+                                {
                                     solver = tok.to_string();
                                 }
                             }

@@ -3,7 +3,7 @@ mode prove
 depth 10
 
 [engines]
-smtbmc
+smtbmc bitwuzla
 
 [script]
 read -sv defines.sv rvfi_imem_check.sv imemcheck.sv nerv.sv

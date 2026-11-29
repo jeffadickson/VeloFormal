@@ -1,0 +1,83 @@
+// VeloFormal .vfc v1.0 Contract — ICCAD '24 `axi-security/eXpect` on Unmodified `ZipCPU/wb2axip` `easyaxil.v`
+// Verifies the eXpect AXI4-Lite security properties (Reset Sanitization P_7/P_14, Backpressure
+// Data/Response Stability P_3/P_8/P_9, EXOKAY Prohibition P_10, Read Data Invalidation P_16)
+// PLUS 4-state X-Check (`xfree`) and 4-gate mutation auditing directly on unmodified Apache-2.0
+// `easyaxil.v` (`-G OPT_LOWPOWER=1 --no-formal`) — zero custom DUT needed!
+contract ExpectOnEasyAxil for easyaxil {
+    clock posedge S_AXI_ACLK;
+
+    // Require active-low reset on cycle 0 and AXI4-Lite manager stability (P_3..P_8)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !S_AXI_ARESETN;
+
+    require m_rst_clear: (!first_cycle && !prev(S_AXI_ARESETN))
+        => (!S_AXI_ARVALID && !S_AXI_AWVALID && !S_AXI_WVALID);
+    require m_ar_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_ARVALID) && !prev(S_AXI_ARREADY))
+        => (S_AXI_ARVALID && S_AXI_ARADDR == prev(S_AXI_ARADDR) && S_AXI_ARPROT == prev(S_AXI_ARPROT));
+    require m_aw_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_AWVALID) && !prev(S_AXI_AWREADY))
+        => (S_AXI_AWVALID && S_AXI_AWADDR == prev(S_AXI_AWADDR) && S_AXI_AWPROT == prev(S_AXI_AWPROT));
+    require m_w_stable:  (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_WVALID)  && !prev(S_AXI_WREADY))
+        => (S_AXI_WVALID  && S_AXI_WDATA == prev(S_AXI_WDATA)   && S_AXI_WSTRB == prev(S_AXI_WSTRB));
+
+    // P_3_R & P_3_B: Subordinate VALID persistence under backpressure
+    invariant p3_r_valid_hold: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => S_AXI_RVALID;
+    invariant p3_b_valid_hold: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_BVALID) && !prev(S_AXI_BREADY))
+        => S_AXI_BVALID;
+
+    // P_7 & P_14: Reset Sanitization (VALIDs, RDATA, RRESP, BRESP all zeroed after reset)
+    invariant p7_p14_reset_sanitize: (!first_cycle && !prev(S_AXI_ARESETN))
+        => (!S_AXI_RVALID && !S_AXI_BVALID && S_AXI_RDATA == 32'd0 && S_AXI_RRESP == 2'b00 && S_AXI_BRESP == 2'b00);
+
+    // P_8_R, P_9_R, P_9_B: Sensitive Data & Response Stability under Backpressure
+    invariant p8_r_rdata_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => (S_AXI_RDATA == prev(S_AXI_RDATA));
+    invariant p9_r_rresp_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => (S_AXI_RRESP == prev(S_AXI_RRESP));
+    invariant p9_b_bresp_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN) && prev(S_AXI_BVALID) && !prev(S_AXI_BREADY))
+        => (S_AXI_BRESP == prev(S_AXI_BRESP));
+
+    // P_10_B & P_10_R: AXI4-Lite Error Handling (EXOKAY 2'b01 prohibited)
+    invariant p10_b_no_exokay: (S_AXI_ARESETN && S_AXI_BVALID) => (S_AXI_BRESP != 2'b01);
+    invariant p10_r_no_exokay: (S_AXI_ARESETN && S_AXI_RVALID) => (S_AXI_RRESP != 2'b01);
+
+    // P_16: Read Data Invalidation (prevents stale secret leakage when !RVALID with OPT_LOWPOWER=1)
+    invariant p16_rdata_zero_when_invalid: (S_AXI_ARESETN && !S_AXI_RVALID) => (S_AXI_RDATA == 32'd0);
+
+    // Register bank write-then-read functional integrity across all 4 easyaxil banks (r0..r3)
+    operation write_bank0 when !first_cycle && S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_AWREADY && S_AXI_WVALID && S_AXI_WREADY && S_AXI_AWADDR[3:2] == 2'b00 && S_AXI_WSTRB == 4'hf {
+        ensure bank0_updated after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && r0 == at_trigger(S_AXI_WDATA));
+    }
+    operation write_bank1 when !first_cycle && S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_AWREADY && S_AXI_WVALID && S_AXI_WREADY && S_AXI_AWADDR[3:2] == 2'b01 && S_AXI_WSTRB == 4'hf {
+        ensure bank1_updated after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && r1 == at_trigger(S_AXI_WDATA));
+    }
+    operation write_bank2 when !first_cycle && S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_AWREADY && S_AXI_WVALID && S_AXI_WREADY && S_AXI_AWADDR[3:2] == 2'b10 && S_AXI_WSTRB == 4'hf {
+        ensure bank2_updated after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && r2 == at_trigger(S_AXI_WDATA));
+    }
+    operation write_bank3 when !first_cycle && S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_AWREADY && S_AXI_WVALID && S_AXI_WREADY && S_AXI_AWADDR[3:2] == 2'b11 && S_AXI_WSTRB == 4'hf {
+        ensure bank3_updated after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && r3 == at_trigger(S_AXI_WDATA));
+    }
+    operation read_bank when !first_cycle && S_AXI_ARESETN && S_AXI_ARVALID && S_AXI_ARREADY {
+        ensure read_returns_selected_bank after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_RVALID && S_AXI_RDATA == (
+                at_trigger(S_AXI_ARADDR[3:2]) == 2'b00 ? at_trigger(r0) :
+                at_trigger(S_AXI_ARADDR[3:2]) == 2'b01 ? at_trigger(r1) :
+                at_trigger(S_AXI_ARADDR[3:2]) == 2'b10 ? at_trigger(r2) :
+                at_trigger(r3)
+            ));
+    }
+
+    // 4-state X-Check: all security-critical AXI4-Lite subordinate outputs are X-free after reset
+    xfree S_AXI_RVALID, S_AXI_BVALID, S_AXI_RDATA, S_AXI_RRESP, S_AXI_BRESP;
+
+    // Reachability witnesses
+    cover write_handshake: !first_cycle && S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY;
+    cover read_nonzero:    !first_cycle && S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY && S_AXI_RDATA != 32'd0;
+}

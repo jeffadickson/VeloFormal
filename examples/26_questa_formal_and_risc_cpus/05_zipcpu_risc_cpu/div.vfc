@@ -1,22 +1,48 @@
 // VeloFormal .vfc v1.0 Contract — ZipCPU 32-bit Hardware Divider (`div.v`)
-// Proves the core ZipCPU divider control protocol: busy/valid mutual exclusion,
-// single-cycle `o_valid` pulse, reset clearing, internal busy consistency, and
-// 2-cycle divide-by-zero error reporting (`o_err`).
-contract ZipCpuDivProtocol for div {
+// Full white-box + protocol proof replacing ZipCPU's inline `ifdef FORMAL block
+// (verified with `--no-formal`), including Dan Gisselquist's ghost bit-mask register
+// `f_bits_set` and all internal divider invariants (`r_z`, `w_n`, `zero_divisor`,
+// `r_dividend` cleared bits, `r_bit` shift-register alignment, and 2-cycle div-by-zero).
+contract ZipCpuDivWhitebox for div {
     clock posedge i_clk;
 
+    // Require initial synchronous reset (matching `initial assume(i_reset)` in div.v)
+    ghost first_cycle: bool = true;
+    // Ghost shift register mirroring `f_bits_set` from ZipCPU's `div.v` formal block:
+    // tracks the exact bit-mask of quotient bits resolved so far (`(1 << r_bit) - 1`).
+    ghost f_bits_set: logic[33] = 33'd0;
+
+    update {
+        first_cycle <= false;
+        f_bits_set <= (i_reset || i_wr)
+            ? 33'd0
+            : ((r_busy && !pre_sign) ? {f_bits_set[31:0], 1'b1} : f_bits_set);
+    }
+
+    require start_in_reset:   first_cycle => i_reset;
     // ZipCPU caller protocol: never issue a new divide while busy or during reset
     require no_wr_when_busy:  !i_wr || (!o_busy && !i_reset);
 
-    // Core ZipCPU protocol invariants (from `div.v` header comments)
-    invariant busy_valid_mutex: !(o_busy && o_valid);
+    // Core ZipCPU protocol invariants
+    invariant busy_valid_mutex:   !(o_busy && o_valid);
     invariant valid_single_cycle: prev(o_valid) => !o_valid;
     invariant err_implies_valid:  o_err => o_valid;
     invariant internal_busy_sub:  r_busy => o_busy;
-    invariant sign_only_when_active: r_sign => (o_busy || o_valid);
+    invariant sign_only_when_act: r_sign => (o_busy || o_valid);
 
-    // Reset immediately clears all control outputs on the following cycle
-    invariant reset_clears_ctrl: prev(i_reset) => (!o_busy && !o_valid && !o_err && !r_busy);
+    // Reset immediately clears control & datapath state on the following cycle
+    invariant reset_clears_state: prev(i_reset) =>
+        (!o_busy && !o_valid && !o_err && !r_busy && r_bit == 5'd0 && !last_bit && !pre_sign && o_quotient == 32'd0 && !r_c && r_divisor == 32'd0);
+
+    // White-box invariants matching ZipCPU `div.v` lines 478-560
+    invariant pre_sign_only_after_wr: prev(!i_wr) => !pre_sign;
+    invariant bits_set_matches_rbit:  r_busy => (((33'd1 << {28'd0, r_bit}) - 33'd1) == f_bits_set);
+    invariant bits_set_full_on_valid: (o_valid && !o_err) => (!f_bits_set[32] && f_bits_set[31:0] == 32'hffffffff);
+    invariant rz_matches_valid:       (o_valid && !o_err) => (r_z == (o_quotient == 32'd0));
+    invariant rz_matches_busy:        o_busy => (r_z == ((o_quotient & f_bits_set[31:0]) == 32'd0));
+    invariant wn_matches_sign_bit:    (o_valid && !o_err) => (w_n == o_quotient[31]);
+    invariant dividend_low_cleared:   r_busy => ((f_bits_set[31:0] & r_dividend[31:0]) == 32'd0);
+    invariant zero_divisor_flag:      r_busy => ((r_divisor == 32'd0) == zero_divisor);
 
     // Any divide request asserts `o_busy` on the next cycle
     operation start_div when !i_reset && i_wr {

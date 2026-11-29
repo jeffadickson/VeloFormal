@@ -328,6 +328,8 @@ pub struct Module {
     pub comb: Vec<CombAssign>,
     pub ffs: Vec<Ff>,
     pub mem_writes: Vec<MemWrite>,
+    #[serde(default)]
+    pub comb_mem_writes: Vec<MemWrite>,
     pub properties: Vec<Property>,
     /// Optional clock domain for properties declared inside clocked `always @(posedge/negedge clk)` blocks.
     #[serde(default)]
@@ -595,10 +597,14 @@ impl Module {
     /// Replace a constant bit slice `[hi:lo]` inside `base` with `replacement`.
     pub fn update_slice(&mut self, base: ExprId, hi: u32, lo: u32, replacement: ExprId) -> ExprId {
         let w = self.width(base);
-        let rep = self.resize(replacement, hi - lo + 1, false);
+        if lo >= w || hi < lo {
+            return base;
+        }
+        let eff_hi = hi.min(w - 1);
+        let rep = self.resize(replacement, eff_hi - lo + 1, false);
         let mut parts = Vec::new();
-        if hi + 1 < w {
-            parts.push(self.slice(base, w - 1, hi + 1));
+        if eff_hi + 1 < w {
+            parts.push(self.slice(base, w - 1, eff_hi + 1));
         }
         parts.push(rep);
         if lo > 0 {

@@ -184,6 +184,7 @@ public:
                             init,
                             &vs,
                             std::move(attrs),
+                            isNet,
                         });
                     }
                     else if (ty.isUnpackedArray()) {
@@ -258,6 +259,7 @@ public:
         const Expression* initializer;
         const ValueSymbol* sym;
         std::vector<std::string> attrs;
+        bool isNet;
     };
 
     struct MemInfo {
@@ -301,6 +303,23 @@ public:
             auto* extExpr = conn->getExpression();
             if (!extExpr)
                 continue;
+            // Unpacked array ports (e.g. lowRISC/ibex ic_tag_rdata_i [IC_NUM_WAYS]) are lowered
+            // as memories, not scalar signals: alias the submodule symbol to the parent memory.
+            if (auto* vs = ps->internalSymbol->as_if<ValueSymbol>()) {
+                if (!vs->getType().getCanonicalType().isIntegral()) {
+                    const Expression* targetExpr = extExpr;
+                    if (auto* ae = extExpr->as_if<AssignmentExpression>()) {
+                        targetExpr = &ae->left();
+                    }
+                    if (auto* nv = targetExpr->as_if<NamedValueExpression>()) {
+                        auto pit = symNames.find(&nv->symbol);
+                        if (pit != symNames.end()) {
+                            symNames[ps->internalSymbol] = pit->second;
+                        }
+                    }
+                    continue;
+                }
+            }
             if (ps->direction == ArgumentDirection::In) {
                 portInputAssigns.emplace_back(it->second, extExpr);
             }
@@ -333,6 +352,19 @@ public:
                     auto& ca = member.as<ContinuousAssignSymbol>();
                     auto& expr = ca.getAssignment();
                     if (auto* assign = expr.as_if<AssignmentExpression>()) {
+                        if (!assign->left().type->getCanonicalType().isIntegral()) {
+                            // Whole unpacked-array continuous assign (e.g. ibex_if_stage
+                            // `assign unused_tag_ram_input = ic_tag_rdata_i;`): alias if simple ref.
+                            if (auto* lnv = assign->left().as_if<NamedValueExpression>()) {
+                                if (auto* rnv = assign->right().as_if<NamedValueExpression>()) {
+                                    auto rit = symNames.find(&rnv->symbol);
+                                    if (rit != symNames.end()) {
+                                        symNames[&lnv->symbol] = rit->second;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         continuousAssigns.push_back(AssignInfo{
                             &assign->left(),
                             &assign->right(),
@@ -389,6 +421,7 @@ public:
             jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(s.width));
             jw.writeProperty("signed"); jw.writeValue(s.isSigned);
             jw.writeProperty("direction"); jw.writeValue(s.direction);
+            jw.writeProperty("is_net"); jw.writeValue(s.isNet);
             if (s.initializer) {
                 jw.writeProperty("init");
                 emitExpr(*s.initializer);

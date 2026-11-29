@@ -186,6 +186,11 @@ pub fn optimize(module: &mut Module) {
         mw.data = remap[mw.data.0];
         mw.enable = remap[mw.enable.0];
     }
+    for mw in &mut module.comb_mem_writes {
+        mw.addr = remap[mw.addr.0];
+        mw.data = remap[mw.data.0];
+        mw.enable = remap[mw.enable.0];
+    }
     for p in &mut module.properties {
         p.cond = remap[p.cond.0];
         p.en = remap[p.en.0];
@@ -679,6 +684,11 @@ fn apply_signal_subst(module: &mut Module, subst: &HashMap<SignalId, ExprId>) {
         }
     }
     for mw in &mut module.mem_writes {
+        mw.addr = remap[mw.addr.0];
+        mw.data = remap[mw.data.0];
+        mw.enable = remap[mw.enable.0];
+    }
+    for mw in &mut module.comb_mem_writes {
         mw.addr = remap[mw.addr.0];
         mw.data = remap[mw.data.0];
         mw.enable = remap[mw.enable.0];
