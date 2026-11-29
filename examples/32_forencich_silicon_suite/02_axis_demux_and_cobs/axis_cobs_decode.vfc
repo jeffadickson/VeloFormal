@@ -1,0 +1,22 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-axis COBS Decoder (`axis_cobs_decode.v`)
+// Proves AXI-Stream output protocol compliance (valid/data/tlast/tuser stability under
+// backpressure and synchronous reset deassertion) on verbatim upstream COBS decoder RTL.
+contract ForencichAxisCobsDecode for axis_cobs_decode {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Synchronous reset clears output valid
+    invariant reset_clears_tvalid:
+        (!initstate && prev(rst)) => !m_axis_tvalid;
+
+    // 2. AXI-Stream valid and payload stability under backpressure
+    invariant output_stable_under_backpressure:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid) && !prev(m_axis_tready))
+        => (m_axis_tvalid
+            && m_axis_tdata == prev(m_axis_tdata)
+            && m_axis_tlast == prev(m_axis_tlast)
+            && m_axis_tuser == prev(m_axis_tuser));
+
+    cover witness_decoded_beat: m_axis_tvalid && m_axis_tready;
+    cover witness_decoded_last: m_axis_tvalid && m_axis_tready && m_axis_tlast;
+}

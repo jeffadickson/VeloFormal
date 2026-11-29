@@ -1,0 +1,26 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-uart RX (`uart_rx.v`)
+// Proves reset safety, AXI-Stream output valid stability while stalled, and
+// overrun-implies-prev-valid on verbatim upstream RTL.
+// (Note: VeloFormal PDR at depth 153 revealed that upstream uart_rx.v sets
+//  `overrun_error_reg <= m_axis_tvalid_reg` even when `m_axis_tready` coincides
+//  with stop-bit arrival, so overrun implies `prev(m_axis_tvalid)` rather than `!prev(m_axis_tready)`.)
+contract ForencichUartRx for uart_rx {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Synchronous reset clears valid, busy, and both error flags
+    invariant reset_clears_all:
+        (!initstate && prev(rst)) => (!m_axis_tvalid && !busy && !overrun_error && !frame_error);
+
+    // 2. While output is stalled (!m_axis_tready), valid stays asserted
+    invariant tvalid_holds_while_stalled:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid) && !prev(m_axis_tready))
+        => m_axis_tvalid;
+
+    // 3. Overrun error only fires when a previous valid byte was present
+    invariant overrun_implies_prev_valid:
+        (!initstate && overrun_error) => prev(m_axis_tvalid);
+
+    cover witness_busy:    busy;
+    cover witness_rx_idle: !busy && !m_axis_tvalid;
+}

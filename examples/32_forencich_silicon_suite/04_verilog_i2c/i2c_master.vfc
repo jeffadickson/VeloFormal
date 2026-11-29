@@ -1,0 +1,26 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-i2c Master (`i2c_master.v`)
+// Proves open-drain electrical safety (when driving the bus `!scl_t` / `!sda_t`, output
+// is ALWAYS 0 — never actively drives I2C bus HIGH!), reset bus release (`scl_t == 1`,
+// `sda_t == 1`), and AXI-Stream read-data channel stability under backpressure on 30KB RTL.
+contract ForencichI2cMaster for i2c_master {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Open-drain electrical safety: whenever output-enable is active (!scl_t / !sda_t),
+    //    the driven value is strictly LOW (0) — never actively drives I2C lines HIGH.
+    invariant open_drain_scl_never_drives_high: !scl_t => !scl_o;
+    invariant open_drain_sda_never_drives_high: !sda_t => !sda_o;
+
+    // 2. Synchronous reset releases both open-drain lines (tri-state HIGH) and clears status
+    invariant reset_releases_bus:
+        (!initstate && prev(rst))
+        => (scl_t && sda_t && !busy && !bus_control && !m_axis_data_tvalid && !missed_ack);
+
+    // 3. AXI-Stream read-data output valid holds under backpressure
+    invariant m_axis_data_tvalid_holds_under_backpressure:
+        (!initstate && !prev(rst) && prev(m_axis_data_tvalid) && !prev(m_axis_data_tready))
+        => m_axis_data_tvalid;
+
+    cover witness_cmd_accept: s_axis_cmd_valid && s_axis_cmd_ready;
+    cover witness_bus_busy:   busy;
+}

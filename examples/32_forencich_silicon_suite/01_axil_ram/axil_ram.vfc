@@ -1,0 +1,33 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-axi AXI4-Lite Block RAM (`axil_ram.v`)
+// Proves AXI4-Lite slave protocol compliance (B/R channel stability, OKAY responses,
+// synchronous reset cleanup, and AW/W coupled handshake) on verbatim upstream RTL.
+contract ForencichAxilRam for axil_ram {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Synchronous reset clears both response valids
+    invariant reset_clears_valids:
+        (!initstate && prev(rst)) => (!s_axil_bvalid && !s_axil_rvalid);
+
+    // 2. Write response channel always returns OKAY (2'b00)
+    invariant bresp_always_okay: s_axil_bresp == 2'b00;
+
+    // 3. Read response channel always returns OKAY (2'b00)
+    invariant rresp_always_okay: s_axil_rresp == 2'b00;
+
+    // 4. B channel valid stability under backpressure
+    invariant bvalid_stable_under_backpressure:
+        (!initstate && !prev(rst) && prev(s_axil_bvalid) && !prev(s_axil_bready))
+        => s_axil_bvalid;
+
+    // 5. R channel valid & data stability under backpressure
+    invariant rvalid_and_rdata_stable_under_backpressure:
+        (!initstate && !prev(rst) && prev(s_axil_rvalid) && !prev(s_axil_rready))
+        => (s_axil_rvalid && s_axil_rdata == prev(s_axil_rdata));
+
+    // 6. Coupled AW/W acceptance: awready and wready always assert together
+    invariant aw_w_ready_coupled: s_axil_awready == s_axil_wready;
+
+    cover witness_write_resp: s_axil_bvalid && s_axil_bready;
+    cover witness_read_resp:  s_axil_rvalid && s_axil_rready;
+}

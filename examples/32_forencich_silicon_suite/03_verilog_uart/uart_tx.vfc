@@ -1,0 +1,27 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-uart TX (`uart_tx.v`)
+// Proves UART idle-high mark discipline, reset safety, start-bit transition on handshake,
+// and single-cycle ready handshake semantics on verbatim upstream RTL.
+contract ForencichUartTx for uart_tx {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Synchronous reset returns TX line HIGH (mark/idle) and deasserts busy & tready
+    invariant reset_idle_high:
+        (!initstate && prev(rst)) => (txd && !busy && !s_axis_tready);
+
+    // 2. When not busy, TX line is idle-high (mark state)
+    invariant idle_line_high: !busy => txd;
+
+    // 3. Accepting a byte asserts busy and drives the start bit (txd == 0) on the next cycle
+    invariant handshake_drives_start_bit:
+        (!initstate && !prev(rst) && prev(s_axis_tvalid) && prev(s_axis_tready))
+        => (busy && !txd);
+
+    // 4. Once busy with prescale > 0, tready cannot remain asserted for two consecutive cycles
+    invariant no_sustained_ready_while_busy:
+        (!initstate && !prev(rst) && prev(busy) && prev(s_axis_tready) && (prev(prescale) != 16'd0))
+        => !s_axis_tready;
+
+    cover witness_tx_start: busy && !txd;
+    cover witness_tx_ready: s_axis_tready && !busy;
+}

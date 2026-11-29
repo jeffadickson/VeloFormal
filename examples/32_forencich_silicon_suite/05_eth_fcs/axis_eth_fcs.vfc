@@ -1,0 +1,21 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-ethernet FCS (`axis_eth_fcs.v` + `lfsr.v`)
+// Proves always-ready sink, reset clearing of output_fcs_valid, and exact 1-cycle
+// FCS-valid assertion iff s_axis_tvalid && s_axis_tlast on verbatim upstream RTL.
+contract ForencichAxisEthFcs for axis_eth_fcs {
+    clock posedge clk;
+    reset rst;
+
+    // 1. FCS calculator is always ready to accept streaming Ethernet bytes
+    invariant always_ready: s_axis_tready == 1'b1;
+
+    // 2. Synchronous reset clears output_fcs_valid
+    invariant reset_clears_fcs_valid:
+        (!initstate && prev(rst)) => !output_fcs_valid;
+
+    // 3. Exact 1-cycle pulse: output_fcs_valid asserts iff previous cycle had tvalid && tlast
+    invariant fcs_valid_iff_prev_last:
+        (!initstate && !prev(rst)) => (output_fcs_valid == (prev(s_axis_tvalid) && prev(s_axis_tlast)));
+
+    cover witness_fcs_valid: output_fcs_valid;
+    cover witness_fcs_idle:  !output_fcs_valid;
+}

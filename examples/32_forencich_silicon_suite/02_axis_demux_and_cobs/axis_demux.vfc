@@ -1,0 +1,39 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-axis 4-Port AXI-Stream Demux (`axis_demux.v`)
+// Proves at-most-one-hot output valid mutual exclusion, post-reset cleanup, and per-port
+// AXI-Stream valid/data/tlast stability under backpressure across all 4 output ports.
+contract ForencichAxisDemux for axis_demux {
+    clock posedge clk;
+    reset rst;
+
+    require init_reset: initstate => rst;
+
+    // 1. Synchronous reset clears all 4 output valids
+    invariant reset_clears_valids:
+        (!initstate && prev(rst)) => (m_axis_tvalid == 4'd0);
+
+    // 2. Mutual exclusion: at most one output port is valid at any cycle after reset
+    invariant mutex_at_most_onehot:
+        !initstate => ((m_axis_tvalid & (m_axis_tvalid - 4'd1)) == 4'd0);
+
+    // 3. Output valid & payload stability under backpressure on all 4 ports
+    invariant port0_stable:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid)[0] && !prev(m_axis_tready)[0])
+        => (m_axis_tvalid[0] && m_axis_tdata[7:0] == prev(m_axis_tdata)[7:0] && m_axis_tlast[0] == prev(m_axis_tlast)[0]);
+
+    invariant port1_stable:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid)[1] && !prev(m_axis_tready)[1])
+        => (m_axis_tvalid[1] && m_axis_tdata[15:8] == prev(m_axis_tdata)[15:8] && m_axis_tlast[1] == prev(m_axis_tlast)[1]);
+
+    invariant port2_stable:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid)[2] && !prev(m_axis_tready)[2])
+        => (m_axis_tvalid[2] && m_axis_tdata[23:16] == prev(m_axis_tdata)[23:16] && m_axis_tlast[2] == prev(m_axis_tlast)[2]);
+
+    invariant port3_stable:
+        (!initstate && !prev(rst) && prev(m_axis_tvalid)[3] && !prev(m_axis_tready)[3])
+        => (m_axis_tvalid[3] && m_axis_tdata[31:24] == prev(m_axis_tdata)[31:24] && m_axis_tlast[3] == prev(m_axis_tlast)[3]);
+
+    cover witness_port0: m_axis_tvalid[0] && m_axis_tready[0];
+    cover witness_port1: m_axis_tvalid[1] && m_axis_tready[1];
+    cover witness_port2: m_axis_tvalid[2] && m_axis_tready[2];
+    cover witness_port3: m_axis_tvalid[3] && m_axis_tready[3];
+}
