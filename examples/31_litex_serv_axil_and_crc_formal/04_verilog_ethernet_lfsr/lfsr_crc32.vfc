@@ -1,0 +1,15 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-ethernet IEEE 802.3 CRC32 (`lfsr.v`)
+// Proves bit-exact equivalence between parallel matrix-unrolled `lfsr.v` and textbook
+// 8-step bit-serial IEEE 802.3 Ethernet CRC32 across ALL 2^40 (state_in, data_in) inputs.
+contract VerilogEthernetCrc32 for lfsr_crc32_harness {
+    // Decomposed byte-lane invariants for fast parallel formal proof
+    invariant parallel_matches_serial_byte0: dut_state_out[7:0]   == ref_state_out[7:0];
+    invariant parallel_matches_serial_byte1: dut_state_out[15:8]  == ref_state_out[15:8];
+    invariant parallel_matches_serial_byte2: dut_state_out[23:16] == ref_state_out[23:16];
+    invariant parallel_matches_serial_byte3: dut_state_out[31:24] == ref_state_out[31:24];
+    invariant zero_fixed_point:              (state_in == 32'd0 && data_in == 8'd0) => (dut_state_out == 32'd0);
+
+    // Known-answer witness: standard Ethernet init 0xFFFFFFFF + ASCII '1' (0x31)
+    cover witness_ieee8023_byte: state_in == 32'hFFFF_FFFF && data_in == 8'h31 && dut_state_out == ref_state_out;
+    cover witness_zero:          state_in == 32'd0 && data_in == 8'd0;
+}

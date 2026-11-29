@@ -1247,6 +1247,15 @@ public:
             case ExpressionKind::Call: {
                 auto& call = expr.as<CallExpression>();
                 if (!call.isSystemCall()) {
+                    EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                    auto cv = expr.eval(evalCtx);
+                    if (cv.isInteger()) {
+                        jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                        jw.writeProperty("signed"); jw.writeValue(isSigned);
+                        jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                        break;
+                    }
                     auto* sub = std::get<0>(call.subroutine);
                     jw.writeProperty("kind"); jw.writeValue(std::string_view("func_call"));
                     jw.writeProperty("name"); jw.writeValue(sub->name);

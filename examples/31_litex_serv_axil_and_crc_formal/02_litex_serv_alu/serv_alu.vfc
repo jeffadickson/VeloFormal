@@ -1,0 +1,36 @@
+// VeloFormal .vfc v1.1 Contract — LiteX / Olof Kindgren SERV ALU (`serv_alu.v`, QERV W=4 mode)
+// Proves bit-exact boolean ops (XOR/0/OR/AND), buffer passthrough, 2-cycle carry-initialized
+// addition & two's-complement subtraction, and equality comparison on verbatim upstream RTL.
+contract LitexServAlu for serv_alu {
+    clock posedge clk;
+
+    // 1. Boolean unit (i_rd_sel == 3'b100, i_buf == 0)
+    invariant bool_xor: (i_rd_sel == 3'b100 && i_buf == 4'd0 && i_bool_op == 2'b00) => (o_rd == (i_rs1 ^ i_op_b));
+    invariant bool_zero:(i_rd_sel == 3'b100 && i_buf == 4'd0 && i_bool_op == 2'b01) => (o_rd == 4'd0);
+    invariant bool_or:  (i_rd_sel == 3'b100 && i_buf == 4'd0 && i_bool_op == 2'b10) => (o_rd == (i_rs1 | i_op_b));
+    invariant bool_and: (i_rd_sel == 3'b100 && i_buf == 4'd0 && i_bool_op == 2'b11) => (o_rd == (i_rs1 & i_op_b));
+
+    // 2. Buffer passthrough when no ALU output is selected
+    invariant buf_passthrough: (i_rd_sel == 3'b000) => (o_rd == i_buf);
+
+    // 3. First-nibble addition: after idle cycle with i_sub=0 (add_cy_r == 0), o_rd == i_rs1 + i_op_b
+    invariant first_nibble_add:
+        (!initstate && !prev(i_en) && !prev(i_sub) && i_rd_sel == 3'b001 && i_buf == 4'd0 && !i_sub)
+        => (o_rd == (i_rs1 + i_op_b));
+
+    // 4. First-nibble subtraction: after idle cycle with i_sub=1 (add_cy_r == 1), o_rd == i_rs1 - i_op_b
+    invariant first_nibble_sub:
+        (!initstate && !prev(i_en) && prev(i_sub) && i_rd_sel == 3'b001 && i_buf == 4'd0 && i_sub)
+        => (o_rd == (i_rs1 - i_op_b));
+
+    // 5. First-nibble equality comparator: o_cmp == (i_rs1 == i_op_b)
+    invariant first_nibble_eq:
+        (!initstate && !prev(i_en) && prev(i_sub) && i_sub && i_cmp_eq && i_cnt0)
+        => (o_cmp == (i_rs1 == i_op_b));
+
+    cover witness_add_overflow:
+        !initstate && !prev(i_en) && !prev(i_sub) && i_rd_sel == 3'b001 && i_buf == 4'd0 && !i_sub
+        && i_rs1 == 4'hF && i_op_b == 4'h1 && o_rd == 4'h0;
+    cover witness_eq_true:
+        !initstate && !prev(i_en) && prev(i_sub) && i_sub && i_cmp_eq && i_cnt0 && o_cmp;
+}

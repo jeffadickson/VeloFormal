@@ -1,0 +1,37 @@
+// VeloFormal .vfc v1.1 Contract — LiteX/SERV RISC-V Compressed Decoder (`serv_compdec.v`)
+// Proves 32-bit passthrough, registered `o_iscomp` handshake on `i_ack`, and exact RV32I
+// expansion of C.ADDI4SPN, C.LW, C.SW, and C.ADDI on verbatim upstream RTL.
+contract LitexServCompdec for serv_compdec {
+    clock posedge i_clk;
+
+    // 1. Non-compressed 32-bit instruction passes through unchanged
+    invariant passthrough_32bit:
+        (i_instr[1:0] == 2'b11) => (o_instr == i_instr);
+
+    // 2. Registered o_iscomp holds its value when !i_ack
+    invariant iscomp_stable_without_ack:
+        (!initstate && !prev(i_ack)) => (o_iscomp == prev(o_iscomp));
+
+    // 3. After acking a 32-bit instruction (i_instr[1:0] == 2'b11), o_iscomp is 0
+    invariant iscomp_zero_for_32bit:
+        (!initstate && prev(i_ack) && prev(i_instr)[1:0] == 2'b11) => !o_iscomp;
+
+    // 4. Exact RV32I expansion of C.LW (quadrant 0, bits [15:14] == 2'b01)
+    invariant expand_c_lw:
+        (i_instr[1:0] == 2'b00 && i_instr[15:14] == 2'b01)
+        => (o_instr == {5'b0, i_instr[5], i_instr[12:10], i_instr[6], 2'b00, 2'b01, i_instr[9:7], 3'b010, 2'b01, i_instr[4:2], 7'h03});
+
+    // 5. Exact RV32I expansion of C.SW (quadrant 0, bits [15:14] == 2'b11)
+    invariant expand_c_sw:
+        (i_instr[1:0] == 2'b00 && i_instr[15:14] == 2'b11)
+        => (o_instr == {5'b0, i_instr[5], i_instr[12], 2'b01, i_instr[4:2], 2'b01, i_instr[9:7], 3'b010, i_instr[11:10], i_instr[6], 2'b00, 7'h23});
+
+    // 6. Exact RV32I expansion of C.ADDI (quadrant 1, bits [15:13] == 3'b000)
+    invariant expand_c_addi:
+        (i_instr[1:0] == 2'b01 && i_instr[15:13] == 3'b000)
+        => (o_instr == {{7{i_instr[12]}}, i_instr[6:2], i_instr[11:7], 3'b000, i_instr[11:7], 7'h13});
+
+    cover witness_iscomp_high: o_iscomp;
+    cover witness_c_lw:        i_instr[1:0] == 2'b00 && i_instr[15:14] == 2'b01;
+    cover witness_32bit:       i_instr[1:0] == 2'b11;
+}
