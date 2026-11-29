@@ -45,6 +45,8 @@ struct Lowerer {
     inits: HashMap<SignalId, ConstBits>,
     seq_drivers: HashMap<SignalId, (ExprId, Option<ClockSpec>, Option<AsyncReset>)>,
     comb_drivers: HashMap<SignalId, ExprId>,
+    /// Accumulated bit/slice continuous assignments to constant-indexed unpacked array elements.
+    comb_mem_elem_drivers: HashMap<(MemId, u64), ExprId>,
     /// Signals driven by explicit `always_latch` blocks (exempt from `autocheck_inferred_latch`).
     comb_is_latch: HashSet<SignalId>,
     /// Bitmask of bits already driven by continuous assigns / combinational processes (for multi-driver lint).
@@ -83,6 +85,7 @@ impl Lowerer {
             inits: HashMap::new(),
             seq_drivers: HashMap::new(),
             comb_drivers: HashMap::new(),
+            comb_mem_elem_drivers: HashMap::new(),
             comb_is_latch: HashSet::new(),
             comb_bit_masks: HashMap::new(),
             multi_driven_reported: HashSet::new(),
@@ -173,6 +176,27 @@ impl Lowerer {
                 init,
                 clock,
                 async_reset,
+            });
+        }
+
+        let mut comb_mem_entries: Vec<((MemId, u64), ExprId)> =
+            std::mem::take(&mut self.comb_mem_elem_drivers)
+                .into_iter()
+                .collect();
+        comb_mem_entries.sort_by_key(|((m, idx), _)| (m.0, *idx));
+        for ((mem_id, addr_idx), val) in comb_mem_entries {
+            let mem = self.module.memory(mem_id);
+            let aw = mem.addr_width;
+            let dw = mem.data_width;
+            let addr = self.module.c_u64(aw, addr_idx);
+            let data = self.module.resize(val, dw, false);
+            let enable = self.module.c_bool(true);
+            self.module.comb_mem_writes.push(MemWrite {
+                mem: mem_id,
+                addr,
+                data,
+                enable,
+                clock: None,
             });
         }
 
@@ -411,6 +435,38 @@ impl Lowerer {
                         }
                     }
                 }
+                if let Expr::MemSelect {
+                    value: mem_val,
+                    selector: mem_sel,
+                    ..
+                } = value.as_ref()
+                {
+                    if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                            if let (Some(raw_addr), Some(idx)) = (
+                                self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64),
+                                self.try_eval_const(selector, 32, true).and_then(|c| c.to_u64()),
+                            ) {
+                                let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
+                                let addr_idx = (raw_addr - lo_idx).max(0) as u64;
+                                let elem_idx =
+                                    self.normalize_bit_index(idx as i64, *range_left, *range_right);
+                                let elem_w = (*width).max(1);
+                                let lo = elem_idx * elem_w;
+                                let hi = lo + elem_w - 1;
+                                let dw = self.module.memory(mem_id).data_width;
+                                let base = self
+                                    .comb_mem_elem_drivers
+                                    .get(&(mem_id, addr_idx))
+                                    .copied()
+                                    .unwrap_or_else(|| self.module.c_u64(dw, 0));
+                                let updated = self.module.update_slice(base, hi, lo, rhs);
+                                self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 bail!("unsupported dynamic bit-select in continuous assignment LHS")
             }
             Expr::RangeSelect {
@@ -435,6 +491,35 @@ impl Lowerer {
                         let updated = self.module.update_slice(base, hi, lo, rhs);
                         self.comb_drivers.insert(sig, updated);
                         return Ok(());
+                    }
+                }
+                if let Expr::MemSelect {
+                    value: mem_val,
+                    selector: mem_sel,
+                    ..
+                } = value.as_ref()
+                {
+                    if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                            if let Some(raw_addr) =
+                                self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64)
+                            {
+                                let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
+                                let addr_idx = (raw_addr - lo_idx).max(0) as u64;
+                                let hi = self.normalize_bit_index(*l, *range_left, *range_right);
+                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                                let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+                                let dw = self.module.memory(mem_id).data_width;
+                                let base = self
+                                    .comb_mem_elem_drivers
+                                    .get(&(mem_id, addr_idx))
+                                    .copied()
+                                    .unwrap_or_else(|| self.module.c_u64(dw, 0));
+                                let updated = self.module.update_slice(base, hi, lo, rhs);
+                                self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 bail!("unsupported range-select in continuous assignment LHS")

@@ -1,0 +1,35 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-axis 4-Port Round-Robin Arbiter
+contract VerilogAxisArbiterRR for arbiter {
+    clock posedge clk;
+    reset rst;
+
+    // 1. Mutual exclusion: grant is at most one-hot
+    invariant mutex_at_most_onehot: (grant & (grant - 4'd1)) == 4'd0;
+
+    // 2. grant_valid iff any bit of grant is asserted
+    invariant grant_valid_matches_grant: grant_valid == (grant != 4'd0);
+
+    // 3. grant_encoded matches the exact one-hot bit in grant
+    invariant encoded_matches_onehot: grant_valid => (grant == (4'd1 << grant_encoded));
+
+    // 4. Registered 1-cycle grant properties (when not coming out of reset):
+    invariant grant_was_requested:
+        (!initstate && !prev(rst)) => ((grant & ~prev(request)) == 4'd0);
+
+    invariant work_conserving:
+        (!initstate && !prev(rst) && (prev(request) != 4'd0)) => grant_valid;
+
+    invariant idle_when_no_request:
+        (!initstate && !prev(rst) && (prev(request) == 4'd0)) => !grant_valid;
+
+    // 5. Round-Robin fairness: if a port was just granted and at least one OTHER port
+    //    is requesting on the next cycle, the same port cannot win back-to-back.
+    invariant rr_fairness_no_back_to_back:
+        (!initstate && !prev(rst) && prev(grant_valid) && ((prev(request) & ~prev(grant)) != 4'd0))
+        => (grant != prev(grant));
+
+    cover witness_grant_0: grant == 4'b0001;
+    cover witness_grant_1: grant == 4'b0010;
+    cover witness_grant_2: grant == 4'b0100;
+    cover witness_grant_3: grant == 4'b1000;
+}

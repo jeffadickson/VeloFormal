@@ -1,0 +1,33 @@
+// VeloFormal .vfc v1.1 Contract — secworks/chacha ChaCha20 Quarter-Round (RFC 7539 §2.1)
+// Exhaustive equivalence proof across all 2^128 combinations of (a, b, c, d).
+contract SecworksChachaQr for chacha_qr {
+    // Step 1: a += b; d ^= a; d <<<= 16;
+    let a1   = a + b;
+    let d1_x = d ^ a1;
+    let d1   = {d1_x[15:0], d1_x[31:16]};
+
+    // Step 2: c += d; b ^= c; b <<<= 12;
+    let c1   = c + d1;
+    let b1_x = b ^ c1;
+    let b1   = {b1_x[19:0], b1_x[31:20]};
+
+    // Step 3: a += b; d ^= a; d <<<= 8;
+    let a2   = a1 + b1;
+    let d2_x = d1 ^ a2;
+    let d2   = {d2_x[23:0], d2_x[31:24]};
+
+    // Step 4: c += d; b ^= c; b <<<= 7;
+    let c2   = c1 + d2;
+    let b2_x = b1 ^ c2;
+    let b2   = {b2_x[24:0], b2_x[31:25]};
+
+    invariant rfc7539_a_exact: a_prim == a2;
+    invariant rfc7539_b_exact: b_prim == b2;
+    invariant rfc7539_c_exact: c_prim == c2;
+    invariant rfc7539_d_exact: d_prim == d2;
+
+    // Official RFC 7539 Section 2.1.1 test vector witness
+    cover rfc7539_test_vector:
+        a == 32'h11111111 && b == 32'h01020304 && c == 32'h9b8d6f43 && d == 32'h01234567
+        && a_prim == 32'hea2a92f4 && b_prim == 32'hcb1cf8ce && c_prim == 32'h4581472e && d_prim == 32'h5881c4bb;
+}

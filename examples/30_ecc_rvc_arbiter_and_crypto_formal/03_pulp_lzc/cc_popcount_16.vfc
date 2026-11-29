@@ -1,0 +1,16 @@
+// VeloFormal .vfc v1.1 Contract — PULP common_cells cc_popcount (InputWidth=16)
+contract PulpCcPopcount16 for cc_popcount {
+    let ref_sum = zext(data_i[0], 5)  + zext(data_i[1], 5)  + zext(data_i[2], 5)  + zext(data_i[3], 5)
+                + zext(data_i[4], 5)  + zext(data_i[5], 5)  + zext(data_i[6], 5)  + zext(data_i[7], 5)
+                + zext(data_i[8], 5)  + zext(data_i[9], 5)  + zext(data_i[10], 5) + zext(data_i[11], 5)
+                + zext(data_i[12], 5) + zext(data_i[13], 5) + zext(data_i[14], 5) + zext(data_i[15], 5);
+
+    invariant exact_hamming_weight: popcount_o == ref_sum;
+    invariant bounded_weight:       popcount_o <= 5'd16;
+    invariant zero_iff_all_zero:    (popcount_o == 5'd0) == (data_i == 16'h0000);
+    invariant max_iff_all_ones:     (popcount_o == 5'd16) == (data_i == 16'hFFFF);
+
+    cover witness_zero: popcount_o == 5'd0;
+    cover witness_half: popcount_o == 5'd8;
+    cover witness_full: popcount_o == 5'd16;
+}

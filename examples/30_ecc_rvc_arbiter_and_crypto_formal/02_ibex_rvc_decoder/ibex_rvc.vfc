@@ -1,0 +1,46 @@
+// VeloFormal .vfc v1.1 Contract — lowRISC Ibex RISC-V Compressed (RVC) Decoder
+// Proves 32-bit passthrough, illegal instruction detection, and exact RV32I
+// expansion of C.MV, C.ADD, and C.ADDI on verbatim upstream ibex_compressed_decoder.sv.
+contract IbexRvcDecoder for ibex_compressed_decoder {
+    clock posedge clk_i;
+    reset !rst_ni;
+
+    // Standard RV32IC mode (disable CHERIoT / Zcmp multi-cycle expansion)
+    require standard_rv32ic: cheriot_enable_i == 4'd0 && !flush_expanded_i && id_in_ready_i;
+
+    // 1. Compressed detection: 16-bit compressed iff lower 2 bits != 2'b11
+    invariant compressed_flag_exact:
+        is_compressed_o == (instr_i[1:0] != 2'b11);
+
+    // 2. 32-bit passthrough: non-compressed instructions pass through unchanged & legal
+    invariant passthrough_32bit:
+        (valid_i && instr_i[1:0] == 2'b11) => (!illegal_instr_o && instr_o == instr_i);
+
+    // 3. All-zero 16-bit instruction (16'h0000) is unconditionally illegal per RISC-V spec
+    invariant all_zero_illegal:
+        (valid_i && instr_i[15:0] == 16'h0000) => illegal_instr_o;
+
+    // 4. Exact RV32I expansion of C.MV (quadrant 2, funct4=4'b1000, rd!=0, rs2!=0)
+    //    -> ADD rd, x0, rs2
+    invariant expand_c_mv:
+        (valid_i && instr_i[1:0] == 2'b10 && instr_i[15:12] == 4'b1000
+         && instr_i[11:7] != 5'd0 && instr_i[6:2] != 5'd0)
+        => (!illegal_instr_o && instr_o == {7'b0000000, instr_i[6:2], 5'b00000, 3'b000, instr_i[11:7], 7'b0110011});
+
+    // 5. Exact RV32I expansion of C.ADD (quadrant 2, funct4=4'b1001, rd!=0, rs2!=0)
+    //    -> ADD rd, rd, rs2
+    invariant expand_c_add:
+        (valid_i && instr_i[1:0] == 2'b10 && instr_i[15:12] == 4'b1001
+         && instr_i[11:7] != 5'd0 && instr_i[6:2] != 5'd0)
+        => (!illegal_instr_o && instr_o == {7'b0000000, instr_i[6:2], instr_i[11:7], 3'b000, instr_i[11:7], 7'b0110011});
+
+    // 6. Exact RV32I expansion of C.ADDI (quadrant 1, funct3=3'b000)
+    //    -> ADDI rd, rd, nzimm[5:0] (sign-extended)
+    invariant expand_c_addi:
+        (valid_i && instr_i[1:0] == 2'b01 && instr_i[15:13] == 3'b000)
+        => (!illegal_instr_o && instr_o == {{7{instr_i[12]}}, instr_i[6:2], instr_i[11:7], 3'b000, instr_i[11:7], 7'b0010011});
+
+    cover witness_32bit:   valid_i && !is_compressed_o && !illegal_instr_o;
+    cover witness_illegal: valid_i && illegal_instr_o;
+    cover witness_c_add:   valid_i && is_compressed_o && !illegal_instr_o && instr_i[15:12] == 4'b1001 && instr_i[1:0] == 2'b10;
+}

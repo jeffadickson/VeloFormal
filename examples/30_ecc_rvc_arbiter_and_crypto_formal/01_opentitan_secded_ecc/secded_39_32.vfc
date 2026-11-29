@@ -1,0 +1,31 @@
+// VeloFormal .vfc v1.1 Contract — OpenTitan Hamming(39,32) SECDED ECC
+// Exhaustive proof across all 2^32 data words and all 39 codeword bit positions
+// on verbatim unmodified upstream prim_secded_hamming_39_32_enc.sv + dec.sv.
+contract OpenTitanSecded39_32 for secded_39_32_harness {
+    // Exact Kernighan popcount predicates on 39-bit error mask:
+    //   m1 clears lowest set bit; m2 clears second-lowest set bit.
+    let m1 = err_mask & (err_mask - 39'd1);
+    let m2 = m1 & (m1 - 39'd1);
+    let is_zero_err = (err_mask == 39'd0);
+    let is_one_err  = (err_mask != 39'd0) && (m1 == 39'd0);
+    let is_two_err  = (m1 != 39'd0) && (m2 == 39'd0);
+
+    // 1. Zero-error round-trip: exact data recovery, zero syndrome, no error.
+    invariant zero_err_roundtrip:
+        is_zero_err => (data_o == data_i && syndrome_o == 7'd0 && err_o == 2'b00);
+
+    // 2. Single-bit error correction (SEC): any 1-bit flip across all 39 bits
+    //    is corrected to exact original data_i and flagged as single-bit error (2'b01).
+    invariant single_bit_correction:
+        is_one_err => (data_o == data_i && err_o == 2'b01 && syndrome_o != 7'd0);
+
+    // 3. Double-bit error detection (DED): any distinct 2-bit flip across all 39 bits
+    //    is guaranteed to be detected as an uncorrectable double-bit error (2'b10).
+    invariant double_bit_detection:
+        is_two_err => (err_o == 2'b10);
+
+    // 4. Reachability witnesses
+    cover witness_clean: is_zero_err && data_i == 32'hA5A5_5A5A;
+    cover witness_sec:   is_one_err && data_o == data_i && err_o == 2'b01;
+    cover witness_ded:   is_two_err && err_o == 2'b10;
+}

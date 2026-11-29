@@ -1,0 +1,20 @@
+// VeloFormal .vfc v1.1 Contract — PULP common_cells cc_lzc (Width=16, Leading Zero Count)
+contract PulpCcLzc16 for cc_lzc {
+    let bit_pos = 4'd15 - cnt_o;
+
+    // Empty flag iff input is identically zero
+    invariant empty_iff_zero: empty_o == (in_i == 16'd0);
+
+    // When empty, PULP cc_lzc documents cnt_o == Width - 1 (15)
+    invariant empty_cnt_max: empty_o => (cnt_o == 4'd15);
+
+    // When non-empty, bit (15 - cnt_o) MUST be 1
+    invariant found_bit_is_one: !empty_o => (((in_i >> bit_pos) & 16'd1) == 16'd1);
+
+    // When non-empty, all bits strictly more significant than (15 - cnt_o) MUST be 0
+    invariant higher_bits_zero: !empty_o => ((in_i >> (5'd16 - zext(cnt_o, 5))) == 16'd0);
+
+    cover witness_all_zero: empty_o;
+    cover witness_msb_one:  !empty_o && cnt_o == 4'd0;
+    cover witness_lsb_only: !empty_o && cnt_o == 4'd15;
+}
