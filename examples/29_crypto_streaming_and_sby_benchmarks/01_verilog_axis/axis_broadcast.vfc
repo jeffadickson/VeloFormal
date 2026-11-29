@@ -1,0 +1,40 @@
+// VeloFormal .vfc v1.1 Contract — Alex Forencich `verilog-axis` 1-to-4 Broadcaster (`axis_broadcast.v`)
+// Verifies 1-to-4 AXI-Stream replication on verbatim unmodified MIT RTL (`M_COUNT=4`, `DATA_WIDTH=8`):
+// every downstream port receives identical `tdata` & `tlast`, and each port independently holds
+// `tvalid` stable under per-port backpressure. Showcases .vfc v1.1 `initstate`, `let`, and `forall`.
+contract VerilogAxisBroadcast for axis_broadcast {
+    clock posedge clk;
+    reset when rst;
+
+    // Upstream handshake predicate
+    let s_fire = s_axis_tvalid && s_axis_tready;
+
+    // Standard synchronous reset at time 0
+    require start_in_reset: initstate => rst;
+
+    // Reset clears all 4 downstream valid bits
+    invariant reset_clears_all_valids: (!initstate && prev(rst)) => (m_axis_tvalid == 4'd0);
+
+    // All 4 broadcast lanes carry the exact same replicated `tdata` and `tlast`
+    invariant broadcast_data_replicated:
+        (m_axis_tdata[7:0] == m_axis_tdata[15:8]) &&
+        (m_axis_tdata[7:0] == m_axis_tdata[23:16]) &&
+        (m_axis_tdata[7:0] == m_axis_tdata[31:24]);
+
+    invariant broadcast_last_replicated:
+        (m_axis_tlast[0] == m_axis_tlast[1]) &&
+        (m_axis_tlast[0] == m_axis_tlast[2]) &&
+        (m_axis_tlast[0] == m_axis_tlast[3]);
+
+    // .vfc v1.1 `forall` loop: every individual downstream channel 0..3 holds `m_axis_tvalid[i]`
+    // stable whenever it is backpressured (`!m_axis_tready[i]`)
+    forall i in 0..4 {
+        invariant lane_valid_holds_on_stall:
+            (!initstate && !prev(rst) && prev((((m_axis_tvalid >> i) & 4'd1) != 4'd0) && (((m_axis_tready >> i) & 4'd1) == 4'd0))) =>
+                (((m_axis_tvalid >> i) & 4'd1) != 4'd0);
+    }
+
+    // Reachability witnesses: simultaneous 4-way broadcast fire and asymmetric backpressure
+    cover all_four_lanes_fire: !rst && (m_axis_tvalid == 4'hf) && (m_axis_tready == 4'hf);
+    cover partial_stall:       !rst && (m_axis_tvalid == 4'hf) && (m_axis_tready == 4'b0101);
+}

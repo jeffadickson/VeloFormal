@@ -1,0 +1,47 @@
+// VeloFormal .vfc v1.1 Contract — Joachim Strömbergson `secworks/aes` FIPS-197 S-Box (`aes_sbox.v`)
+// Proves core cryptographic security & correctness properties across ALL 2^32 4-byte inputs
+// on verbatim unmodified BSD-2-Clause RTL:
+//   1. No fixed points (`S(x) != x`) on all 4 parallel byte lanes (FIPS-197 algebraic property)
+//   2. No opposite fixed points (`S(x) != ~x`) on all 4 parallel byte lanes
+//   3. Exact FIPS-197 Known-Answer Test (KAT) vectors (`0x00->0x63`, `0x53->0xED`, `0xFF->0x16`)
+//   4. Exact lane-to-lane uniformity (identical 256-entry substitution table across all 4 lanes)
+contract SecworksAesSbox for aes_sbox {
+    // .vfc v1.1 `let` aliases for the 4 parallel AES byte lanes
+    let in0  = sboxw[7:0];
+    let in1  = sboxw[15:8];
+    let in2  = sboxw[23:16];
+    let in3  = sboxw[31:24];
+    let out0 = new_sboxw[7:0];
+    let out1 = new_sboxw[15:8];
+    let out2 = new_sboxw[23:16];
+    let out3 = new_sboxw[31:24];
+
+    // Cryptographic property 1: AES S-Box has ZERO fixed points (`S(x) != x`) across all 256 bytes
+    invariant no_fixed_point_lane0: out0 != in0;
+    invariant no_fixed_point_lane1: out1 != in1;
+    invariant no_fixed_point_lane2: out2 != in2;
+    invariant no_fixed_point_lane3: out3 != in3;
+
+    // Cryptographic property 2: AES S-Box has ZERO opposite fixed points (`S(x) != ~x`)
+    invariant no_opp_fixed_point_lane0: out0 != ~in0;
+    invariant no_opp_fixed_point_lane1: out1 != ~in1;
+    invariant no_opp_fixed_point_lane2: out2 != ~in2;
+    invariant no_opp_fixed_point_lane3: out3 != ~in3;
+
+    // Cryptographic property 3: Exact FIPS-197 Known-Answer Test vectors
+    invariant kat_00_to_63: (in0 == 8'h00) => (out0 == 8'h63);
+    invariant kat_53_to_ed: (in0 == 8'h53) => (out0 == 8'hed);
+    invariant kat_ff_to_16: (in0 == 8'hff) => (out0 == 8'h16);
+
+    // Cryptographic property 4: Strict lane uniformity (all 4 lanes implement the exact same bijection)
+    invariant lane_uniformity_01: (in0 == in1) => (out0 == out1);
+    invariant lane_uniformity_02: (in0 == in2) => (out0 == out2);
+    invariant lane_uniformity_03: (in0 == in3) => (out0 == out3);
+
+    // Cryptographic property 5: Injectivity (bijection on GF(2^8)) — distinct inputs map to distinct outputs!
+    invariant sbox_injective: (in0 != in1) => (out0 != out1);
+
+    // Witnesses
+    cover hit_zero_byte: in0 == 8'h00 && out0 == 8'h63;
+    cover hit_53_byte:   in0 == 8'h53 && out0 == 8'hed;
+}

@@ -1,0 +1,40 @@
+// VeloFormal .vfc v1.1 Contract — Alex Forencich `verilog-axis` AXI-Stream Register (`axis_register.v`)
+// Verifies AXI-Stream ready/valid protocol compliance, backpressure stability on payload/sideband
+// signals (`tdata`, `tlast`, `tid`, `tdest`), reset clearance, and exact 1-cycle empty-to-output
+// transfer on verbatim unmodified MIT RTL (`REG_TYPE=2` default skid buffer).
+// Showcases .vfc v1.1 `initstate` and `let` combinational aliases.
+contract VerilogAxisRegister for axis_register {
+    clock posedge clk;
+    reset when rst;
+
+    // AXI-Stream handshake & backpressure predicates via .vfc v1.1 `let`
+    let s_fire  = s_axis_tvalid && s_axis_tready;
+    let m_fire  = m_axis_tvalid && m_axis_tready;
+    let m_stall = m_axis_tvalid && !m_axis_tready;
+
+    // Standard synchronous reset at time 0
+    require start_in_reset: initstate => rst;
+
+    // Reset immediately clears downstream valid
+    invariant reset_clears_m_valid: (!initstate && prev(rst)) => !m_axis_tvalid;
+
+    // AXI-Stream downstream stability: while stalled, `tvalid`, `tdata`, `tlast`, `tid`, `tdest` hold
+    invariant m_valid_holds_on_stall: (!initstate && !prev(rst) && prev(m_stall)) => m_axis_tvalid;
+    invariant m_data_holds_on_stall:  (!initstate && !prev(rst) && prev(m_stall)) => stable(m_axis_tdata);
+    invariant m_last_holds_on_stall:  (!initstate && !prev(rst) && prev(m_stall)) => stable(m_axis_tlast);
+    invariant m_id_holds_on_stall:    (!initstate && !prev(rst) && prev(m_stall)) => stable(m_axis_tid);
+    invariant m_dest_holds_on_stall:  (!initstate && !prev(rst) && prev(m_stall)) => stable(m_axis_tdest);
+
+    // When the register is empty (`!m_axis_tvalid`), an accepted input transfer appears at the
+    // output on the very next cycle with exact `tdata` and `tlast` preservation
+    operation empty_push_transfer when !rst && !m_axis_tvalid && s_fire {
+        ensure output_matches_input after 1 cycles:
+            m_axis_tvalid &&
+            (m_axis_tdata == at_trigger(s_axis_tdata)) &&
+            (m_axis_tlast == at_trigger(s_axis_tlast));
+    }
+
+    // Reachability witnesses: back-to-back streaming and stall-then-drain
+    cover back_to_back_stream: !rst && s_fire && m_fire;
+    cover stall_then_drain:    !rst && prev(m_stall) && m_fire;
+}

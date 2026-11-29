@@ -1,0 +1,30 @@
+// VeloFormal .vfc v1.1 Contract — lowRISC OpenTitan Security One-Hot Checker (`prim_onehot_check.sv`)
+// Proves exact fault-injection / multi-hot / address-mismatch detection across ALL 2^32
+// 32-bit `oh_i` vectors on verbatim unmodified Apache-2.0 RTL (`--no-formal`, `AddrCheck=1`,
+// `EnableCheck=1`, `StrictCheck=1`). Showcases .vfc v1.1 `let`, `zext`, and `forall`.
+contract OpenTitanPrimOnehotCheck for prim_onehot_check {
+    // Expected valid one-hot vector for `(en_i, addr_i)`
+    let expected_oh = en_i ? (32'd1 << zext(addr_i, 32)) : 32'd0;
+
+    // Security theorem 1: ANY multi-hot vector (`countones(oh_i) > 1`) MUST raise `err_o`
+    invariant multihot_always_flagged: (countones(oh_i) > 6'd1) => err_o;
+
+    // Security theorem 2: Enabled with all-zero vector MUST raise `err_o`
+    invariant enabled_zero_flagged: (en_i && (oh_i == 32'd0)) => err_o;
+
+    // Security theorem 3: Disabled with any non-zero vector MUST raise `err_o`
+    invariant disabled_nonzero_flagged: (!en_i && (oh_i != 32'd0)) => err_o;
+
+    // Security theorem 4: Exact IFF equivalence across all 2^38 `(oh_i, addr_i, en_i)` states!
+    invariant err_iff_mismatch: err_o == (oh_i != expected_oh);
+
+    // .vfc v1.1 `forall`: every valid `(en_i, addr_i == i, oh_i == 1<<i)` is accepted cleanly
+    forall i in 0..32 {
+        invariant valid_onehot_clean: (en_i && (addr_i == i) && (oh_i == (32'd1 << i))) => !err_o;
+    }
+
+    // Reachability witnesses: clean one-hot, multi-hot fault, and address-mismatch fault
+    cover hit_clean_onehot:  en_i && !err_o;
+    cover hit_multihot_err:  (countones(oh_i) == 6'd2) && err_o;
+    cover hit_addrmatch_err: en_i && (countones(oh_i) == 6'd1) && err_o;
+}

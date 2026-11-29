@@ -1,0 +1,43 @@
+// VeloFormal .vfc v1.1 Contract — Joachim Strömbergson `secworks/aes` Inverse S-Box (`aes_inv_sbox.v`)
+// Proves FIPS-197 Inverse S-Box cryptographic properties across ALL 2^32 4-byte inputs
+// on verbatim unmodified BSD-2-Clause RTL:
+//   1. No fixed points (`InvS(x) != x`) and no opposite fixed points (`InvS(x) != ~x`)
+//   2. Exact FIPS-197 Inverse KAT vectors (`0x63->0x00`, `0xED->0x53`, `0x16->0xFF`)
+//   3. Strict lane uniformity & full GF(2^8) injectivity (`in0 != in1 => out0 != out1`)
+contract SecworksAesInvSbox for aes_inv_sbox {
+    let in0  = sboxw[7:0];
+    let in1  = sboxw[15:8];
+    let in2  = sboxw[23:16];
+    let in3  = sboxw[31:24];
+    let out0 = new_sboxw[7:0];
+    let out1 = new_sboxw[15:8];
+    let out2 = new_sboxw[23:16];
+    let out3 = new_sboxw[31:24];
+
+    // No fixed points (`InvS(x) != x`) on all 4 byte lanes
+    invariant no_fixed_point_lane0: out0 != in0;
+    invariant no_fixed_point_lane1: out1 != in1;
+    invariant no_fixed_point_lane2: out2 != in2;
+    invariant no_fixed_point_lane3: out3 != in3;
+
+    // No opposite fixed points (`InvS(x) != ~x`) on all 4 byte lanes
+    invariant no_opp_fixed_point_lane0: out0 != ~in0;
+    invariant no_opp_fixed_point_lane1: out1 != ~in1;
+    invariant no_opp_fixed_point_lane2: out2 != ~in2;
+    invariant no_opp_fixed_point_lane3: out3 != ~in3;
+
+    // Exact FIPS-197 Inverse KAT vectors
+    invariant kat_63_to_00: (in0 == 8'h63) => (out0 == 8'h00);
+    invariant kat_ed_to_53: (in0 == 8'hed) => (out0 == 8'h53);
+    invariant kat_16_to_ff: (in0 == 8'h16) => (out0 == 8'hff);
+
+    // Strict lane uniformity & GF(2^8) bijectivity (injectivity on finite set {0..255})
+    invariant lane_uniformity_01: (in0 == in1) => (out0 == out1);
+    invariant lane_uniformity_02: (in0 == in2) => (out0 == out2);
+    invariant lane_uniformity_03: (in0 == in3) => (out0 == out3);
+    invariant inv_sbox_injective: (in0 != in1) => (out0 != out1);
+
+    // Witnesses
+    cover hit_63_byte: in0 == 8'h63 && out0 == 8'h00;
+    cover hit_ed_byte: in0 == 8'hed && out0 == 8'h53;
+}

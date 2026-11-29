@@ -1,0 +1,20 @@
+// VeloFormal .vfc v1.1 Contract — lowRISC OpenTitan One-Hot Encoder (`prim_onehot_enc.sv`)
+// Proves exact 5-to-32 one-hot encoding across all inputs on verbatim unmodified Apache-2.0 RTL.
+// Showcases .vfc v1.1 `let`, `zext`, and `forall i in 0..32` bit-exact verification.
+contract OpenTitanPrimOnehotEnc for prim_onehot_enc {
+    // .vfc v1.1 `let` alias for exact one-hot bitmask
+    let expected_oh = en_i ? (32'd1 << zext(in_i, 32)) : 32'd0;
+
+    // Exact functional equivalence across all (en_i, in_i) inputs
+    invariant exact_onehot_output: out_o == expected_oh;
+    invariant exact_popcount:      countones(out_o) == (en_i ? 6'd1 : 6'd0);
+
+    // .vfc v1.1 `forall`: every selected address bit is uniquely asserted when enabled
+    forall i in 0..32 {
+        invariant bit_matches_addr: (en_i && (in_i == i)) => (((out_o >> i) & 32'd1) != 32'd0);
+    }
+
+    // Reachability witnesses
+    cover disabled_zero: !en_i && (out_o == 32'd0);
+    cover enabled_msb:   en_i && (in_i == 5'd31) && (out_o == 32'h80000000);
+}

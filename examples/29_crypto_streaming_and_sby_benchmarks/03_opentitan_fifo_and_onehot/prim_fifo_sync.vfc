@@ -1,0 +1,50 @@
+// VeloFormal .vfc v1.1 Contract — lowRISC OpenTitan Synchronous FIFO (`prim_fifo_sync.sv`)
+// Verifies OpenTitan's production synchronous FIFO (`Depth=4`, `Width=16`, `Pass=1`) on
+// verbatim unmodified Apache-2.0 RTL (`--no-formal`), proving depth bounds, full/empty flags,
+// synchronous clear (`clr_i`), and exact 1-cycle push-to-empty data visibility.
+// Showcases .vfc v1.1 `initstate`, `let`, and `lemma`.
+contract OpenTitanPrimFifoSync for prim_fifo_sync {
+    clock posedge clk_i;
+    reset when !rst_ni;
+
+    // Ghost occupancy counter tracking exact stored elements (`0..=4`)
+    ghost occ: logic[3] = 3'd0;
+
+    // .vfc v1.1 `let` aliases for FIFO handshake events (pass-through when empty & rready_i)
+    let pass_thru = (occ == 3'd0) && wvalid_i && rready_i;
+    let do_push   = rst_ni && !clr_i && wvalid_i && wready_o && !pass_thru;
+    let do_pop    = rst_ni && !clr_i && rvalid_o && rready_i && !pass_thru;
+
+    update {
+        occ <= (!rst_ni || clr_i) ? 3'd0
+             : (do_push && !do_pop) ? (occ + 3'd1)
+             : (!do_push && do_pop) ? (occ - 3'd1)
+             : occ;
+    }
+
+    // Standard active-low reset at time 0
+    require start_in_reset: initstate => !rst_ni;
+
+    // Inductive helper lemmas linking ghost occupancy to OpenTitan's internal FIFO counter
+    lemma occ_in_bounds:     occ <= 3'd4;
+    lemma depth_matches_occ: depth_o == occ;
+
+    // Target OpenTitan FIFO safety invariants
+    invariant depth_never_exceeds_4: depth_o <= 3'd4;
+    invariant full_iff_depth_4:      full_o == (depth_o == 3'd4);
+    invariant wready_iff_not_full:   (!initstate && rst_ni && prev(rst_ni)) => (wready_o == !full_o);
+    invariant rvalid_exact:          (!initstate && rst_ni && prev(rst_ni)) => (rvalid_o == ((depth_o > 3'd0) || wvalid_i));
+    invariant clr_empties_fifo:      (!initstate && prev(rst_ni && clr_i)) => (depth_o == 3'd0 && !full_o);
+    invariant no_cnt_err:            !err_o;
+
+    // Push into empty FIFO (without simultaneous pop) exposes exact `wdata_i` on next cycle
+    operation push_empty_visible when rst_ni && !clr_i && (depth_o == 3'd0) && wvalid_i && wready_o && !rready_i {
+        ensure data_visible_next after 1 cycles:
+            prev(clr_i) || (rvalid_o && (depth_o == 3'd1) && (rdata_o == at_trigger(wdata_i)));
+    }
+
+    // Reachability witnesses: fill to full (depth 4), pass-through when empty, and synchronous clear
+    cover reach_full:      rst_ni && full_o && (depth_o == 3'd4);
+    cover hit_passthrough: rst_ni && !clr_i && pass_thru;
+    cover hit_sync_clear:  !initstate && rst_ni && prev(clr_i) && (depth_o == 3'd0);
+}
