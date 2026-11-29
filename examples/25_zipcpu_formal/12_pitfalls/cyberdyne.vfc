@@ -1,5 +1,9 @@
+// VeloFormal .vfc v1.0 Contract — Top-level spec for ZipCPU's `cyberdyne_systems` (`skynet.v`)
+// Used with `veloformal compose` to prove that blackbox Assume-Guarantee composition
+// catches the circular assume/assert pitfall that fools naive swapping.
 contract CyberdyneSafety for cyberdyne_systems {
     clock posedge i_clk;
 
+    // Top-level safety goal (cannot be proved unless `cyberdyne_systems` constrains `i_input`)
     invariant humanity_safe: !o_kill_everyone;
 }

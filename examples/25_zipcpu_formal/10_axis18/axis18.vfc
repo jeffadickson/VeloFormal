@@ -1,19 +1,33 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Blog Example: AXI-Stream Register Stage (`axis18.v`)
+// Replaces ~75 lines of manual `ifdef FORMAL boilerplate with a clean `.vfc` contract.
 contract ZipCpuAxis18 for axis18 {
     clock posedge S_AXI_ACLK;
-    ghost first_cycle: logic[1] = true;
 
+    // `axis18.v` has no `initial` block, so require active-low reset on cycle 0
+    ghost first_cycle: bool = true;
     update {
         first_cycle <= false;
     }
-
     require start_in_reset: first_cycle => !S_AXI_ARESETN;
-    require s_axis_reset_low: first_cycle || prev(!S_AXI_ARESETN) => !S_AXIS_TVALID;
-    require s_axis_stable: !first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXIS_TVALID && !S_AXIS_TREADY) => S_AXIS_TVALID && stable(S_AXIS_TDATA) && stable(S_AXIS_TLAST);
 
-    invariant reset_clears_master: prev(!S_AXI_ARESETN) => !M_AXIS_TVALID && !S_AXIS_TREADY;
-    invariant m_axis_stable: !first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY) => M_AXIS_TVALID && stable(M_AXIS_TDATA) && stable(M_AXIS_TLAST);
-    invariant data_integrity: !first_cycle && S_AXI_ARESETN && S_AXIS_TREADY => M_AXIS_TVALID && S_AXIS_TVALID && S_AXIS_TDATA == M_AXIS_TDATA && S_AXIS_TLAST == M_AXIS_TLAST;
+    // AXI-Stream slave input channel protocol assumptions
+    require s_axis_reset_low: (first_cycle || prev(!S_AXI_ARESETN)) => !S_AXIS_TVALID;
+    require s_axis_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXIS_TVALID && !S_AXIS_TREADY)) => (
+        S_AXIS_TVALID && stable(S_AXIS_TDATA) && stable(S_AXIS_TLAST)
+    );
 
+    // AXI-Stream master output channel reset and backpressure stability invariants
+    invariant reset_clears_master: prev(!S_AXI_ARESETN) => (!M_AXIS_TVALID && !S_AXIS_TREADY);
+    invariant m_axis_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY)) => (
+        M_AXIS_TVALID && stable(M_AXIS_TDATA) && stable(M_AXIS_TLAST)
+    );
+
+    // End-to-end beat integrity: whenever a slave beat is accepted, master holds the exact beat
+    invariant data_integrity: (!first_cycle && S_AXI_ARESETN && S_AXIS_TREADY) => (
+        M_AXIS_TVALID && S_AXIS_TVALID && S_AXIS_TDATA == M_AXIS_TDATA && S_AXIS_TLAST == M_AXIS_TLAST
+    );
+
+    // Witnesses: full master beat with TLAST and slave handshake
     cover full_beat_with_tlast: !first_cycle && S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY && M_AXIS_TLAST;
     cover slave_handshake: !first_cycle && S_AXI_ARESETN && S_AXIS_TVALID && S_AXIS_TREADY;
 }

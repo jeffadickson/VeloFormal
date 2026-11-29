@@ -1,18 +1,24 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Course Exercise 03: Busy Counter (`busyctr.v`)
+// Non-invasively solves Exercise 03 without modifying ZipCPU's pure RTL.
 contract ZipCpuBusyCtr for busyctr {
     clock posedge i_clk;
 
-    require start_held_until_accepted: !i_reset && prev(!i_reset && i_start_signal && o_busy) => i_start_signal;
+    // Exercise 03 Req 1: once raised, i_start_signal stays high until accepted (unless reset)
+    require start_held_until_accepted: (!i_reset && prev(!i_reset && i_start_signal && o_busy)) => i_start_signal;
 
-    invariant reset_clears_counter: prev(i_reset) => counter == 16'b0000000000000000 && !o_busy;
-    invariant counter_bounded: counter < 16'b0000000000010110;
-    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
-    invariant counts_down_when_nonzero: prev(!i_reset && counter != 16'b0000000000000000) => counter == prev(counter) - 16'b0000000000000001;
-    invariant idle_holds_zero: prev(!i_reset && !i_start_signal && !o_busy) => counter == 16'b0000000000000000 && !o_busy;
+    // Exercise 03 Reqs 2 & 3: synchronous reset clear, range bound, busy flag, and countdown step
+    invariant reset_clears_counter: prev(i_reset) => (counter == 16'd0 && !o_busy);
+    invariant counter_bounded: counter < 16'd22;
+    invariant busy_matches_counter: o_busy == (counter != 16'd0);
+    invariant counts_down_when_nonzero: prev(!i_reset && counter != 16'd0) => (counter == prev(counter) - 16'd1);
+    invariant idle_holds_zero: prev(!i_reset && !i_start_signal && !o_busy) => (counter == 16'd0 && !o_busy);
 
+    // Starting while idle loads MAX_AMOUNT - 1 on the next cycle
     operation start when !i_reset && i_start_signal && !o_busy {
-        ensure loads_max after 1 cycles: counter == 16'b0000000000010101 && o_busy;
+        ensure loads_max after 1 cycles: counter == 16'd21 && o_busy;
     }
 
-    cover active_countdown: !i_reset && o_busy && counter == 16'b0000000000010100;
+    // Witnesses: active countdown and return to idle
+    cover active_countdown: !i_reset && o_busy && counter == 16'd20;
     cover returns_idle: !i_reset && fell(o_busy);
 }

@@ -1,16 +1,24 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Course Exercise 06: Request Arbiter (`reqarb.v`)
+// Non-invasively proves input/output stability, mutual exclusion, and routing integrity.
 contract ZipCpuReqArb for reqarb {
     clock posedge i_clk;
     reset when i_reset;
 
-    require a_stable_when_busy: prev(i_a_req && o_a_busy) => i_a_req && stable(i_a_data);
-    require b_stable_when_busy: prev(i_b_req && o_b_busy) => i_b_req && stable(i_b_data);
+    // Input channel stability assumptions (sources hold req/data until accepted)
+    require a_stable_when_busy: prev(i_a_req && o_a_busy) => (i_a_req && stable(i_a_data));
+    require b_stable_when_busy: prev(i_b_req && o_b_busy) => (i_b_req && stable(i_b_data));
 
+    // Requirement 1: Outgoing request/data remain stable while downstream is busy
+    use handshake(o_req, !i_busy, o_data);
+
+    // Requirement 2: Only one source may ever have access (at least one busy line is high)
     invariant mutual_exclusion: o_a_busy || o_b_busy;
-    invariant route_a: i_a_req && !o_a_busy => o_req && !i_busy && o_data == i_a_data;
-    invariant route_b: i_b_req && !o_b_busy => o_req && !i_busy && o_data == i_b_data;
 
+    // Routing integrity: when a source is accepted, output carries its exact request and data
+    invariant route_a: (i_a_req && !o_a_busy) => (o_req && !i_busy && o_data == i_a_data);
+    invariant route_b: (i_b_req && !o_b_busy) => (o_req && !i_busy && o_data == i_b_data);
+
+    // Witnesses: both input channels can win arbitration
     cover grant_a: i_a_req && !o_a_busy;
     cover grant_b: i_b_req && !o_b_busy;
-
-    use handshake(o_req, !i_busy, o_data);
 }

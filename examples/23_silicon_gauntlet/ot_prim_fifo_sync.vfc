@@ -1,13 +1,19 @@
+// VeloFormal .vfc v1.0 Contract — OpenTitan-style Synchronous FIFO (Silicon Gauntlet)
+// Verifies occupancy bounds, ready/valid backpressure flags, and package enum level encoding.
 contract OtPrimFifoSpec for ot_prim_fifo_sync {
     clock posedge clk;
     reset when rst;
 
+    // Occupancy bounds and backpressure invariants
     invariant depth_bounded: depth_o <= 4;
-    invariant full_blocks_write: (depth_o == 4) => !wready_o;
-    invariant empty_blocks_read: (depth_o == 0) => !rvalid_o;
+    invariant full_blocks_write: (depth_o == 4) => !wready_o;   // Refuse writes when full
+    invariant empty_blocks_read: (depth_o == 0) => !rvalid_o;   // Suppress reads when empty
+
+    // Enum level encoding matches exact FIFO occupancy (0=EMPTY, 1=MID, 2=FULL)
     invariant level_encoding_valid: (level_o == 0) || (level_o == 1) || (level_o == 2);
     invariant empty_level_matches: (depth_o == 0) == (level_o == 0);
     invariant full_level_matches: (depth_o == 4) == (level_o == 2);
 
+    // Witness: FIFO reaches full capacity
     cover reached_full: depth_o == 4;
 }

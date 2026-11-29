@@ -1,10 +1,14 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Blog Example: k-Induction (`kitest.v`)
+// Supplies the 1-step inductive invariant `sa == sb` that collapses k-induction to k=1.
 contract ZipCpuKiTest for kitest {
     clock posedge i_clk;
     reset when i_reset;
 
+    // Output difference is always zero, backed by the inductive state-equality invariant
     invariant outputs_equal: !o_bit;
     invariant shift_regs_equal: sa == sb;
-    invariant hold_when_ce_low: prev(!i_ce) => stable(sa) && stable(sb);
+    invariant hold_when_ce_low: prev(!i_ce) => (stable(sa) && stable(sb));
 
+    // Witness: a `1` bit shifts all the way to bit 15 in both registers (cycle 16)
     cover shifted_bit_out: sa[15] && sb[15];
 }

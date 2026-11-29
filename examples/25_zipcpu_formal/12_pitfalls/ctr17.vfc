@@ -1,16 +1,23 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Blog Example: Missing Induction Invariant (`ctr17.v`)
+// Supplies the missing inductive invariant `zero_counter == (counter == 12'd0)` that
+// makes `prev(counter == 12'd1) => rose(zero_counter)` provable by k-induction at k=1.
 contract ZipCpuCtr17 for ctr17 {
     clock posedge i_clk;
-    ghost first_cycle: logic[1] = true;
 
+    // `ctr17.v` has no `initial` block, so require synchronous reset on cycle 0
+    ghost first_cycle: bool = true;
     update {
         first_cycle <= false;
     }
-
     require start_in_reset: first_cycle => i_reset;
 
-    invariant zero_flag_matches_counter: !first_cycle => zero_counter == (counter == 12'b000000000000);
-    invariant counter_bounded: !first_cycle => counter <= 12'b011111011110;
-    invariant zero_rises_at_one: !first_cycle && !prev(i_reset) && !i_reset && prev(counter == 12'b000000000001) => rose(zero_counter);
+    // Missing inductive invariant from ZipCPU's blog post + range bound
+    invariant zero_flag_matches_counter: !first_cycle => (zero_counter == (counter == 12'd0));
+    invariant counter_bounded: !first_cycle => (counter <= 12'h7de);
 
-    cover started: !first_cycle && !zero_counter && counter == 12'b011111011110;
+    // Original property: `zero_counter` rises the cycle after `counter == 1`
+    invariant zero_rises_at_one: (!first_cycle && !prev(i_reset) && !i_reset && prev(counter == 12'd1)) => rose(zero_counter);
+
+    // Witness: counter loads MAX_VALUE (12'h7de) and clears `zero_counter`
+    cover started: !first_cycle && !zero_counter && counter == 12'h7de;
 }

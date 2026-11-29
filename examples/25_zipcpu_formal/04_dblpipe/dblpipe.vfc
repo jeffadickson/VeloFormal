@@ -1,9 +1,15 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Course Exercise 04: Dual Pipeline LFSRs (`dblpipe.v`)
+// Solves Exercise 04 non-invasively using hierarchical signal references (`one.sreg`, `two.sreg`).
 contract ZipCpuDblPipe for dblpipe {
     clock posedge i_clk;
 
-    invariant hold_when_ce_low: prev(!i_ce) => stable(one.sreg) && stable(two.sreg);
+    // Requirement 1: Nothing changes while clock-enable `i_ce` is low
+    invariant hold_when_ce_low: prev(!i_ce) => (stable(one.sreg) && stable(two.sreg));
+
+    // Requirement 2: Identical Fibonacci LFSRs remain lockstep and forever output `o_data == 0`
     invariant lfsr_states_equal: one.sreg == two.sreg;
     invariant diff_always_zero: o_data == 1'b0;
 
-    cover active_shift: i_ce && i_data && one.sreg != 8'b00000001;
+    // Witness: LFSRs actively shift away from initial fill
+    cover active_shift: i_ce && i_data && one.sreg != 8'h01;
 }

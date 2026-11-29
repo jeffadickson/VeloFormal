@@ -39,6 +39,37 @@ impl CompileOptions {
 }
 
 pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
+    let mut temp_files: Vec<PathBuf> = Vec::new();
+    let mut resolved_files: Vec<PathBuf> = Vec::with_capacity(opts.files.len());
+    let mut extra_inc_dirs: Vec<PathBuf> = Vec::new();
+
+    for (idx, f) in opts.files.iter().enumerate() {
+        if let Ok(src) = std::fs::read_to_string(f) {
+            if src.contains("$global_clock") && !src.contains("global clocking") {
+                let rewritten = rewrite_yosys_global_clock(&src, &f.to_string_lossy());
+                let pid = std::process::id();
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("sv");
+                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("src");
+                let tmp = std::env::temp_dir()
+                    .join(format!("vf_gclk_{stem}_{idx}_{pid}_{ts}.{ext}"));
+                std::fs::write(&tmp, rewritten)?;
+                if let Some(parent) = f.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        extra_inc_dirs.push(parent.to_path_buf());
+                    }
+                }
+                temp_files.push(tmp.clone());
+                resolved_files.push(tmp);
+                continue;
+            }
+        }
+        resolved_files.push(f.clone());
+    }
+
     let mut args = Vec::new();
     args.push("veloformal".to_string());
     if opts.formal_mode {
@@ -47,7 +78,7 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
     for d in &opts.defines {
         args.push(format!("-D{d}"));
     }
-    for inc in &opts.include_dirs {
+    for inc in opts.include_dirs.iter().chain(extra_inc_dirs.iter()) {
         args.push("-I".to_string());
         args.push(inc.to_string_lossy().into_owned());
     }
@@ -59,7 +90,7 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
         args.push("--top".to_string());
         args.push(top.clone());
     }
-    for f in &opts.files {
+    for f in &resolved_files {
         args.push(f.to_string_lossy().into_owned());
     }
 
@@ -80,6 +111,10 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
             &mut out_diag,
         )
     };
+
+    for tmp in temp_files {
+        let _ = std::fs::remove_file(tmp);
+    }
 
     let diag = if !out_diag.is_null() {
         let s = unsafe { CStr::from_ptr(out_diag) }
@@ -113,6 +148,42 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
     }
 
     Ok((json, diag))
+}
+
+/// Rewrite Yosys-style `always @($global_clock)` (without an IEEE 1800 `global clocking` block)
+/// into `(* gclk *) reg __vf_gbl_clk_N; always @(posedge __vf_gbl_clk_N)` on the same line
+/// so Slang elaborates it natively while preserving line numbers.
+fn rewrite_yosys_global_clock(src: &str, orig_path: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 192);
+    let escaped = orig_path.replace('\\', "/").replace('"', "\\\"");
+    out.push_str(&format!("`line 1 \"{escaped}\" 0\n"));
+    let mut gclk_idx = 0usize;
+    for line in src.split_inclusive('\n') {
+        if let Some(pos) = line.find("always") {
+            let after_always = &line[pos + 6..];
+            let trimmed = after_always.trim_start();
+            if let Some(after_at) = trimmed.strip_prefix('@') {
+                let after_at_ws = after_at.trim_start();
+                if let Some(inner) = after_at_ws.strip_prefix('(') {
+                    if let Some(close) = inner.find(')') {
+                        if inner[..close].trim() == "$global_clock" {
+                            let rest = &inner[close + 1..];
+                            let indent = &line[..pos];
+                            let name = format!("__vf_gbl_clk_{gclk_idx}");
+                            gclk_idx += 1;
+                            out.push_str(indent);
+                            out.push_str(&format!(
+                                "(* gclk *) reg {name}; always @(posedge {name}){rest}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub use lower::InstrumentOptions;

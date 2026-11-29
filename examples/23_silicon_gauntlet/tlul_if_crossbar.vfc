@@ -1,12 +1,17 @@
+// VeloFormal .vfc v1.0 Contract — TileLink-UL Interface/Modport Crossbar (Silicon Gauntlet)
+// Verifies single-cycle CSR write-response latency across SystemVerilog `interface`/`modport` ports.
 contract TlulIfCrossbarSpec for tlul_if_crossbar {
     clock posedge clk;
     reset when rst;
 
+    // Crossbar slave port is always ready to accept requests
     invariant always_ready: req_ready_o;
 
+    // Every valid write request produces a response on the following cycle
     operation write_echo when req_valid_i && req_write_i {
         ensure valid_next after 1 cycles: rsp_valid_o;
     }
 
+    // Witness: write response is reachable
     cover write_response: rsp_valid_o;
 }

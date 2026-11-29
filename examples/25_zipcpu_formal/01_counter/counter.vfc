@@ -1,12 +1,18 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Course Exercise 01: Counter (`counter_fixed.v`)
+// Proves bounded range, busy flag equivalence, start load, idle hold, and countdown step.
 contract ZipCpuCounter for counter {
     clock posedge i_clk;
 
-    invariant counter_bounded: counter < 16'b0000000000010110;
-    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
-    invariant start_loads_max: prev(i_start_signal && !o_busy) => counter == 16'b0000000000010101 && o_busy;
-    invariant countdown_step: prev(o_busy) => counter == prev(counter) - 16'b0000000000000001;
-    invariant idle_holds_zero: prev(!i_start_signal && !o_busy) => counter == 16'b0000000000000000 && !o_busy;
+    // Core safety invariants (MAX_AMOUNT = 22)
+    invariant counter_bounded: counter < 16'd22;
+    invariant busy_matches_counter: o_busy == (counter != 16'd0);
 
+    // Next-state transition invariants (auto-guarded at cycle 0 by `$vfc_hist_valid`)
+    invariant start_loads_max: prev(i_start_signal && !o_busy) => (counter == 16'd21 && o_busy);
+    invariant countdown_step: prev(o_busy) => (counter == prev(counter) - 16'd1);
+    invariant idle_holds_zero: prev(!i_start_signal && !o_busy) => (counter == 16'd0 && !o_busy);
+
+    // Reachability witnesses: counter starts and drains back to idle
     cover becomes_busy: o_busy;
     cover finishes_countdown: fell(o_busy);
 }

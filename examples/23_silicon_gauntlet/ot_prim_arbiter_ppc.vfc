@@ -1,12 +1,19 @@
+// VeloFormal .vfc v1.0 Contract — OpenTitan-style PPC Arbiter (Silicon Gauntlet)
+// Proves mutual exclusion, no spurious grants, work-conserving arbitration,
+// lane-filter clamping (`case inside`), and streaming endianness involution.
 contract OtPrimArbiterPpcSpec for ot_prim_arbiter_ppc {
     clock posedge clk;
     reset when rst;
 
-    invariant grant_subset_of_req: (gnt_o & ~req_i) == 0;
-    invariant grant_onehot0: (gnt_o & (gnt_o - 1)) == 0;
-    invariant work_conserving: (req_i != 0) == valid_o;
+    // Grant safety & liveness invariants
+    invariant grant_subset_of_req: (gnt_o & ~req_i) == 0;       // Never grant an unrequested lane
+    invariant grant_onehot0: (gnt_o & (gnt_o - 1)) == 0;        // At most one lane granted per cycle
+    invariant work_conserving: (req_i != 0) == valid_o;         // Any active request produces a valid grant
+
+    // Datapath invariants (instance array `lane_filter` + streaming byte-swap round-trip)
     invariant filtered_clamped: data_o <= 127;
     invariant streaming_swap_involution: roundtrip_word_o == be_word_i;
 
+    // Witness: highest-priority lane 3 wins arbitration
     cover grant_lane3: gnt_o == 4'b1000;
 }

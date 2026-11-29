@@ -1,11 +1,18 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Course Exercise 02: Past Assertions (`pastassert.v`)
+// Demonstrates how `.vfc` eliminates ZipCPU's cycle-0 `$past` pitfall automatically
+// via synthesized `$vfc_hist_valid` (no manual `f_past_valid` register needed!).
 contract ZipCpuPastAssert for pastassert {
     clock posedge i_clk;
 
-    invariant counter_bounded: counter < 16'b0000000000010110;
-    invariant busy_matches_counter: o_busy == (counter != 16'b0000000000000000);
-    invariant start_loads_max: prev(i_start_signal && counter == 16'b0000000000000000) => counter == 16'b0000000000010101;
-    invariant countdown_step: prev(counter != 16'b0000000000000000) => counter == prev(counter) - 16'b0000000000000001;
+    // Range and busy-flag invariants
+    invariant counter_bounded: counter < 16'd22;
+    invariant busy_matches_counter: o_busy == (counter != 16'd0);
 
+    // Safe at cycle 0 automatically — no manual `f_past_valid` boilerplate!
+    invariant start_loads_max: prev(i_start_signal && counter == 16'd0) => (counter == 16'd21);
+    invariant countdown_step: prev(counter != 16'd0) => (counter == prev(counter) - 16'd1);
+
+    // Witnesses: counter becomes busy and completes a full countdown
     cover active_busy: o_busy;
     cover complete_cycle: fell(o_busy);
 }

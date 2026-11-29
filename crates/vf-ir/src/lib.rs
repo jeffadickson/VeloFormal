@@ -329,6 +329,9 @@ pub struct Module {
     pub ffs: Vec<Ff>,
     pub mem_writes: Vec<MemWrite>,
     pub properties: Vec<Property>,
+    /// Optional clock domain for properties declared inside clocked `always @(posedge/negedge clk)` blocks.
+    #[serde(default)]
+    pub prop_clocks: HashMap<String, ClockSpec>,
     #[serde(default)]
     pub lints: Vec<StructuralLint>,
 }

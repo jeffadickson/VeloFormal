@@ -1,9 +1,17 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Blog Example: Skynet (`skynet.v`)
+// Demonstrates Assume-Guarantee composition (`veloformal compose`):
+// - Provider role (`skynet`): assumes safe input -> PROVED `!o_kill_everyone`.
+// - Composed top (`cyberdyne_systems`): blackboxes `skynet`, breaks circularity,
+//   and catches `cyberdyne_systems` violating `never_trigger_code` (`32'hdeadbeef`).
 contract ZipCpuSkynet for skynet {
     clock posedge i_clk;
 
-    require never_trigger_code: i_input != 32'b11011110101011011011111011101111;
+    // Submodule precondition (assumed by provider, asserted on caller during `compose`)
+    require never_trigger_code: i_input != 32'hdeadbeef;
 
+    // Submodule safety guarantee
     invariant humanity_safe: !o_kill_everyone;
 
-    cover normal_input: i_input == 32'b00000000000000000000000000000001 && !o_kill_everyone;
+    // Witness: benign input keeps `o_kill_everyone` deasserted
+    cover normal_input: i_input == 32'h00000001 && !o_kill_everyone;
 }

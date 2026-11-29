@@ -20,9 +20,9 @@ This suite brings together **12 iconic formal verification examples** from Dan G
 | 07 | [`07_wbpriarbiter`](07_wbpriarbiter/) | Course Ex. 07 (`wbpriarbiter.v`) | Blank student exercise (pure RTL) | `wbpriarbiter.vfc`: `PROVED` (k=1), `NON-VACUOUS`, `AUDIT TRUSTWORTHY` (93.3%) | Full Wishbone priority arbitration & bus multiplexing contract |
 | 08 | [`08_kitest`](08_kitest/) | Blog (`kitest.v`) | `sby` (`FORMAL_TEST=1`) `UNKNOWN`; `--engine pdr` `PROVED` | `kitest.vfc`: `PROVED` (k=1), `NON-VACUOUS`, `AUDIT TRUSTWORTHY` (66.7%) | Shows k-induction vs PDR vs 1-line `sa == sb` invariant |
 | 09 | [`09_dblshift`](09_dblshift/) | Quiz #11 (`dblshift.v`) | `sby` `UNKNOWN`; `--engine pdr` `PROVED` | `dblshift.vfc`: `PROVED` (k=1), `NON-VACUOUS`, `AUDIT TRUSTWORTHY` (100%) | Mirror shift registers proved via PDR or bit-reversal invariant |
-| 10 | [`10_axis18`](10_axis18/) | Blog (`axis18.v`) | `sby` `cvr` `PASS` at cycle 35 | `axis18.vfc` (`--no-formal`): `PROVED` (k=1), `NON-VACUOUS`, `AUDIT TRUSTWORTHY` (62.5%) | Clean AXI-Stream register slice contract vs 75 lines of `` `ifdef FORMAL `` |
+| 10 | [`10_axis18`](10_axis18/) | Blog (`axis18.v`) | `sby` `prf` `PROVED` (k=1) & `cvr` `PASS` at cycle 33 | `axis18.vfc` (`--no-formal`): `PROVED` (k=1), `NON-VACUOUS`, `AUDIT TRUSTWORTHY` (62.5%) | Native multiclock `(* gclk *)` proof + clean AXI-Stream `.vfc` contract |
 | 11 | [`11_sfifo`](11_sfifo/) | Tutorial Ex. 10 (`sfifo.v`, Public Domain) | `prove` (`LGFLEN=4`, 16 entries) `PROVED` (k=1); `cover` (`LGFLEN=2`) all 5 `REACHED` | `sfifo.vfc` (`-G LGFLEN=2 --no-formal --engine pdr`): `PROVED` (PDR), `NON-VACUOUS` | 14-line `.vfc` `use fifo_scoreboard(...)` vs ~170-line manual `$anyconst` FSM |
-| 12 | [`12_pitfalls`](12_pitfalls/) | Blog (`contradiction`, `skynet`, `ctr17`, `areset`) | `contradiction.sby` vacuously proves `n==n+1` -> caught by `vacuity` & `audit`; `skynet.sby` circularly passes `parent` | `compose` blackboxes `skynet` & catches `cyberdyne_systems` bug; `ctr17.vfc` & `areset.vfc` `PROVED` (`areset`: 100% mutation) | Classic formal pitfalls solved by VeloFormal's anti-cheating & composition engines |
+| 12 | [`12_pitfalls`](12_pitfalls/) | Blog (`contradiction`, `skynet`, `ctr17`, `areset`) | `contradiction.sby` caught by `vacuity` & `audit`; `skynet.sby` circularly passes; `areset.sby` `prove` `PROVED` (k=1) & `cover` `PASS` | `compose` catches `cyberdyne_systems` bug; `ctr17.vfc` & `areset.vfc` `PROVED` (`areset`: 100% mutation) | Classic pitfalls + native `$global_clock` async-reset multiclock proof |
 
 ## Running the Examples
 
@@ -82,7 +82,8 @@ veloformal prove examples/25_zipcpu_formal/09_dblshift/dblshift.v --engine pdr
 veloformal contract examples/25_zipcpu_formal/09_dblshift/dblshift.v \
     --spec examples/25_zipcpu_formal/09_dblshift/dblshift.vfc --vacuity
 
-# 10: AXI-Stream Register Stage (`axis18`) — .vfc + Trust Audit
+# 10: AXI-Stream Register Stage (`axis18`) — native multiclock .sby + .vfc + Trust Audit
+veloformal sby examples/25_zipcpu_formal/10_axis18/axis18.sby
 veloformal contract examples/25_zipcpu_formal/10_axis18/axis18.v --no-formal \
     --spec examples/25_zipcpu_formal/10_axis18/axis18.vfc --vacuity
 veloformal audit examples/25_zipcpu_formal/10_axis18/axis18.v --no-formal \
@@ -106,7 +107,8 @@ veloformal compose examples/25_zipcpu_formal/12_pitfalls/skynet.v --top cyberdyn
     --spec examples/25_zipcpu_formal/12_pitfalls/cyberdyne.vfc \
     --sub determine_fate_of_humanity=examples/25_zipcpu_formal/12_pitfalls/skynet.v:skynet:examples/25_zipcpu_formal/12_pitfalls/skynet.vfc
 
-# 12c. ctr17 (missing inductive invariant) & areset (async reset synchronizer) via .vfc
+# 12c. ctr17 (missing inductive invariant) & areset (native $global_clock multiclock .sby + .vfc)
+veloformal sby examples/25_zipcpu_formal/12_pitfalls/areset.sby
 veloformal contract examples/25_zipcpu_formal/12_pitfalls/ctr17.v --no-formal \
     --spec examples/25_zipcpu_formal/12_pitfalls/ctr17.vfc --vacuity
 veloformal contract examples/25_zipcpu_formal/12_pitfalls/areset.v --no-formal \

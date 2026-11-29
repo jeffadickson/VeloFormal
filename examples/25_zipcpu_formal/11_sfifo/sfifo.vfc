@@ -1,13 +1,19 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU Tutorial Exercise 10: Synchronous FIFO (`sfifo.v`)
+// Replaces ~170 lines of manual `$anyconst` 2-value tracking FSM with 14 lines!
+// Run with `-G LGFLEN=2 --no-formal --engine pdr` (4-entry FIFO).
 contract ZipCpuSfifo for sfifo {
     clock posedge i_clk;
 
+    // Occupancy bounds and flag consistency invariants
     invariant not_full_and_empty: !(o_full && o_empty);
     invariant fill_bounded: unsigned(o_fill) <= 4;
     invariant full_matches_fill: o_full == (unsigned(o_fill) == 4);
     invariant empty_matches_fill: o_empty == (unsigned(o_fill) == 0);
 
+    // Built-in `$anyconst` end-to-end FIFO ordering & data-integrity scoreboard
+    use fifo_scoreboard(i_wr, i_data, i_rd, o_data, o_full, o_empty, 4);
+
+    // Witnesses: reaching full capacity and simultaneous read+write in mid-fill state
     cover reaches_full: o_full;
     cover simultaneous_rw: i_wr && i_rd && !o_full && !o_empty;
-
-    use fifo_scoreboard(i_wr, i_data, i_rd, o_data, o_full, o_empty, 4);
 }

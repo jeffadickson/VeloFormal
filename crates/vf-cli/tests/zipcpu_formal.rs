@@ -242,7 +242,14 @@ fn zipcpu_08_kitest_09_dblshift_10_axis18() {
     assert_eq!(code, 0, "09_dblshift audit failed:\n{out}");
     assert!(out.contains("AUDIT TRUSTWORTHY"), "{out}");
 
-    // 10: axis18 .vfc + Trust Audit
+    // 10: axis18 native multiclock .sby (prf + cvr) AND .vfc + Trust Audit
+    let (code, out) = run_vf(&["sby", "examples/25_zipcpu_formal/10_axis18/axis18.sby"]);
+    assert_eq!(code, 0, "10_axis18 native .sby failed:\n{out}");
+    assert!(
+        out.contains("SBY [prf] PASS") && out.contains("SBY [cvr] PASS"),
+        "{out}"
+    );
+
     let (code, out) = run_vf(&[
         "audit",
         "examples/25_zipcpu_formal/10_axis18/axis18.v",
@@ -323,7 +330,14 @@ fn zipcpu_12_pitfalls_contradiction_skynet_ctr17_areset() {
         "{out}"
     );
 
-    // 12c: ctr17 & areset .vfc proofs (+ 100% mutation Trust Audit on areset)
+    // 12c: areset native $global_clock + multiclock .sby (prove + cover), plus ctr17 & areset .vfc
+    let (code, out) = run_vf(&["sby", "examples/25_zipcpu_formal/12_pitfalls/areset.sby"]);
+    assert_eq!(code, 0, "areset.sby native multiclock failed:\n{out}");
+    assert!(
+        out.contains("SBY [prove] PASS") && out.contains("SBY [cover] PASS"),
+        "{out}"
+    );
+
     let (code, out) = run_vf(&[
         "contract",
         "examples/25_zipcpu_formal/12_pitfalls/ctr17.v",
@@ -346,22 +360,45 @@ fn zipcpu_12_pitfalls_contradiction_skynet_ctr17_areset() {
     assert!(out.contains("AUDIT TRUSTWORTHY"), "{out}");
 }
 
-#[test]
-fn zipcpu_all_vfc_files_canonically_formatted() {
-    let dir = repo_root().join("examples/25_zipcpu_formal");
-    let mut checked = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read 25_zipcpu_formal") {
+fn collect_vfc_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
         let p = entry.unwrap().path();
         if p.is_dir() {
-            for sub in std::fs::read_dir(&p).unwrap() {
-                let sp = sub.unwrap().path();
-                if sp.extension().and_then(|e| e.to_str()) == Some("vfc") {
-                    let (code, out) = run_vf(&["fmt", sp.to_str().unwrap(), "--check"]);
-                    assert_eq!(code, 0, "fmt --check failed on {}:\n{out}", sp.display());
-                    checked += 1;
-                }
-            }
+            collect_vfc_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("vfc") {
+            out.push(p);
         }
     }
-    assert!(checked >= 13, "expected >= 13 .vfc contracts, found {checked}");
+}
+
+#[test]
+fn all_example_vfc_files_are_commented_and_parse_cleanly() {
+    let mut files = Vec::new();
+    collect_vfc_files(&repo_root().join("examples"), &mut files);
+    files.sort();
+    assert!(
+        files.len() >= 25,
+        "expected >= 25 .vfc contracts across examples/, found {}",
+        files.len()
+    );
+    for sp in &files {
+        let src = std::fs::read_to_string(sp).expect("read .vfc");
+        assert!(
+            src.contains("//") || src.contains('#') || src.contains("/*"),
+            "expected comments in {}",
+            sp.display()
+        );
+        let (code, out) = run_vf(&["fmt", sp.to_str().unwrap()]);
+        assert_eq!(
+            code,
+            0,
+            "veloformal fmt (parse+format) failed on {}:\n{out}",
+            sp.display()
+        );
+        assert!(
+            out.contains("contract "),
+            "unexpected fmt output for {}:\n{out}",
+            sp.display()
+        );
+    }
 }

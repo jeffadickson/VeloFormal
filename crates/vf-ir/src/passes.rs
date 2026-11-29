@@ -108,7 +108,7 @@ pub fn async2sync(m: &mut Module) {
 /// each register only on its declared clock edge (`posedge` = `!past(clk) && clk`,
 /// `negedge` = `past(clk) && !clk`).
 pub fn clk2fflogic(m: &mut Module) {
-    // Collect distinct clock signals used across FFs and memory writes.
+    // Collect distinct clock signals used across FFs, memory writes, and clocked properties.
     let mut clk_sigs: HashSet<SignalId> = HashSet::new();
     for ff in &m.ffs {
         if let Some(c) = ff.clock {
@@ -120,9 +120,19 @@ pub fn clk2fflogic(m: &mut Module) {
             clk_sigs.insert(c.signal);
         }
     }
+    for c in m.prop_clocks.values() {
+        clk_sigs.insert(c.signal);
+    }
     if clk_sigs.is_empty() {
         return;
     }
+
+    // Gate edge detection with `!initstate` so cycle 0 never fires a spurious edge before `d_reg` samples.
+    let init_sig = m.add_signal("$clk2ff_init", 1, false, SignalKind::Reg);
+    m.signal_mut(init_sig).init = Some(ConstBits::one(1));
+    let init_e = m.sig_expr(init_sig);
+    let not_init = m.not(init_e);
+    let zero_b = m.c_bool(false);
 
     // Create a `$prev_clk_<name>` state register and edge-detect expressions for each clock.
     let mut past_clk_map: HashMap<SignalId, SignalId> = HashMap::new();
@@ -130,7 +140,13 @@ pub fn clk2fflogic(m: &mut Module) {
     let mut sorted_clks: Vec<SignalId> = clk_sigs.into_iter().collect();
     sorted_clks.sort_by_key(|s| s.0);
 
-    let mut clk_ffs = Vec::new();
+    let mut clk_ffs = vec![Ff {
+        signal: init_sig,
+        next: zero_b,
+        init: Some(ConstBits::one(1)),
+        clock: None,
+        async_reset: None,
+    }];
     for clk in sorted_clks {
         let cname = m.signal(clk).name.clone();
         let prev_sig = m.add_signal(format!("$clk2ff_prev_{cname}"), 1, false, SignalKind::Reg);
@@ -148,8 +164,10 @@ pub fn clk2fflogic(m: &mut Module) {
 
         let not_prev = m.not(prev_e);
         let not_clk = m.not(clk_e);
-        let posedge = m.intern(1, ExprKind::And(not_prev, clk_e));
-        let negedge = m.intern(1, ExprKind::And(prev_e, not_clk));
+        let raw_posedge = m.intern(1, ExprKind::And(not_prev, clk_e));
+        let raw_negedge = m.intern(1, ExprKind::And(prev_e, not_clk));
+        let posedge = m.intern(1, ExprKind::And(not_init, raw_posedge));
+        let negedge = m.intern(1, ExprKind::And(not_init, raw_negedge));
         edge_exprs.insert(
             ClockSpec {
                 signal: clk,
@@ -166,19 +184,68 @@ pub fn clk2fflogic(m: &mut Module) {
         );
     }
 
-    // Gate each clocked FF's next-state with its clock edge (holding current Q otherwise).
+    // Exact Yosys `clk2fflogic` lowering for each clocked FF:
+    //   `q_reg <= q` (holds previous value & latches async reset immediately)
+    //   `d_reg <= d` (samples D-input just before the clock edge)
+    //   `q = arst ? rst_val : (edge ? d_reg : q_reg)` (updates on the exact same tick as `$rose/$fell(clk)`)
     let old_ffs = std::mem::take(&mut m.ffs);
-    let mut new_ffs = Vec::with_capacity(old_ffs.len() + clk_ffs.len());
+    let mut new_ffs = Vec::with_capacity(old_ffs.len() * 2 + clk_ffs.len());
+    let mut new_comb = Vec::new();
     for mut ff in old_ffs {
         if let Some(cspec) = ff.clock.take() {
             let edge = edge_exprs[&cspec];
-            let cur_q = m.sig_expr(ff.signal);
-            ff.next = m.mux(edge, ff.next, cur_q);
+            let orig_sig = ff.signal;
+            let s = m.signal(orig_sig).clone();
+            let q_reg = m.add_signal(
+                format!("$clk2ff_q_{}", s.name),
+                s.width,
+                s.signed,
+                SignalKind::Reg,
+            );
+            m.signal_mut(q_reg).init = ff.init.clone();
+            let d_reg = m.add_signal(
+                format!("$clk2ff_d_{}", s.name),
+                s.width,
+                s.signed,
+                SignalKind::Reg,
+            );
+            m.signal_mut(d_reg).init = ff.init.clone();
+
+            let q_reg_e = m.sig_expr(q_reg);
+            let d_reg_e = m.sig_expr(d_reg);
+            let synced_q = m.mux(edge, d_reg_e, q_reg_e);
+            let effective_q = if let Some(arst) = ff.async_reset.take() {
+                m.mux(arst.cond, arst.reset_val, synced_q)
+            } else {
+                synced_q
+            };
+            new_comb.push(CombAssign {
+                signal: orig_sig,
+                value: effective_q,
+            });
+            let orig_e = m.sig_expr(orig_sig);
+            new_ffs.push(Ff {
+                signal: q_reg,
+                next: orig_e,
+                init: ff.init.clone(),
+                clock: None,
+                async_reset: None,
+            });
+            new_ffs.push(Ff {
+                signal: d_reg,
+                next: ff.next,
+                init: ff.init,
+                clock: None,
+                async_reset: None,
+            });
+        } else {
+            new_ffs.push(ff);
         }
-        new_ffs.push(ff);
     }
     new_ffs.extend(clk_ffs);
     m.ffs = new_ffs;
+    m.comb.extend(new_comb);
+    let _ = m.topo_sort_comb();
 
     // Gate each clocked memory write enable with its clock edge.
     let old_mws = std::mem::take(&mut m.mem_writes);
@@ -191,6 +258,22 @@ pub fn clk2fflogic(m: &mut Module) {
         new_mws.push(mw);
     }
     m.mem_writes = new_mws;
+
+    // Gate each clocked formal property's enable with its declared clock edge.
+    let prop_clocks = std::mem::take(&mut m.prop_clocks);
+    if !prop_clocks.is_empty() {
+        let old_props = std::mem::take(&mut m.properties);
+        let mut new_props = Vec::with_capacity(old_props.len());
+        for mut prop in old_props {
+            if let Some(&cspec) = prop_clocks.get(&prop.name) {
+                if let Some(&edge) = edge_exprs.get(&cspec) {
+                    prop.en = m.logic_and(edge, prop.en);
+                }
+            }
+            new_props.push(prop);
+        }
+        m.properties = new_props;
+    }
 }
 
 /// Returns true if the module uses more than one distinct clock signal/edge across its FFs.
@@ -223,6 +306,11 @@ pub fn has_multiple_clocks(m: &Module) -> bool {
             c.signal = resolve_signal_alias(m, c.signal);
             clocks.insert(c);
         }
+    }
+    for &c_orig in m.prop_clocks.values() {
+        let mut c = c_orig;
+        c.signal = resolve_signal_alias(m, c.signal);
+        clocks.insert(c);
     }
     clocks.len() > 1
 }

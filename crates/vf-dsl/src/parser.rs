@@ -897,3 +897,71 @@ impl Parser {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_contract;
+    use crate::fmt::format_contract;
+
+    #[test]
+    fn parses_all_comment_styles_and_positions() {
+        let src = r#"
+// Leading C++-style line comment
+# Leading hash/shell-style line comment
+/* Leading multi-line
+   block comment with symbols: => && || // # */
+contract /* inline block */ CommentedSpec for my_rtl { // trailing line comment
+    /**/ // empty block comment followed by line comment
+    parameter DEPTH: int where DEPTH > 0; # trailing hash comment
+    clock /* edge */ posedge /* sig */ clk;
+    reset when !rst_n;
+
+    symbolic tag: logic[8];
+    ghost seen: logic[1] = 1'b0;
+
+    update {
+        // Update comment
+        if (en /* guard */) {
+            seen <= 1'b1; # mark seen
+        }
+    }
+
+    require valid_div: (a / 2) == b; // slash division adjacent to comments
+    invariant ratio_ok: (a / /* inline */ 2) <= DEPTH;
+    operation fire when valid && ready {
+        ensure done after 1 cycles: out_valid; /* trailing block */
+    }
+    cover hit: seen == 1'b1;
+} // EOF comment without trailing newline"#;
+
+        let c = parse_contract(src).expect("commented .vfc contract should parse cleanly");
+        assert_eq!(c.name, "CommentedSpec");
+        assert_eq!(c.target_module, "my_rtl");
+        assert_eq!(c.params.len(), 1);
+        assert_eq!(c.symbolics.len(), 1);
+        assert_eq!(c.ghosts.len(), 1);
+        assert_eq!(c.updates.len(), 1);
+        assert_eq!(c.requires.len(), 1);
+        assert_eq!(c.invariants.len(), 1);
+        assert_eq!(c.operations.len(), 1);
+        assert_eq!(c.covers.len(), 1);
+
+        // Formatted output must itself re-parse and format idempotently.
+        let f1 = format_contract(&c);
+        let c2 = parse_contract(&f1).expect("formatted contract must parse");
+        let f2 = format_contract(&c2);
+        assert_eq!(f1, f2, "format_contract must be idempotent");
+    }
+
+    #[test]
+    fn rejects_unterminated_block_comment_with_span() {
+        let src = "contract Bad for m {\n    /* unterminated comment\n    clock posedge clk;\n}\n";
+        let err = parse_contract(src).expect_err("unterminated block comment must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("unterminated block comment") && msg.contains("2:5"),
+            "unexpected error message: {msg}"
+        );
+    }
+}
+

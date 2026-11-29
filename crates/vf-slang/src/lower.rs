@@ -59,6 +59,10 @@ struct Lowerer {
     cur_label: Option<String>,
     /// Active SVA `disable iff (cond)` condition (aborts in-flight multi-cycle sequences).
     cur_disable: Option<ExprId>,
+    /// Signals tagged with Yosys `(* gclk *)` (global formal step clock; never edge-gated by `clk2fflogic`).
+    gclk_sigs: HashSet<SignalId>,
+    /// Active clock domain while lowering a clocked `always @(posedge/negedge clk)` block (`None` for global/comb).
+    cur_clock: Option<ClockSpec>,
 }
 
 impl Lowerer {
@@ -84,6 +88,8 @@ impl Lowerer {
             cur_guard: one,
             cur_label: None,
             cur_disable: None,
+            gclk_sigs: HashSet::new(),
+            cur_clock: None,
         }
     }
 
@@ -107,6 +113,7 @@ impl Lowerer {
             let id = self.module.add_signal(&s.name, s.width, s.signed, kind);
             if is_gclk {
                 self.module.signal_mut(id).is_clock = true;
+                self.gclk_sigs.insert(id);
             }
             if let Some(init_expr) = &s.init {
                 if let Some(c) = self.try_eval_const(init_expr, s.width, s.signed) {
@@ -520,6 +527,9 @@ impl Lowerer {
         if let Expr::Ref { name, .. } = expr {
             if let Some(sig) = self.module.find_signal(name) {
                 self.module.signal_mut(sig).is_clock = true;
+                if self.gclk_sigs.contains(&sig) {
+                    return None;
+                }
                 let e = if edge == "negedge" {
                     ClockEdge::NegEdge
                 } else {
@@ -630,7 +640,9 @@ impl Lowerer {
         let mut nba_writes: HashMap<SignalId, ExprId> = HashMap::new();
         let mut mem_writes: Vec<MemWrite> = Vec::new();
         let en = self.module.c_bool(true);
-        self.lower_stmt(
+        let prev_clock = self.cur_clock;
+        self.cur_clock = clock;
+        let stmt_res = self.lower_stmt(
             stmt,
             en,
             &mut blocking_env,
@@ -638,7 +650,9 @@ impl Lowerer {
             &mut mem_writes,
             true,
             clock,
-        )?;
+        );
+        self.cur_clock = prev_clock;
+        stmt_res?;
 
         // If the clocked block declared an async reset sensitivity (e.g. `posedge clk or negedge rst_n`),
         // extract the reset condition + reset value from the top-level `if` when present so `async2sync`
@@ -1659,6 +1673,9 @@ impl Lowerer {
         en: ExprId,
         loc: &str,
     ) {
+        if let Some(cspec) = self.cur_clock {
+            self.module.prop_clocks.insert(name.clone(), cspec);
+        }
         self.module.properties.push(Property {
             name,
             kind,
@@ -1934,7 +1951,7 @@ impl Lowerer {
             signal: sig,
             next: expr,
             init,
-            clock: None,
+            clock: self.cur_clock,
             async_reset: None,
         });
         self.module.sig_expr(sig)
