@@ -1,0 +1,100 @@
+// VeloFormal .vfc v1.0 Contract — Production AXI4-Lite to AMBA APB Bridge (`axil2apb.v`)
+// Target: Unmodified Apache-2.0 `ZipCPU/wb2axip` `axil2apb.v` (`--no-formal`, proving
+//         both AXI4-Lite slave discipline and AMBA APB 2-phase SETUP -> ACCESS protocol!).
+//
+// Proves:
+//   1. Reset safety: active-low `S_AXI_ARESETN` clears `M_APB_PSEL`, `M_APB_PENABLE`,
+//      `S_AXI_BVALID`, and `S_AXI_RVALID` on the next cycle.
+//   2. AMBA APB 2-phase protocol:
+//      - `M_APB_PENABLE` is NEVER high without `M_APB_PSEL`.
+//      - SETUP phase (`PSEL && !PENABLE`) ALWAYS transitions to ACCESS (`PSEL && PENABLE`)
+//        on the next cycle with `PADDR`, `PWRITE`, `PWDATA`, `PWSTRB`, `PPROT` held stable.
+//      - Stalled ACCESS phase (`PSEL && PENABLE && !PREADY`) holds `PSEL`, `PENABLE`, and
+//        all control/address/data signals completely stable.
+//   3. AXI4-Lite response stability: `S_AXI_BVALID`/`S_AXI_BRESP` and `S_AXI_RVALID`/
+//      `S_AXI_RDATA`/`S_AXI_RRESP` remain stable under backpressure (`!BREADY` / `!RREADY`).
+//   4. Reachability covers: full APB write & read ACCESS handshakes + AXI B/R responses.
+
+contract Axil2ApbBridge for axil2apb {
+    clock posedge S_AXI_ACLK;
+
+    // Cycle-0 active-low reset entry & standard AXI4-Lite input stability under backpressure.
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !S_AXI_ARESETN;
+    require aw_stable: (!first_cycle && prev(S_AXI_ARESETN) && prev(S_AXI_AWVALID && !S_AXI_AWREADY)) =>
+                       (S_AXI_AWVALID && S_AXI_AWADDR == prev(S_AXI_AWADDR) && S_AXI_AWPROT == prev(S_AXI_AWPROT));
+    require w_stable:  (!first_cycle && prev(S_AXI_ARESETN) && prev(S_AXI_WVALID && !S_AXI_WREADY)) =>
+                       (S_AXI_WVALID && S_AXI_WDATA == prev(S_AXI_WDATA) && S_AXI_WSTRB == prev(S_AXI_WSTRB));
+    require ar_stable: (!first_cycle && prev(S_AXI_ARESETN) && prev(S_AXI_ARVALID && !S_AXI_ARREADY)) =>
+                       (S_AXI_ARVALID && S_AXI_ARADDR == prev(S_AXI_ARADDR) && S_AXI_ARPROT == prev(S_AXI_ARPROT));
+
+    // -------------------------------------------------------------------------
+    // 1. Reset Safety
+    // -------------------------------------------------------------------------
+    operation rst_clears_outputs when !S_AXI_ARESETN {
+        ensure all_idle after 1 cycles:
+            !M_APB_PSEL && !M_APB_PENABLE && !S_AXI_BVALID && !S_AXI_RVALID;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. AMBA APB 2-Phase Protocol (SETUP -> ACCESS -> Completion)
+    // -------------------------------------------------------------------------
+    // PENABLE may never be asserted when PSEL is deasserted.
+    invariant apb_penable_implies_psel:
+        (!first_cycle && S_AXI_ARESETN) => (!M_APB_PENABLE || M_APB_PSEL);
+
+    // SETUP phase (`PSEL && !PENABLE`) must enter ACCESS (`PSEL && PENABLE`) on the next
+    // cycle while holding PADDR, PWRITE, PWDATA, PWSTRB, and PPROT unchanged.
+    operation apb_setup_to_access when !first_cycle && S_AXI_ARESETN && M_APB_PSEL && !M_APB_PENABLE {
+        ensure access_stable after 1 cycles:
+            !S_AXI_ARESETN || (
+                M_APB_PSEL && M_APB_PENABLE &&
+                M_APB_PADDR  == at_trigger(M_APB_PADDR)  &&
+                M_APB_PWRITE == at_trigger(M_APB_PWRITE) &&
+                M_APB_PWDATA == at_trigger(M_APB_PWDATA) &&
+                M_APB_PWSTRB == at_trigger(M_APB_PWSTRB) &&
+                M_APB_PPROT  == at_trigger(M_APB_PPROT)
+            );
+    }
+
+    // Stalled ACCESS phase (`PSEL && PENABLE && !PREADY`) holds all APB signals stable.
+    operation apb_access_wait_stable when !first_cycle && S_AXI_ARESETN && M_APB_PSEL && M_APB_PENABLE && !M_APB_PREADY {
+        ensure hold_during_wait after 1 cycles:
+            !S_AXI_ARESETN || (
+                M_APB_PSEL && M_APB_PENABLE &&
+                M_APB_PADDR  == at_trigger(M_APB_PADDR)  &&
+                M_APB_PWRITE == at_trigger(M_APB_PWRITE) &&
+                M_APB_PWDATA == at_trigger(M_APB_PWDATA) &&
+                M_APB_PWSTRB == at_trigger(M_APB_PWSTRB) &&
+                M_APB_PPROT  == at_trigger(M_APB_PPROT)
+            );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. AXI4-Lite Response Channel Stability under Backpressure
+    // -------------------------------------------------------------------------
+    operation axi_b_stable when !first_cycle && S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY {
+        ensure hold_b after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && S_AXI_BRESP == at_trigger(S_AXI_BRESP));
+    }
+
+    operation axi_r_stable when !first_cycle && S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY {
+        ensure hold_r after 1 cycles:
+            !S_AXI_ARESETN || (
+                S_AXI_RVALID &&
+                S_AXI_RDATA == at_trigger(S_AXI_RDATA) &&
+                S_AXI_RRESP == at_trigger(S_AXI_RRESP)
+            );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Bridge Transaction Reachability Covers
+    // -------------------------------------------------------------------------
+    cover apb_write_complete: !first_cycle && S_AXI_ARESETN && M_APB_PSEL && M_APB_PENABLE && M_APB_PREADY && M_APB_PWRITE;
+    cover apb_read_complete:  !first_cycle && S_AXI_ARESETN && M_APB_PSEL && M_APB_PENABLE && M_APB_PREADY && !M_APB_PWRITE;
+    cover axi_b_handshake:    !first_cycle && S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY;
+    cover axi_r_handshake:    !first_cycle && S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY;
+}

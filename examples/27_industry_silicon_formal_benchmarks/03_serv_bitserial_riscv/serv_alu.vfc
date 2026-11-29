@@ -1,0 +1,129 @@
+// VeloFormal .vfc v1.0 Contract — `olofk/serv` Bit-Serial RISC-V ALU (`serv_alu.v`)
+// Target: Unmodified `serv_alu.v` (ISC License, Olof Kindgren — Award-Winning World's
+//         Smallest Bit-Serial RISC-V CPU, 1-bit datapath `W=1`).
+//
+// Proves BOTH cycle-by-cycle bit-serial datapath equations AND multi-cycle bit-serial
+// arithmetic accumulation (proving that feeding N bits LSB-first through SERV's 1-bit ALU
+// produces the exact N-bit two's-complement sum `a + b` and difference `a - b`!):
+//   1. Bit-serial logic unit (`i_rd_sel == 3'b100, i_buf == 0`): exact XOR/0/OR/AND.
+//   2. Bit-serial full-adder & carry chain (`i_rd_sel == 3'b001, i_buf == 0`): exact
+//      1-bit sum bit and carry-out, with `add_cy_r` initialized to `i_sub` on idle cycles.
+//   3. Exact 4-cycle bit-serial 4-bit addition & subtraction equivalence via ghost shift
+//      accumulators (`acc_rd == (acc_a + acc_b)[3:0]` and `acc_rd == (acc_a - acc_b)[3:0]`).
+//   4. Bit-serial SLT output (`i_rd_sel == 3'b010, i_buf == 0`): emits `cmp_r & i_cnt0`.
+//   5. Exact equality/less-than comparator output `o_cmp`.
+
+contract ServBitSerialAlu for serv_alu {
+    clock posedge clk;
+
+    // -------------------------------------------------------------------------
+    // 1. Combinational Bit-Serial Logic & Multiplexing Equations
+    // -------------------------------------------------------------------------
+    // `i_bool_op` truth table when `i_rd_sel == 3'b100` and `i_buf == 0`:
+    //   2'b00 => XOR, 2'b01 => 0 (shift pass-through), 2'b10 => OR, 2'b11 => AND
+    invariant bool_xor_exact:
+        (!i_buf && i_rd_sel == 3'b100 && i_bool_op == 2'b00) => (o_rd == (i_rs1 ^ i_op_b));
+
+    invariant bool_zero_exact:
+        (!i_buf && i_rd_sel == 3'b100 && i_bool_op == 2'b01) => (o_rd == 1'b0);
+
+    invariant bool_or_exact:
+        (!i_buf && i_rd_sel == 3'b100 && i_bool_op == 2'b10) => (o_rd == (i_rs1 | i_op_b));
+
+    invariant bool_and_exact:
+        (!i_buf && i_rd_sel == 3'b100 && i_bool_op == 2'b11) => (o_rd == (i_rs1 & i_op_b));
+
+    // Buffer OR-bypass: when `i_rd_sel == 3'b000`, `o_rd` passes `i_buf` untouched.
+    invariant buf_passthrough_exact:
+        (i_rd_sel == 3'b000) => (o_rd == i_buf);
+
+    // SLT result selects latched `cmp_r` on bit-0 (`i_cnt0`) and 0 on bits 1..31.
+    invariant slt_output_exact:
+        (!i_buf && i_rd_sel == 3'b010) => (o_rd == (cmp_r && i_cnt0));
+
+    // -------------------------------------------------------------------------
+    // 2. Bit-Serial Carry Initialization & 1-Bit Full-Adder Correctness
+    // -------------------------------------------------------------------------
+    // On any idle cycle (`!i_en`), `add_cy_r` loads `i_sub` (0 for ADD, 1 for two's-complement SUB).
+    operation idle_loads_carry_in when !i_en {
+        ensure carry_init_exact after 1 cycles:
+            add_cy_r == at_trigger(i_sub);
+    }
+
+    // On an active cycle (`i_en`), `o_rd` (when `i_rd_sel == 3'b001, !i_buf`) equals the exact
+    // 1-bit full-adder sum, and `add_cy_r` latches the exact carry-out on the next cycle.
+    invariant add_sum_bit_exact:
+        (!i_buf && i_rd_sel == 3'b001) => (o_rd == (i_rs1 ^ (i_op_b ^ i_sub) ^ add_cy_r));
+
+    operation active_propagates_carry when i_en {
+        ensure carry_out_exact after 1 cycles:
+            add_cy_r == (
+                (at_trigger(i_rs1) && at_trigger(i_op_b ^ i_sub)) ||
+                (at_trigger(add_cy_r) && (at_trigger(i_rs1) ^ at_trigger(i_op_b ^ i_sub)))
+            );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Multi-Cycle Bit-Serial 4-Bit Arithmetic Equivalence (Ghost Accumulator)
+    // -------------------------------------------------------------------------
+    // Tracks a clean 4-cycle bit-serial ADD/SUB burst starting from an idle cycle (`!i_en`),
+    // shifting operands and outputs LSB-first and proving exact 4-bit `a + b` / `a - b`!
+    ghost step:     logic[3] = 3'd0;
+    ghost mode_sub: bool     = false;
+    ghost acc_a:    logic[4] = 4'd0;
+    ghost acc_b:    logic[4] = 4'd0;
+    ghost acc_sum:  logic[4] = 4'd0;
+
+    update {
+        if (!i_en) {
+            step     <= 3'd1;
+            mode_sub <= i_sub;
+            acc_a    <= 4'd0;
+            acc_b    <= 4'd0;
+            acc_sum  <= 4'd0;
+        } else if (step >= 3'd1 && step <= 3'd4 && !i_buf && i_rd_sel == 3'b001 && (i_sub == mode_sub)) {
+            step    <= step + 3'd1;
+            acc_a   <= {i_rs1, acc_a[3:1]};
+            acc_b   <= {i_op_b, acc_b[3:1]};
+            acc_sum <= {o_rd, acc_sum[3:1]};
+        } else {
+            step <= 3'd0;
+        }
+    }
+
+    // Inductive loop invariant across all 4 serial bit positions:
+    //   step==1: carry == mode_sub (0 for ADD, 1 for SUB)
+    //   step==5: 4-bit serial output `acc_sum` EXACTLY equals `acc_a + acc_b` (or `acc_a - acc_b`)!
+    invariant serial_step1_carry:
+        (step == 3'd1) => (add_cy_r == mode_sub);
+
+    invariant serial_step2_exact:
+        (step == 3'd2) => (
+            ({add_cy_r, acc_sum[3]} == ({1'b0, acc_a[3]} + {1'b0, (acc_b[3] ^ mode_sub)} + {1'b0, mode_sub}))
+        );
+
+    invariant serial_step3_exact:
+        (step == 3'd3) => (
+            ({add_cy_r, acc_sum[3:2]} == ({1'b0, acc_a[3:2]} + {1'b0, (acc_b[3:2] ^ {mode_sub, mode_sub})} + {2'd0, mode_sub}))
+        );
+
+    invariant serial_step4_exact:
+        (step == 3'd4) => (
+            ({add_cy_r, acc_sum[3:1]} == ({1'b0, acc_a[3:1]} + {1'b0, (acc_b[3:1] ^ {mode_sub, mode_sub, mode_sub})} + {3'd0, mode_sub}))
+        );
+
+    // Final 4-bit serial theorem: after 4 serial cycles, `acc_sum` == exact 4-bit ADD / SUB!
+    invariant serial_4bit_add_exact:
+        (step == 3'd5 && !mode_sub) => (acc_sum == (acc_a + acc_b));
+
+    invariant serial_4bit_sub_exact:
+        (step == 3'd5 && mode_sub) => (acc_sum == (acc_a - acc_b));
+
+    // -------------------------------------------------------------------------
+    // 4. Reachability Covers (prove both 4-bit serial ADD & SUB bursts complete!)
+    // -------------------------------------------------------------------------
+    cover reach_4bit_serial_add: step == 3'd5 && !mode_sub && acc_a == 4'd7 && acc_b == 4'd5 && acc_sum == 4'd12;
+    cover reach_4bit_serial_sub: step == 3'd5 && mode_sub  && acc_a == 4'd9 && acc_b == 4'd4 && acc_sum == 4'd5;
+    cover reach_bool_xor:        !i_buf && i_rd_sel == 3'b100 && i_bool_op == 2'b00 && o_rd == 1'b1;
+    cover reach_slt_one:         !i_buf && i_rd_sel == 3'b010 && o_rd == 1'b1;
+}

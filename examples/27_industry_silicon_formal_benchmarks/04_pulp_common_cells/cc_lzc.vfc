@@ -1,0 +1,34 @@
+// VeloFormal .vfc v1.0 Contract — ETH Zurich / OpenHW PULP `common_cells/cc_lzc`
+// Target: Unmodified `cc_lzc.sv` (`-G Width=8`, default `Mode = LZC_LEADING_ZERO_CNT`,
+//         Solderpad Hardware License 0.51).
+//
+// Proves exact mathematical leading-zero count across all 256 8-bit inputs:
+//   - `empty_o` is 1 iff `in_i == 8'd0` (and when empty, `cnt_o == 3'd7`).
+//   - When non-empty (`in_i != 0`), bit `7 - cnt_o` is 1 AND every more-significant bit
+//     strictly above `7 - cnt_o` is 0.
+//   - Covers all 8 leading-zero positions + empty input, and passes 4-Gate Trust Audit.
+
+contract PulpCommonCellsLzc for cc_lzc {
+    // 1. Empty flag exact equivalence + documented empty count value (`Width - 1 == 7`).
+    invariant empty_iff_zero:
+        empty_o == (in_i == 8'd0);
+
+    invariant empty_cnt_is_max:
+        (in_i == 8'd0) => (cnt_o == 3'd7);
+
+    // 2. Exact leading-zero position for every non-zero 8-bit vector.
+    invariant lzc_0: in_i[7]                                               => (cnt_o == 3'd0);
+    invariant lzc_1: (!in_i[7] && in_i[6])                                 => (cnt_o == 3'd1);
+    invariant lzc_2: (in_i[7:6] == 2'd0 && in_i[5])                        => (cnt_o == 3'd2);
+    invariant lzc_3: (in_i[7:5] == 3'd0 && in_i[4])                        => (cnt_o == 3'd3);
+    invariant lzc_4: (in_i[7:4] == 4'd0 && in_i[3])                        => (cnt_o == 3'd4);
+    invariant lzc_5: (in_i[7:3] == 5'd0 && in_i[2])                        => (cnt_o == 3'd5);
+    invariant lzc_6: (in_i[7:2] == 6'd0 && in_i[1])                        => (cnt_o == 3'd6);
+    invariant lzc_7: (in_i[7:1] == 7'd0 && in_i[0])                        => (cnt_o == 3'd7);
+
+    // 3. Boundary reachability covers (empty, MSB set, mid-bit, LSB-only).
+    cover cov_empty: empty_o && cnt_o == 3'd7;
+    cover cov_msb:   !empty_o && cnt_o == 3'd0;
+    cover cov_mid:   !empty_o && cnt_o == 3'd4;
+    cover cov_lsb:   !empty_o && cnt_o == 3'd7;
+}

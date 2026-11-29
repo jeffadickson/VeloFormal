@@ -1,0 +1,62 @@
+// VeloFormal .vfc v1.0 Contract — OpenTitan Hsiao (39,32) SECDED ECC Codec
+// Target: Unmodified Google/lowRISC OpenTitan `prim_secded_39_32_tb`
+//         (`prim_secded_39_32_enc.sv` + `prim_secded_39_32_dec.sv`, Apache 2.0).
+//
+// Proves complete algebraic single-error-correction and double-error-detection (SECDED)
+// guarantees across all 2^32 data words and all 0/1/2-bit injected codeword faults:
+//   - 0-bit fault:  exact data recovery, `err_o == 2'b00`, `syndrome_o == 0`.
+//   - 1-bit fault:  exact single-bit correction (`data_o == data_i`), `err_o == 2'b01`,
+//                   non-zero syndrome.
+//   - 2-bit fault:  uncorrectable double-bit error detected (`err_o == 2'b10`),
+//                   non-zero syndrome.
+//   - Covers reachability of 0-bit, 1-bit, and 2-bit fault regimes with vacuity checking.
+
+contract OpenTitanSecded3932 for prim_secded_39_32_tb {
+    clock posedge clk_i;
+
+    // Restrict injected codeword fault vector to at most 2 bit flips (SECDED fault model),
+    // matching OpenTitan's JasperGold FPV assumption `MaxTwoErrors_M`.
+    // Helper: bit-count via shifted masks isn't needed — use built-in `countones`.
+    require max_two_bit_flips: countones(error_inject_i) <= 6'd2;
+
+    // -------------------------------------------------------------------------
+    // 1. Single-Bit Error Correction (0 or 1 injected bit flips => exact recovery)
+    // -------------------------------------------------------------------------
+    invariant single_error_correct:
+        (countones(error_inject_i) <= 6'd1) => (data_o == data_i);
+
+    // -------------------------------------------------------------------------
+    // 2. Single-Bit Error Detection (bi-directional equivalence)
+    // -------------------------------------------------------------------------
+    invariant single_error_detect_fwd:
+        (countones(error_inject_i) == 6'd1) => (err_o == 2'b01);
+
+    invariant single_error_detect_rev:
+        err_o[0] => (countones(error_inject_i) == 6'd1);
+
+    // -------------------------------------------------------------------------
+    // 3. Double-Bit Error Detection (bi-directional equivalence)
+    // -------------------------------------------------------------------------
+    invariant double_error_detect_fwd:
+        (countones(error_inject_i) == 6'd2) => (err_o == 2'b10);
+
+    invariant double_error_detect_rev:
+        err_o[1] => (countones(error_inject_i) == 6'd2);
+
+    // -------------------------------------------------------------------------
+    // 4. Syndrome Soundness & Completeness
+    // -------------------------------------------------------------------------
+    invariant syndrome_nonzero_iff_error:
+        (syndrome_o != 7'd0) == (countones(error_inject_i) > 6'd0);
+
+    // Never report both single-bit and double-bit error flags simultaneously.
+    invariant err_flags_onehot0:
+        err_o != 2'b11;
+
+    // -------------------------------------------------------------------------
+    // 5. Fault-Regime Reachability Covers
+    // -------------------------------------------------------------------------
+    cover no_error_clean:      countones(error_inject_i) == 6'd0 && data_o == data_i && err_o == 2'b00;
+    cover one_bit_corrected:   countones(error_inject_i) == 6'd1 && data_o == data_i && err_o == 2'b01;
+    cover two_bit_detected:    countones(error_inject_i) == 6'd2 && err_o == 2'b10;
+}

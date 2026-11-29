@@ -2,11 +2,13 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "slang/ast/ASTContext.h"
@@ -39,10 +41,13 @@
 #include "slang/diagnostics/TextDiagnosticClient.h"
 #include "slang/driver/Driver.h"
 #include "slang/numeric/SVInt.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxTree.h"
 #include "slang/text/Json.h"
 #include "slang/text/SourceManager.h"
 
 using namespace slang;
+using namespace slang::syntax;
 using namespace slang::ast;
 
 namespace {
@@ -188,14 +193,24 @@ public:
                         });
                     }
                     else if (ty.isUnpackedArray()) {
-                        auto* elem = ty.getArrayElementType();
-                        if (elem && elem->getCanonicalType().isIntegral()) {
-                            auto range = ty.getFixedRange();
+                        const Type* cur = &ty;
+                        std::vector<ConstantRange> dims;
+                        while (cur && cur->isUnpackedArray()) {
+                            dims.push_back(cur->getFixedRange());
+                            auto* elem = cur->getArrayElementType();
+                            cur = elem ? &elem->getCanonicalType() : nullptr;
+                        }
+                        if (cur && cur->isIntegral() && !dims.empty()) {
+                            uint64_t totalDepth = 1;
+                            for (const auto& d : dims) {
+                                totalDepth *= static_cast<uint64_t>(d.width());
+                            }
+                            int32_t lowIdx = (dims.size() == 1) ? dims[0].lower() : 0;
                             memories.push_back(MemInfo{
                                 fullName,
-                                static_cast<uint32_t>(elem->getCanonicalType().getBitWidth()),
-                                static_cast<uint32_t>(range.width()),
-                                range.lower(),
+                                static_cast<uint32_t>(cur->getBitWidth()),
+                                static_cast<uint32_t>(totalDepth),
+                                lowIdx,
                                 &vs,
                             });
                         }
@@ -1079,16 +1094,105 @@ public:
             case ExpressionKind::ElementSelect: {
                 auto& es = expr.as<ElementSelectExpression>();
                 auto& valTy = es.value().type->getCanonicalType();
-                jw.writeProperty("kind");
-                jw.writeValue(std::string_view(valTy.isUnpackedArray() ? "mem_select" : "bit_select"));
-                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
-                jw.writeProperty("signed"); jw.writeValue(isSigned);
-                jw.writeProperty("value"); emitExpr(es.value());
-                jw.writeProperty("selector"); emitExpr(es.selector());
-                if (valTy.isIntegral()) {
-                    auto range = valTy.getFixedRange();
-                    jw.writeProperty("range_left"); jw.writeValue(static_cast<int64_t>(range.left));
-                    jw.writeProperty("range_right"); jw.writeValue(static_cast<int64_t>(range.right));
+                if (valTy.isUnpackedArray()) {
+                    // Unwind nested unpacked-array ElementSelect chains (e.g. arr[i][j]) into a
+                    // single linearized 1D mem_select matching the flattened memory layout.
+                    struct DimStep {
+                        const Expression* selector;
+                        int32_t lower;
+                        uint32_t dimWidth;
+                    };
+                    std::vector<DimStep> revChain;
+                    const Expression* curVal = &es.value();
+                    revChain.push_back(DimStep{&es.selector(), valTy.getFixedRange().lower(),
+                                               static_cast<uint32_t>(valTy.getFixedRange().width())});
+                    while (curVal->kind == ExpressionKind::ElementSelect) {
+                        auto& inner = curVal->as<ElementSelectExpression>();
+                        auto& innerValTy = inner.value().type->getCanonicalType();
+                        if (!innerValTy.isUnpackedArray()) break;
+                        revChain.push_back(DimStep{&inner.selector(), innerValTy.getFixedRange().lower(),
+                                                   static_cast<uint32_t>(innerValTy.getFixedRange().width())});
+                        curVal = &inner.value();
+                    }
+                    jw.writeProperty("kind");
+                    jw.writeValue(std::string_view("mem_select"));
+                    jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                    jw.writeProperty("signed"); jw.writeValue(isSigned);
+                    jw.writeProperty("value"); emitExpr(*curVal);
+                    jw.writeProperty("selector");
+                    if (revChain.size() == 1) {
+                        emitExpr(*revChain[0].selector);
+                    } else {
+                        // Compute row-major strides from inner to outer dimensions.
+                        std::vector<uint32_t> strides(revChain.size(), 1);
+                        for (size_t i = 1; i < revChain.size(); i++) {
+                            strides[i] = strides[i - 1] * revChain[i - 1].dimWidth;
+                        }
+                        auto emitConst32 = [&](uint32_t v) {
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                            jw.writeProperty("signed"); jw.writeValue(false);
+                            jw.writeProperty("bits"); jw.writeValue(svIntToBinary(SVInt(32, v, false), 32));
+                            jw.endObject();
+                        };
+                        auto emitTerm = [&](size_t idx) {
+                            auto& step = revChain[idx];
+                            auto emitShifted = [&]() {
+                                if (step.lower == 0) {
+                                    emitExpr(*step.selector);
+                                } else {
+                                    jw.startObject();
+                                    jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                                    jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                                    jw.writeProperty("signed"); jw.writeValue(false);
+                                    jw.writeProperty("op"); jw.writeValue(std::string_view("Subtract"));
+                                    jw.writeProperty("left"); emitExpr(*step.selector);
+                                    jw.writeProperty("right"); emitConst32(static_cast<uint32_t>(step.lower));
+                                    jw.endObject();
+                                }
+                            };
+                            if (strides[idx] == 1) {
+                                emitShifted();
+                            } else {
+                                jw.startObject();
+                                jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                                jw.writeProperty("signed"); jw.writeValue(false);
+                                jw.writeProperty("op"); jw.writeValue(std::string_view("Multiply"));
+                                jw.writeProperty("left"); emitShifted();
+                                jw.writeProperty("right"); emitConst32(strides[idx]);
+                                jw.endObject();
+                            }
+                        };
+                        std::function<void(size_t)> emitSum = [&](size_t idx) {
+                            if (idx == 0) {
+                                emitTerm(0);
+                            } else {
+                                jw.startObject();
+                                jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                                jw.writeProperty("signed"); jw.writeValue(false);
+                                jw.writeProperty("op"); jw.writeValue(std::string_view("Add"));
+                                jw.writeProperty("left"); emitSum(idx - 1);
+                                jw.writeProperty("right"); emitTerm(idx);
+                                jw.endObject();
+                            }
+                        };
+                        emitSum(revChain.size() - 1);
+                    }
+                } else {
+                    jw.writeProperty("kind");
+                    jw.writeValue(std::string_view("bit_select"));
+                    jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                    jw.writeProperty("signed"); jw.writeValue(isSigned);
+                    jw.writeProperty("value"); emitExpr(es.value());
+                    jw.writeProperty("selector"); emitExpr(es.selector());
+                    if (valTy.isIntegral()) {
+                        auto range = valTy.getFixedRange();
+                        jw.writeProperty("range_left"); jw.writeValue(static_cast<int64_t>(range.left));
+                        jw.writeProperty("range_right"); jw.writeValue(static_cast<int64_t>(range.right));
+                    }
                 }
                 break;
             }
@@ -1221,6 +1325,48 @@ extern "C" int32_t vf_slang_elaborate(
             return 1;
         }
 
+        // Detect portless bind-wrapper modules (e.g. OpenTitan / JasperGold `module *_bind_fpv;
+        // bind dut_mod dut_assert ...; endmodule`). When `--top <dut>` is specified, also include
+        // bind-wrapper modules in `topModules` so Slang elaborates their `bind` directives onto the
+        // DUT, then emit the requested DUT top instance (not the bind wrapper).
+        std::string primaryTop;
+        if (!driver.options.topModules.empty()) {
+            primaryTop = driver.options.topModules[0];
+        }
+        std::unordered_set<std::string> bindWrappers;
+        for (const auto& tree : driver.syntaxTrees) {
+            const auto& rootNode = tree->root();
+            if (rootNode.kind != SyntaxKind::CompilationUnit) continue;
+            auto& cu = rootNode.as<CompilationUnitSyntax>();
+            for (const auto* member : cu.members) {
+                if (member->kind != SyntaxKind::ModuleDeclaration) continue;
+                auto& mod = member->as<ModuleDeclarationSyntax>();
+                if (mod.header->ports != nullptr) continue;
+                bool hasBind = false;
+                for (const auto* m : mod.members) {
+                    if (m->kind == SyntaxKind::BindDirective) {
+                        hasBind = true;
+                        break;
+                    }
+                }
+                if (hasBind) {
+                    std::string mname(mod.header->name.valueText());
+                    if (!mname.empty()) {
+                        bindWrappers.insert(mname);
+                        if (!driver.options.topModules.empty()) {
+                            bool already = false;
+                            for (const auto& t : driver.options.topModules) {
+                                if (t == mname) { already = true; break; }
+                            }
+                            if (!already) {
+                                driver.options.topModules.push_back(mname);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         auto compilation = driver.createCompilation();
 
         // Register Yosys formal verification system functions on the compilation.
@@ -1263,6 +1409,21 @@ extern "C" int32_t vf_slang_elaborate(
         }
 
         const InstanceSymbol* top = root.topInstances[0];
+        if (!primaryTop.empty()) {
+            for (const auto* inst : root.topInstances) {
+                if (inst->getDefinition().name == primaryTop) {
+                    top = inst;
+                    break;
+                }
+            }
+        } else {
+            for (const auto* inst : root.topInstances) {
+                if (bindWrappers.find(std::string(inst->getDefinition().name)) == bindWrappers.end()) {
+                    top = inst;
+                    break;
+                }
+            }
+        }
         JsonWriter jw;
         ElaboratedEmitter emitter(*compilation, driver.sourceManager, jw);
         emitter.emitDesign(*top);

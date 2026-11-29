@@ -45,6 +45,8 @@ struct Lowerer {
     inits: HashMap<SignalId, ConstBits>,
     seq_drivers: HashMap<SignalId, (ExprId, Option<ClockSpec>, Option<AsyncReset>)>,
     comb_drivers: HashMap<SignalId, ExprId>,
+    /// Signals driven by explicit `always_latch` blocks (exempt from `autocheck_inferred_latch`).
+    comb_is_latch: HashSet<SignalId>,
     /// Bitmask of bits already driven by continuous assigns / combinational processes (for multi-driver lint).
     comb_bit_masks: HashMap<SignalId, (u128, bool)>,
     /// Signals already flagged as multi-driven (dedup).
@@ -81,6 +83,7 @@ impl Lowerer {
             inits: HashMap::new(),
             seq_drivers: HashMap::new(),
             comb_drivers: HashMap::new(),
+            comb_is_latch: HashSet::new(),
             comb_bit_masks: HashMap::new(),
             multi_driven_reported: HashSet::new(),
             const_locals: HashMap::new(),
@@ -173,13 +176,12 @@ impl Lowerer {
             });
         }
 
-        for ff in std::mem::take(&mut self.aux_ffs) {
-            self.module.ffs.push(ff);
-        }
-
         let ff_sigs: HashSet<SignalId> = self.module.ffs.iter().map(|f| f.signal).collect();
         let mut comb_sigs: HashSet<SignalId> = HashSet::new();
-        for (sig, val) in std::mem::take(&mut self.comb_drivers) {
+        let mut comb_entries: Vec<(SignalId, ExprId)> =
+            std::mem::take(&mut self.comb_drivers).into_iter().collect();
+        comb_entries.sort_by_key(|(s, _)| s.0);
+        for (sig, raw_val) in comb_entries {
             if ff_sigs.contains(&sig) {
                 if self.inst.multi_driver_checks {
                     self.record_multi_driven(
@@ -188,12 +190,56 @@ impl Lowerer {
                     );
                 }
             } else {
+                let w = self.module.signal(sig).width;
+                let unfolded = unfold_self_slices(&mut self.module, raw_val, sig);
+                let is_latch = self.comb_is_latch.contains(&sig);
+                let final_val = if let Some(latch_cond) =
+                    unassigned_path_cond(&mut self.module, unfolded, sig)
+                {
+                    let sname = self.module.signal(sig).name.clone();
+                    if self.inst.latch_checks && !is_latch && !sname.starts_with('$') {
+                        let no_latch = self.module.logic_not(latch_cond);
+                        let idx = self.prop_counter;
+                        self.prop_counter += 1;
+                        let one = self.module.c_bool(true);
+                        self.add_named_property(
+                            PropertyKind::Assert,
+                            format!("autocheck_inferred_latch_{sname}_{idx}"),
+                            no_latch,
+                            one,
+                            "",
+                        );
+                    }
+                    // Model the latch hold state via an auxiliary FF per IEEE 1800 latch semantics
+                    // so `topo_sort_comb()` succeeds (including `(* full_case *)` blocks like
+                    // PicoRV32) and autocheck can still prove whether `latch_cond` is reachable.
+                    let hold_name = format!("$latch_hold_{sname}_{}", self.aux_ffs.len());
+                    let hold_sig = self.module.add_signal(hold_name, w, false, SignalKind::Reg);
+                    let hold_e = self.module.sig_expr(hold_sig);
+                    let mut cache = HashMap::new();
+                    let replaced =
+                        replace_sig_in_expr(&mut self.module, unfolded, sig, hold_e, &mut cache);
+                    self.aux_ffs.push(Ff {
+                        signal: hold_sig,
+                        next: replaced,
+                        init: self.inits.get(&sig).cloned(),
+                        clock: None,
+                        async_reset: None,
+                    });
+                    replaced
+                } else {
+                    unfolded
+                };
                 comb_sigs.insert(sig);
                 self.module.comb.push(CombAssign {
                     signal: sig,
-                    value: val,
+                    value: final_val,
                 });
             }
+        }
+
+        for ff in std::mem::take(&mut self.aux_ffs) {
+            self.module.ffs.push(ff);
         }
 
         // Undriven internal `reg`/`logic` variables (!is_net, not top-level ports, not
@@ -633,53 +679,19 @@ impl Lowerer {
         for (sig, raw_val) in entries {
             let w = self.module.signal(sig).width;
             let val = collapse_slice_concat(&mut self.module, raw_val);
-
-            // Detect latch-style self-retention (`Mux(en, new_val, Signal(sig))`) vs full assignment.
-            let final_val = if let Some(latch_cond) = unassigned_path_cond(&mut self.module, val, sig) {
-                let sname = self.module.signal(sig).name.clone();
-                if self.inst.latch_checks && !is_latch && !sname.starts_with('$') {
-                    let no_latch = self.module.logic_not(latch_cond);
-                    let idx = self.prop_counter;
-                    self.prop_counter += 1;
-                    let one = self.module.c_bool(true);
-                    self.add_named_property(
-                        PropertyKind::Assert,
-                        format!("autocheck_inferred_latch_{sname}_{idx}"),
-                        no_latch,
-                        one,
-                        "",
-                    );
-                }
-                if is_latch || self.inst.latch_checks || self.inst.allow_comb_loops {
-                    // Model the latch hold state via an auxiliary FF so `topo_sort_comb()` succeeds
-                    // and the formal solver can prove whether `latch_cond` is reachable or unreachable.
-                    let hold_name = format!("$latch_hold_{sname}_{}", self.aux_ffs.len());
-                    let hold_sig = self.module.add_signal(hold_name, w, false, SignalKind::Reg);
-                    let hold_e = self.module.sig_expr(hold_sig);
-                    let mut cache = HashMap::new();
-                    let replaced = replace_sig_in_expr(&mut self.module, val, sig, hold_e, &mut cache);
-                    self.aux_ffs.push(Ff {
-                        signal: hold_sig,
-                        next: replaced,
-                        init: self.inits.get(&sig).cloned(),
-                        clock: None,
-                        async_reset: None,
-                    });
-                    replaced
-                } else {
-                    val
-                }
+            if is_latch {
+                self.comb_is_latch.insert(sig);
+            }
+            let (merged, driven_ranges) = if let Some(&prev) = self.comb_drivers.get(&sig) {
+                merge_comb_slice_driver(&mut self.module, sig, prev, val)
             } else {
-                val
+                let ranges = driven_bit_ranges(&self.module, sig, val, w);
+                (val, ranges)
             };
-
-            self.record_comb_driver_bits(
-                sig,
-                w.saturating_sub(1),
-                0,
-                "overlapping combinational drivers",
-            );
-            self.comb_drivers.insert(sig, final_val);
+            for (hi, lo) in driven_ranges {
+                self.record_comb_driver_bits(sig, hi, lo, "overlapping combinational drivers");
+            }
+            self.comb_drivers.insert(sig, merged);
         }
         Ok(())
     }
@@ -2404,6 +2416,41 @@ impl Lowerer {
                         };
                         Ok(self.module.intern(*width, kind))
                     }
+                    "Power" => {
+                        let l_const = match &self.module.expr(l).kind {
+                            ExprKind::Const(c) => c.to_u64(),
+                            _ => None,
+                        };
+                        let r_const = match &self.module.expr(r).kind {
+                            ExprKind::Const(c) => c.to_u64(),
+                            _ => None,
+                        };
+                        if let (Some(lv), Some(rv)) = (l_const, r_const) {
+                            let pow_v = if rv >= 64 && lv > 1 {
+                                0u64
+                            } else {
+                                lv.wrapping_pow(rv as u32)
+                            };
+                            Ok(self.module.c_u64(*width, pow_v))
+                        } else if l_const == Some(2) {
+                            let one = self.module.c_u64(*width, 1);
+                            let sh = self.module.resize(r, *width, false);
+                            Ok(self.module.intern(*width, ExprKind::Shl(one, sh)))
+                        } else if let Some(rv) = r_const {
+                            if rv == 0 {
+                                Ok(self.module.c_u64(*width, 1))
+                            } else {
+                                let base = self.module.resize(l, *width, l_signed);
+                                let mut acc = self.module.c_u64(*width, 1);
+                                for _ in 0..rv.min(64) {
+                                    acc = self.module.intern(*width, ExprKind::Mul(acc, base));
+                                }
+                                Ok(acc)
+                            }
+                        } else {
+                            bail!("unsupported non-constant Power (**) expression")
+                        }
+                    }
                     other => bail!("unsupported binary operator '{other}'"),
                 }
             }
@@ -2427,17 +2474,31 @@ impl Lowerer {
                 let e = self.module.resize(e, *width, else_expr.is_signed());
                 Ok(self.module.mux(c, t, e))
             }
-            Expr::Concat { operands, .. } => {
+            Expr::Concat { width, operands, .. } => {
                 let mut parts = Vec::with_capacity(operands.len());
                 for op in operands {
+                    if op.width() == 0 {
+                        continue;
+                    }
+                    if let Expr::Replicate { count: 0, .. } = op {
+                        continue;
+                    }
                     parts.push(self.lower_expr(op, env)?);
                 }
-                Ok(self.module.concat(parts))
+                if parts.is_empty() {
+                    Ok(self.module.c_u64((*width).max(1), 0))
+                } else {
+                    Ok(self.module.concat(parts))
+                }
             }
-            Expr::Replicate { count, concat, .. } => {
-                let inner = self.lower_expr(concat, env)?;
-                let parts = vec![inner; *count as usize];
-                Ok(self.module.concat(parts))
+            Expr::Replicate { width, count, concat, .. } => {
+                if *count == 0 || concat.width() == 0 {
+                    Ok(self.module.c_u64((*width).max(1), 0))
+                } else {
+                    let inner = self.lower_expr(concat, env)?;
+                    let parts = vec![inner; *count as usize];
+                    Ok(self.module.concat(parts))
+                }
             }
             Expr::FieldSelect {
                 width,
@@ -2873,6 +2934,13 @@ impl Lowerer {
                     "Subtract" => Some(l.wrapping_sub(r)),
                     "Multiply" => Some(l.wrapping_mul(r)),
                     "Divide" if r != 0 => Some(l / r),
+                    "Power" if r >= 0 && r < 64 => Some(l.wrapping_pow(r as u32)),
+                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if r >= 0 && r < 64 => {
+                        Some(l.wrapping_shl(r as u32))
+                    }
+                    "LogicalShiftRight" | "ArithmeticShiftRight" if r >= 0 && r < 64 => {
+                        Some(l.wrapping_shr(r as u32))
+                    }
                     "LessThan" => Some(i64::from(l < r)),
                     "LessThanEqual" => Some(i64::from(l <= r)),
                     "GreaterThan" => Some(i64::from(l > r)),
@@ -2931,6 +2999,14 @@ impl Lowerer {
                     "Add" => l.wrapping_add(r),
                     "Subtract" => l.wrapping_sub(r),
                     "Multiply" => l.wrapping_mul(r),
+                    "Divide" if r != 0 => l / r,
+                    "Power" if r < 128 => l.wrapping_pow(r as u32),
+                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if r < 128 => {
+                        l.wrapping_shl(r as u32)
+                    }
+                    "LogicalShiftRight" | "ArithmeticShiftRight" if r < 128 => {
+                        l.wrapping_shr(r as u32)
+                    }
                     _ => return None,
                 };
                 Some(ConstBits::from_u128(target_width, val & mask))
@@ -3057,7 +3133,75 @@ fn collapse_slice_concat_inner(
                 .collect();
             module.concat(mapped)
         }
-        _ => expr,
+        ExprKind::Not(a) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(node.width, ExprKind::Not(na)) }
+        }
+        ExprKind::Neg(a) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(node.width, ExprKind::Neg(na)) }
+        }
+        ExprKind::RedAnd(a) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(1, ExprKind::RedAnd(na)) }
+        }
+        ExprKind::RedOr(a) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(1, ExprKind::RedOr(na)) }
+        }
+        ExprKind::RedXor(a) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(1, ExprKind::RedXor(na)) }
+        }
+        ExprKind::Zext { expr: a, width: w } => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(node.width, ExprKind::Zext { expr: na, width: w }) }
+        }
+        ExprKind::Sext { expr: a, width: w } => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            if na == a { expr } else { module.intern(node.width, ExprKind::Sext { expr: na, width: w }) }
+        }
+        ExprKind::MemRead { mem, addr } => {
+            let na = collapse_slice_concat_inner(module, addr, cache);
+            if na == addr { expr } else { module.intern(node.width, ExprKind::MemRead { mem, addr: na }) }
+        }
+        ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Xor(a, b)
+        | ExprKind::Add(a, b) | ExprKind::Sub(a, b) | ExprKind::Mul(a, b)
+        | ExprKind::UDiv(a, b) | ExprKind::SDiv(a, b) | ExprKind::UMod(a, b) | ExprKind::SMod(a, b)
+        | ExprKind::Shl(a, b) | ExprKind::Lshr(a, b) | ExprKind::Ashr(a, b)
+        | ExprKind::Eq(a, b) | ExprKind::Ne(a, b)
+        | ExprKind::Ult(a, b) | ExprKind::Ule(a, b) | ExprKind::Slt(a, b) | ExprKind::Sle(a, b) => {
+            let na = collapse_slice_concat_inner(module, a, cache);
+            let nb = collapse_slice_concat_inner(module, b, cache);
+            if na == a && nb == b {
+                expr
+            } else {
+                let kind = match node.kind {
+                    ExprKind::And(_, _) => ExprKind::And(na, nb),
+                    ExprKind::Or(_, _) => ExprKind::Or(na, nb),
+                    ExprKind::Xor(_, _) => ExprKind::Xor(na, nb),
+                    ExprKind::Add(_, _) => ExprKind::Add(na, nb),
+                    ExprKind::Sub(_, _) => ExprKind::Sub(na, nb),
+                    ExprKind::Mul(_, _) => ExprKind::Mul(na, nb),
+                    ExprKind::UDiv(_, _) => ExprKind::UDiv(na, nb),
+                    ExprKind::SDiv(_, _) => ExprKind::SDiv(na, nb),
+                    ExprKind::UMod(_, _) => ExprKind::UMod(na, nb),
+                    ExprKind::SMod(_, _) => ExprKind::SMod(na, nb),
+                    ExprKind::Shl(_, _) => ExprKind::Shl(na, nb),
+                    ExprKind::Lshr(_, _) => ExprKind::Lshr(na, nb),
+                    ExprKind::Ashr(_, _) => ExprKind::Ashr(na, nb),
+                    ExprKind::Eq(_, _) => ExprKind::Eq(na, nb),
+                    ExprKind::Ne(_, _) => ExprKind::Ne(na, nb),
+                    ExprKind::Ult(_, _) => ExprKind::Ult(na, nb),
+                    ExprKind::Ule(_, _) => ExprKind::Ule(na, nb),
+                    ExprKind::Slt(_, _) => ExprKind::Slt(na, nb),
+                    ExprKind::Sle(_, _) => ExprKind::Sle(na, nb),
+                    _ => unreachable!(),
+                };
+                module.intern(node.width, kind)
+            }
+        }
+        ExprKind::Const(_) | ExprKind::Signal(_) => expr,
     };
     cache.insert(expr, res);
     res
@@ -3331,6 +3475,178 @@ fn extract_wildcard_const(expr: &Expr, mask_x: bool) -> Option<(ConstBits, Const
         }
         _ => None,
     }
+}
+
+fn is_passthrough_slice(module: &Module, part: ExprId, sig: SignalId, hi: u32, lo: u32) -> bool {
+    let sig_w = module.signal(sig).width;
+    match module.expr(part).kind {
+        ExprKind::Slice {
+            expr: inner,
+            hi: phi,
+            lo: plo,
+        } => {
+            phi == hi
+                && plo == lo
+                && matches!(module.expr(inner).kind, ExprKind::Signal(s) if s == sig)
+        }
+        ExprKind::Signal(s) if s == sig && lo == 0 && hi + 1 == sig_w => true,
+        _ => false,
+    }
+}
+
+fn driven_bit_ranges(module: &Module, sig: SignalId, val: ExprId, width: u32) -> Vec<(u32, u32)> {
+    if let ExprKind::Concat(parts) = &module.expr(val).kind {
+        let mut ranges = Vec::new();
+        let mut cursor = width;
+        for &p in parts {
+            let pw = module.width(p);
+            if pw == 0 || cursor < pw {
+                continue;
+            }
+            let lo = cursor - pw;
+            let hi = cursor - 1;
+            cursor = lo;
+            if !is_passthrough_slice(module, p, sig, hi, lo) {
+                ranges.push((hi, lo));
+            }
+        }
+        return ranges;
+    }
+    if width > 0 && is_passthrough_slice(module, val, sig, width - 1, 0) {
+        Vec::new()
+    } else {
+        vec![(width.saturating_sub(1), 0)]
+    }
+}
+
+fn merge_comb_slice_driver(
+    module: &mut Module,
+    sig: SignalId,
+    prev: ExprId,
+    new_val: ExprId,
+) -> (ExprId, Vec<(u32, u32)>) {
+    let w = module.signal(sig).width;
+    if let ExprKind::Concat(parts) = module.expr(new_val).kind.clone() {
+        let mut merged_parts = Vec::with_capacity(parts.len());
+        let mut driven = Vec::new();
+        let mut cursor = w;
+        for p in parts {
+            let pw = module.width(p);
+            if pw == 0 || cursor < pw {
+                continue;
+            }
+            let lo = cursor - pw;
+            let hi = cursor - 1;
+            cursor = lo;
+            if is_passthrough_slice(module, p, sig, hi, lo) {
+                merged_parts.push(module.slice(prev, hi, lo));
+            } else {
+                merged_parts.push(p);
+                driven.push((hi, lo));
+            }
+        }
+        if !merged_parts.is_empty() {
+            let combined = module.concat(merged_parts);
+            let collapsed = collapse_slice_concat(module, combined);
+            return (collapsed, driven);
+        }
+    }
+    if w > 0 && is_passthrough_slice(module, new_val, sig, w - 1, 0) {
+        (prev, Vec::new())
+    } else {
+        (new_val, vec![(w.saturating_sub(1), 0)])
+    }
+}
+
+fn expr_references_sig(module: &Module, root: ExprId, target: SignalId) -> bool {
+    let mut visited: HashSet<ExprId> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match &module.expr(id).kind {
+            ExprKind::Signal(s) if *s == target => return true,
+            ExprKind::Const(_) | ExprKind::Signal(_) => {}
+            ExprKind::Not(a)
+            | ExprKind::Neg(a)
+            | ExprKind::RedAnd(a)
+            | ExprKind::RedOr(a)
+            | ExprKind::RedXor(a)
+            | ExprKind::Zext { expr: a, .. }
+            | ExprKind::Sext { expr: a, .. }
+            | ExprKind::Slice { expr: a, .. }
+            | ExprKind::MemRead { addr: a, .. } => stack.push(*a),
+            ExprKind::And(a, b)
+            | ExprKind::Or(a, b)
+            | ExprKind::Xor(a, b)
+            | ExprKind::Add(a, b)
+            | ExprKind::Sub(a, b)
+            | ExprKind::Mul(a, b)
+            | ExprKind::UDiv(a, b)
+            | ExprKind::SDiv(a, b)
+            | ExprKind::UMod(a, b)
+            | ExprKind::SMod(a, b)
+            | ExprKind::Shl(a, b)
+            | ExprKind::Lshr(a, b)
+            | ExprKind::Ashr(a, b)
+            | ExprKind::Eq(a, b)
+            | ExprKind::Ne(a, b)
+            | ExprKind::Ult(a, b)
+            | ExprKind::Ule(a, b)
+            | ExprKind::Slt(a, b)
+            | ExprKind::Sle(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                stack.push(*cond);
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+            ExprKind::Concat(parts) => {
+                for &p in parts {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Unfold acyclic intra-vector bit-slice dependencies (e.g. binary-tree arbiters like OpenTitan
+/// `prim_arbiter_fixed` where `req_tree[0] = req_tree[1] | req_tree[2]` and `req_tree[3..6]` are
+/// leaf inputs) by iterating `replace_sig_in_expr` + `collapse_slice_concat` until fixed point.
+fn unfold_self_slices(module: &mut Module, expr: ExprId, sig: SignalId) -> ExprId {
+    let mut cur = collapse_slice_concat(module, expr);
+    if !expr_references_sig(module, cur, sig) {
+        return cur;
+    }
+    // Only unfold when `cur` is a bit-sliced `Concat` (avoid expanding scalar latches `Mux(c, x, sig)`).
+    if !matches!(module.expr(cur).kind, ExprKind::Concat(_)) {
+        return cur;
+    }
+    let start_nodes = module.exprs.len();
+    for _ in 0..16 {
+        let mut cache = HashMap::new();
+        let next = replace_sig_in_expr(module, cur, sig, cur, &mut cache);
+        let next = collapse_slice_concat(module, next);
+        if next == cur {
+            return cur;
+        }
+        if !expr_references_sig(module, next, sig) {
+            return next;
+        }
+        if module.exprs.len().saturating_sub(start_nodes) > 16384 {
+            return cur;
+        }
+        cur = next;
+    }
+    cur
 }
 
 pub fn lower_to_ir(design: &ElaboratedDesign) -> Result<Module> {

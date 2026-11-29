@@ -276,6 +276,62 @@ fn target_04_lowrisc_ibex_opentitan_full_core_and_five_modules_vfc() {
         "{out}"
     );
 
+    // 4-rvfi: FULL 20-file top-level OpenTitan `ibex_core` WITH `-D RVFI` (2D unpacked array
+    // flattening for `rvfi_ext_stage_mhpmcounters`, unbounded k=1 + 9/9 non-vacuous + RVFI covers!)
+    let (code, out) = run_vf(&[
+        "contract",
+        &format!("{dir}/ibex_pkg.sv"),
+        &format!("{dir}/ibex_cheriot_pkg.sv"),
+        &format!("{dir}/ibex_alu.sv"),
+        &format!("{dir}/ibex_compressed_decoder.sv"),
+        &format!("{dir}/ibex_controller.sv"),
+        &format!("{dir}/ibex_counter.sv"),
+        &format!("{dir}/ibex_csr.sv"),
+        &format!("{dir}/ibex_cs_registers.sv"),
+        &format!("{dir}/ibex_decoder.sv"),
+        &format!("{dir}/ibex_ex_block.sv"),
+        &format!("{dir}/ibex_id_stage.sv"),
+        &format!("{dir}/ibex_if_stage.sv"),
+        &format!("{dir}/ibex_load_store_unit.sv"),
+        &format!("{dir}/ibex_multdiv_slow.sv"),
+        &format!("{dir}/ibex_multdiv_fast.sv"),
+        &format!("{dir}/ibex_prefetch_buffer.sv"),
+        &format!("{dir}/ibex_fetch_fifo.sv"),
+        &format!("{dir}/ibex_wb_stage.sv"),
+        &format!("{dir}/ibex_register_file_ff.sv"),
+        &format!("{dir}/ibex_core.sv"),
+        "-I",
+        dir,
+        "-G",
+        "RV32M=0",
+        "-G",
+        "RV32ZC=0",
+        "-D",
+        "SYNTHESIS",
+        "-D",
+        "RVFI",
+        "--top",
+        "ibex_core",
+        "--spec",
+        &format!("{dir}/ibex_core_rvfi.vfc"),
+        "--solver",
+        solver,
+        "--engine",
+        "kind",
+        "--depth",
+        "6",
+        "--vacuity",
+    ]);
+    assert_eq!(code, 0, "full 20-file ibex_core -D RVFI failed:\n{out}");
+    assert!(
+        out.contains("PROVED")
+            && out.contains("cover_rvfi_retire_any")
+            && out.contains("cover_rvfi_retire_add")
+            && out.contains("NON-VACUOUS")
+            && !out.lines().any(|l| l.trim_start().starts_with("VACUOUS")),
+        "{out}"
+    );
+
     // 4a: ibex_alu.sv (885 LOC) — 14 RV32I ALU ops + 3 covers + vacuity
     let (code, out) = run_vf(&[
         "contract",

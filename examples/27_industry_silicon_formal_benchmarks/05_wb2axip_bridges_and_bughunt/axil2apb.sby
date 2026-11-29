@@ -1,0 +1,30 @@
+# SymbiYosys configuration for unmodified Apache-2.0 ZipCPU/wb2axip `axil2apb.v`
+# Modeled directly after `wb2axip/bench/formal/axil2apb.sby` with local paths.
+[tasks]
+prf
+prfskd prf opt_skidbuffer
+cvr opt_skidbuffer
+
+[options]
+prf: mode prove
+prf: depth 20
+cvr: mode cover
+cvr: depth 40
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal axil2apb.v
+read -formal fapb_master.v
+read -formal faxil_slave.v
+read -formal skidbuffer.v
+opt_skidbuffer:  hierarchy -top axil2apb -chparam OPT_OUTGOING_SKIDBUFFER 1
+~opt_skidbuffer: hierarchy -top axil2apb -chparam OPT_OUTGOING_SKIDBUFFER 0
+prep -top axil2apb
+
+[files]
+axil2apb.v
+skidbuffer.v
+faxil_slave.v
+fapb_master.v

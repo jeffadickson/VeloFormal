@@ -1,0 +1,27 @@
+// VeloFormal .vfc v1.0 Contract — ETH Zurich / OpenHW PULP Gray Codec Bijection & Adjacency
+// Target: Unmodified `cc_binary_to_gray.sv` + `cc_gray_to_binary.sv` via `gray_roundtrip.sv`
+//         (16-bit full exhaustive proof across all 65,536 values including 0xFFFF -> 0x0000 wrap).
+//
+// Proves the two fundamental algebraic laws required for safe asynchronous CDC Gray pointers:
+//   1. Exact bijection: `gray_to_binary(binary_to_gray(x)) == x` for all x in [0, 65535].
+//   2. Unit Hamming distance (CDC glitch-freedom): `binary_to_gray(x)` and
+//      `binary_to_gray(x + 1 mod 2^16)` differ in EXACTLY ONE bit (`onehot(gray ^ gray_next)`).
+
+contract PulpGrayCodec for gray_roundtrip {
+    // 1. Exact round-trip invertibility across the entire 16-bit domain.
+    invariant exact_bijection:
+        decoded_o == bin_i;
+
+    // 2. Adjacent binary values (including 0xFFFF -> 0x0000 wrap) differ in exactly 1 Gray bit.
+    invariant hamming_distance_one:
+        onehot(gray_o ^ gray_next_o);
+
+    // 3. Zero maps to zero (reset safety for Gray-coded CDC pointers).
+    invariant zero_maps_to_zero:
+        (bin_i == 16'd0) => (gray_o == 16'd0);
+
+    // 4. Covers for normal increment, MSB carry transition, and full wrap-around.
+    cover cov_zero:       bin_i == 16'd0;
+    cover cov_mid_carry:  bin_i == 16'h7FFF && (gray_o ^ gray_next_o) == 16'h8000;
+    cover cov_wraparound: bin_i == 16'hFFFF && (gray_o ^ gray_next_o) == 16'h8000;
+}

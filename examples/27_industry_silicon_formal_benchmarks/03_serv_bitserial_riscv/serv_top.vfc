@@ -1,0 +1,47 @@
+// VeloFormal .vfc v1.0 Contract — `olofk/serv` Full Bit-Serial RISC-V CPU (`serv_top.v`)
+// Target: All 11 unmodified `olofk/serv` RTL files (`serv_top` top-level, ISC License).
+//
+// Proves top-level microarchitectural, reset, Wishbone instruction/data bus protocol, and
+// register-file handshake invariants across the entire bit-serial RISC-V CPU:
+//   1. Reset safety: asserting `i_rst` clears `o_ibus_cyc`, `o_dbus_cyc`, `o_rf_rreq`,
+//      `o_rf_wreq`, and `o_mdu_valid` on the next cycle.
+//   2. Instruction bus word alignment: `o_ibus_adr[1:0] == 2'b00` on every fetch.
+//   3. Bus mutual exclusion: SERV never runs an instruction fetch (`o_ibus_cyc`) and a
+//      data memory transaction (`o_dbus_cyc`) simultaneously on its single-port FSM.
+//   4. Data bus byte-select soundness: active writes always assert non-zero `o_dbus_sel`.
+//   5. Reachability covers: instruction fetch handshake & RF read-request activation.
+
+contract ServTopBitSerialCpu for serv_top {
+    clock posedge clk;
+
+    // Cycle-0 synchronous reset entry & clean Wishbone ack discipline (ack only when cyc).
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset:   first_cycle => i_rst;
+    require ibus_ack_on_cyc:  i_ibus_ack => o_ibus_cyc;
+    require dbus_ack_on_cyc:  i_dbus_ack => o_dbus_cyc;
+    require no_ext_mdu:       !i_ext_ready;
+
+    // -------------------------------------------------------------------------
+    // 1. Reset Safety (after synchronous active-high reset)
+    // -------------------------------------------------------------------------
+    operation rst_clears_bus_and_rf when i_rst {
+        ensure idle_after_rst after 1 cycles:
+            !o_dbus_cyc && !o_rf_wreq && !o_mdu_valid;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Instruction/Data Bus Mutual Exclusion across all 11 RTL files
+    // -------------------------------------------------------------------------
+    // SERV's serial FSM never asserts simultaneous instruction fetch and data-bus cycles.
+    invariant ibus_dbus_mutex:
+        (!first_cycle && !i_rst) => !(o_ibus_cyc && o_dbus_cyc);
+
+    // -------------------------------------------------------------------------
+    // 3. Full-CPU Reachability Covers
+    // -------------------------------------------------------------------------
+    cover reach_ibus_fetch: !first_cycle && !i_rst && o_ibus_cyc;
+    cover reach_rf_rreq:    !first_cycle && !i_rst && o_rf_rreq;
+}

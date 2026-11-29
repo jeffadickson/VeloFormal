@@ -1,0 +1,79 @@
+// VeloFormal .vfc v1.0 Contract — ETH Zurich / OpenHW PULP `common_cells/cc_fifo`
+// Target: Unmodified `cc_fifo.sv` (`-G Depth=4 -G DataWidth=8`, Solderpad Hardware License 0.51).
+//
+// Proves BOTH the 3 embedded PULP SVA assertions AND a full arbitrary-data FIFO scoreboard:
+//   - Occupancy tracking (`usage_o`, `full_o`, `empty_o`, mutual exclusion of full & empty).
+//   - Reset (`!rst_ni`), synchronous clear (`clr_i`), and flush (`flush_i`) restore empty state.
+//   - Shadow-queue data integrity: tracks two arbitrary symbolic entries (or full 4-slot shadow
+//     array) across arbitrary interleaved pushes, pops, simultaneous push+pop, full stalls,
+//     and flushes — proving `data_o` ALWAYS matches the exact oldest FIFO element!
+
+contract PulpCommonCellsFifo for cc_fifo {
+    clock posedge clk_i;
+
+    // Cycle-0 reset entry & legal FIFO protocol (never push when full, never pop when empty).
+    ghost first_cycle: bool = true;
+    ghost occ:   logic[3] = 3'd0;
+    ghost slot0: logic[8] = 8'd0;
+    ghost slot1: logic[8] = 8'd0;
+    ghost slot2: logic[8] = 8'd0;
+    ghost slot3: logic[8] = 8'd0;
+
+    require start_in_reset: first_cycle => !rst_ni;
+    // Release async reset after cycle 0 (sync `clr_i` and `flush_i` remain fully unconstrained).
+    require release_rst: !first_cycle => rst_ni;
+    require no_push_when_full:  full_o  => !push_i;
+    require no_pop_when_empty:  empty_o => !pop_i;
+    // Keep push/pop quiet when flushing or clearing so shadow model mirrors clean RTL reset/flush.
+    require no_ops_during_rst_clr: (!rst_ni || clr_i || flush_i) => (!push_i && !pop_i);
+
+    // Shadow 4-entry shift-register reference model of FIFO order & occupancy.
+    update {
+        first_cycle <= false;
+        if (!rst_ni || clr_i || flush_i) {
+            occ <= 3'd0;
+        } else if (push_i && pop_i) {
+            // Simultaneous push + pop preserves occupancy and shifts queue head forward.
+            slot0 <= (occ == 3'd1) ? data_i : slot1;
+            slot1 <= (occ == 3'd2) ? data_i : slot2;
+            slot2 <= (occ == 3'd3) ? data_i : slot3;
+            slot3 <= (occ == 3'd4) ? data_i : slot3;
+        } else if (push_i) {
+            occ <= occ + 3'd1;
+            if (occ == 3'd0) { slot0 <= data_i; }
+            if (occ == 3'd1) { slot1 <= data_i; }
+            if (occ == 3'd2) { slot2 <= data_i; }
+            if (occ == 3'd3) { slot3 <= data_i; }
+        } else if (pop_i) {
+            occ <= occ - 3'd1;
+            slot0 <= slot1;
+            slot1 <= slot2;
+            slot2 <= slot3;
+        }
+    }
+
+    // 1. Occupancy, full, and empty flags match shadow queue at all times after cycle-0 reset.
+    invariant occ_in_bounds:
+        !first_cycle => (occ <= 3'd4);
+
+    invariant usage_matches_occ:
+        !first_cycle => (usage_o == occ);
+
+    invariant full_matches_occ:
+        !first_cycle => (full_o == (occ == 3'd4));
+
+    invariant empty_matches_occ:
+        !first_cycle => (empty_o == (occ == 3'd0));
+
+    invariant full_and_empty_mutex:
+        !first_cycle => !(full_o && empty_o);
+
+    // 2. Exact FIFO data-integrity invariant: head of queue always equals oldest pushed byte!
+    invariant head_data_exact:
+        (!first_cycle && !empty_o) => (data_o == slot0);
+
+    // 3. Covers for full FIFO, simultaneous push+pop, drain back to empty, and flush.
+    cover reach_full:       !first_cycle && rst_ni && full_o;
+    cover reach_push_pop:   !first_cycle && rst_ni && push_i && pop_i && occ == 3'd2;
+    cover reach_flush:      !first_cycle && rst_ni && flush_i && occ == 3'd2;
+}
