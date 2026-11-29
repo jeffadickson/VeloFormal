@@ -1,0 +1,35 @@
+// VeloFormal .vfc v1.0 Contract — lowRISC/ibex OpenTitan Shadow-Hardened CSR (`ibex_csr.sv`)
+// Proves reset-to-ResetValue, write/hold semantics, and zero false-positive fault alarms under
+// OpenTitan's fault-injection `ShadowCopy=1` dual-rail complement storage.
+contract IbexCsrShadowSpec for ibex_csr {
+    clock posedge clk_i;
+
+    // Require active-low reset on cycle 0 so primary and complement shadow registers initialize together
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !rst_ni;
+
+    // Async reset forces rd_data_o == 0 (ResetValue) and clears rd_error_o
+    invariant async_reset_val: !rst_ni => (rd_data_o == 32'd0 && !rd_error_o);
+
+    // Fault-injection shadow invariant: under fault-free execution, shadow_q stays exact complement
+    // of rdata_q so rd_error_o is never spuriously raised
+    invariant no_spurious_shadow_error: !rd_error_o;
+
+    // Write updates rd_data_o on the next cycle
+    operation csr_write when !first_cycle && rst_ni && wr_en_i {
+        ensure writes_data after 1 cycles:
+            !rst_ni || (rd_data_o == at_trigger(wr_data_i) && !rd_error_o);
+    }
+
+    // Idle preserves rd_data_o verbatim
+    operation csr_hold when !first_cycle && rst_ni && !wr_en_i {
+        ensure holds_data after 1 cycles:
+            !rst_ni || (rd_data_o == at_trigger(rd_data_o) && !rd_error_o);
+    }
+
+    // Witness: non-zero CSR value stored cleanly
+    cover csr_loaded: !first_cycle && rst_ni && rd_data_o == 32'hdeadbeef;
+}

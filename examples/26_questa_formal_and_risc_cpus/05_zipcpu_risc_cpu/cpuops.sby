@@ -1,0 +1,19 @@
+[tasks]
+prf
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc
+
+[script]
+read -formal -D CPUOPS cpuops.v
+read -formal -D CPUOPS abs_mpy.v
+prep -top cpuops
+
+[files]
+cpuops.v
+mpyop.v
+abs_mpy.v

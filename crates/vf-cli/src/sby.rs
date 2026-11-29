@@ -214,11 +214,15 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                             "read" | "read_verilog" => {
                                 let mut i = 1;
                                 while i < parts.len() {
-                                    if parts[i] == "-define" && i + 1 < parts.len() {
+                                    if (parts[i] == "-define" || parts[i] == "-D")
+                                        && i + 1 < parts.len()
+                                    {
                                         defines.push(parts[i + 1].to_string());
                                         i += 2;
                                     } else if let Some(def) = parts[i].strip_prefix("-D") {
-                                        defines.push(def.to_string());
+                                        if !def.is_empty() {
+                                            defines.push(def.to_string());
+                                        }
                                         i += 1;
                                     } else {
                                         i += 1;
@@ -249,12 +253,23 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 }
                 "files" => {
                     for line in filter_section_lines(lines, &tags) {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
                         let candidate = PathBuf::from(line);
                         let resolved = if candidate.is_absolute() {
                             candidate
                         } else {
                             base_dir.join(candidate)
                         };
+                        // Header files (.vh/.svh) are included via `include; add their dir to include_dirs only.
+                        if matches!(
+                            resolved.extension().and_then(|e| e.to_str()),
+                            Some("vh" | "svh" | "h")
+                        ) {
+                            continue;
+                        }
                         files.push(resolved);
                     }
                 }
@@ -315,13 +330,17 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
             d
         };
         compile.include_dirs.push(dir.clone());
+        let mut inline_srcs = Vec::new();
         for (fname, content) in &cfg.inline_files {
             let fp = dir.join(fname);
             fs::write(&fp, content)?;
             if fname.ends_with(".v") || fname.ends_with(".sv") {
-                compile.files.push(fp);
+                inline_srcs.push(fp);
             }
         }
+        // Prepend inline files (e.g. `defines.sv`) so their `define directives apply across all sources.
+        inline_srcs.extend(compile.files);
+        compile.files = inline_srcs;
     }
 
     if compile.files.is_empty() {

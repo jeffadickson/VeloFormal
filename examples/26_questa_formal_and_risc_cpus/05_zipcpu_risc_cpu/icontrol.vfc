@@ -1,0 +1,53 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU RISC CPU Interrupt Controller (`icontrol.v`)
+// Non-invasive `.vfc` counterpart to ~190 lines of `` `ifdef FORMAL `` + `fwb_slave.v`,
+// proving Wishbone slave ack/stall timing, reset clearing, global MIE masking,
+// interrupt enable/disable writes, pending-bit capture/W1C clear, and output readback.
+contract ZipCpuIcontrolSpec for icontrol {
+    clock posedge i_clk;
+
+    // Wishbone combinational slave guarantees: zero wait-state stall and immediate ack
+    invariant wb_no_stall: !o_wb_stall;
+    invariant wb_ack_matches_stb: o_wb_ack == i_wb_stb;
+
+    // Synchronous reset clears all pending interrupts, enables, master IE, and IRQ line
+    invariant reset_clears_all: prev(i_reset) => (
+        r_int_state == 12'd0 && r_int_enable == 12'd0 && !r_mie && !o_interrupt
+    );
+
+    // Master interrupt output strictly follows previous-cycle `r_mie && ((r_int_state & r_int_enable) != 0)`
+    invariant irq_matches_masked_state: prev(!i_reset) => (
+        o_interrupt == prev(r_mie && ((r_int_state & r_int_enable) != 12'd0))
+    );
+
+    // Readback word packs {r_mie, 0, r_int_enable, w_any, 0, r_int_state} from previous cycle
+    invariant wb_readback_exact: (
+        o_wb_data[31]    == prev(r_mie) &&
+        o_wb_data[27:16] == prev(r_int_enable) &&
+        o_wb_data[15]    == prev((r_int_state & r_int_enable) != 12'd0) &&
+        o_wb_data[11:0]  == prev(r_int_state)
+    );
+
+    // Interrupt state update: incoming board IRQs always latch; bus writes W1C-clear selected bits
+    operation capture_no_write when !i_reset && !(i_wb_stb && i_wb_we) {
+        ensure latches_board_ints after 1 cycles:
+            r_int_state == (at_trigger(r_int_state) | at_trigger(i_brd_ints));
+    }
+
+    operation bus_write_enable when !i_reset && i_wb_stb && i_wb_we && i_wb_data[15] {
+        ensure sets_enables_and_clears_w1c after 1 cycles:
+            r_int_enable == (at_trigger(r_int_enable) | at_trigger(i_wb_data[27:16])) &&
+            r_int_state  == (at_trigger(i_brd_ints) | (at_trigger(r_int_state) & ~at_trigger(i_wb_data[11:0]))) &&
+            (!at_trigger(i_wb_data[31]) || r_mie);
+    }
+
+    operation bus_write_disable when !i_reset && i_wb_stb && i_wb_we && !i_wb_data[15] {
+        ensure clears_enables_and_w1c after 1 cycles:
+            r_int_enable == (at_trigger(r_int_enable) & ~at_trigger(i_wb_data[27:16])) &&
+            r_int_state  == (at_trigger(i_brd_ints) | (at_trigger(r_int_state) & ~at_trigger(i_wb_data[11:0]))) &&
+            (!at_trigger(i_wb_data[31]) || !r_mie);
+    }
+
+    // Witnesses: an enabled interrupt fires `o_interrupt` and then clears cleanly
+    cover irq_fires:   !i_reset && o_interrupt;
+    cover irq_cleared: !i_reset && prev(o_interrupt) && !o_interrupt;
+}

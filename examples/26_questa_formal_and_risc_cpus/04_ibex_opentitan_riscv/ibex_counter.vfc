@@ -1,0 +1,41 @@
+// VeloFormal .vfc v1.0 Contract — lowRISC/ibex OpenTitan 64-bit HPM Counter (`ibex_counter.sv`)
+// Proves async reset-to-zero, write-over-increment priority, +1 increment, hold-when-idle,
+// and upper-bit zero-padding on unmodified OpenTitan RTL (default CounterWidth=32, ProvideValUpd=0).
+contract IbexCounterSpec for ibex_counter {
+    clock posedge clk_i;
+
+    // Require active-low reset on cycle 0 (Ibex uses async active-low `rst_ni`)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !rst_ni;
+
+    // Asynchronous reset immediately zeroes the counter output
+    invariant async_reset_zero: !rst_ni => (counter_val_o == 64'd0);
+
+    // Narrow 32-bit configuration zero-extends upper 32 bits and ties counter_val_upd_o low
+    invariant upper_zero_extended: counter_val_o[63:32] == 32'd0;
+    invariant upd_tied_zero:       counter_val_upd_o == 64'd0;
+
+    // Write enable takes priority over increment and loads lower 32 bits
+    operation write_low when !first_cycle && rst_ni && counter_we_i && !counterh_we_i {
+        ensure loads_val after 1 cycles:
+            !rst_ni || (counter_val_o[31:0] == at_trigger(counter_val_i));
+    }
+
+    // Increment advances lower 32 bits by +1 when neither write-enable is asserted
+    operation inc_only when !first_cycle && rst_ni && !counter_we_i && !counterh_we_i && counter_inc_i {
+        ensure increments_by_one after 1 cycles:
+            !rst_ni || (counter_val_o[31:0] == at_trigger(counter_val_o[31:0]) + 32'd1);
+    }
+
+    // Idle cycle preserves counter value verbatim
+    operation hold_idle when !first_cycle && rst_ni && !counter_we_i && !counterh_we_i && !counter_inc_i {
+        ensure holds_value after 1 cycles:
+            !rst_ni || (counter_val_o == at_trigger(counter_val_o));
+    }
+
+    // Witnesses: increment from non-zero loaded value
+    cover inc_from_loaded: !first_cycle && rst_ni && counter_val_o[31:0] == 32'h00000011;
+}

@@ -1,0 +1,82 @@
+// VeloFormal .vfc v1.0 Contract — AXI4 Subordinate Protocol & Data Integrity
+// Non-invasive `.vfc` counterpart to KastnerRG/formal_axi's 5-channel Questa SVA FVIP
+// (~33 KB across 9 SV files condensed into one readable, mutation-audited contract).
+contract QuestaFormalAxiSub for axi4_sub_dut {
+    clock posedge clk;
+
+    // Require active-low reset on cycle 0 (matches Questa Formal `netlist reset rstn -active_low`)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !rstn;
+
+    // Master-side AXI4 protocol assumptions: valid stays low out of reset & holds under stall
+    require aw_reset_low: (first_cycle || prev(!rstn)) => !aw_valid;
+    require w_reset_low:  (first_cycle || prev(!rstn)) => !w_valid;
+    require ar_reset_low: (first_cycle || prev(!rstn)) => !ar_valid;
+
+    require aw_stable_on_stall: (!first_cycle && rstn && prev(rstn && aw_valid && !aw_ready)) => (
+        aw_valid && stable(aw_id) && stable(aw_addr)
+    );
+    require w_stable_on_stall: (!first_cycle && rstn && prev(rstn && w_valid && !w_ready)) => (
+        w_valid && stable(w_data) && stable(w_strb) && stable(w_last)
+    );
+    require ar_stable_on_stall: (!first_cycle && rstn && prev(rstn && ar_valid && !ar_ready)) => (
+        ar_valid && stable(ar_id) && stable(ar_addr)
+    );
+
+    // Slave-side AXI4 reset guarantees (mirrors `low_after` & `not_with_rise` in pkg_axi_fvip)
+    invariant b_low_after_reset: prev(!rstn) => (!b_valid && !aw_seen && reg_val == 0);
+    invariant r_low_after_reset: prev(!rstn) => (!r_valid && r_data == 0);
+
+    // Slave-side ready gating: never accept requests during reset or while response buffer is full
+    invariant ready_gating: (aw_ready == (rstn && !aw_seen && !b_valid)) &&
+                            (w_ready  == (rstn && !b_valid)) &&
+                            (ar_ready == (rstn && !r_valid));
+
+    // Slave-side AXI4 backpressure stability (mirrors `stable_next_when` in b_fvip / r_fvip)
+    invariant b_stable_on_stall: (!first_cycle && rstn && prev(rstn && b_valid && !b_ready)) => (
+        b_valid && stable(b_id) && stable(b_resp) && stable(b_user)
+    );
+    invariant r_stable_on_stall: (!first_cycle && rstn && prev(rstn && r_valid && !r_ready)) => (
+        r_valid && stable(r_id) && stable(r_data) && stable(r_resp) && stable(r_last) && stable(r_user)
+    );
+
+    // Handshake completion clears pending B/R valid when no new transaction arrives
+    invariant b_clears_on_hsk: (!first_cycle && rstn && prev(rstn && b_valid && b_ready)) => !b_valid;
+    invariant r_clears_on_hsk: (!first_cycle && rstn && prev(rstn && r_valid && r_ready)) => !r_valid;
+
+    // Response legality & single-beat RLAST integrity
+    invariant b_resp_okay: b_valid => (b_resp == 2'b00 && b_user == 1'b0);
+    invariant r_resp_okay: r_valid => (r_resp == 2'b00 && r_last && r_user == 1'b0);
+
+    // Functional transaction guarantees: accepted read returns register value & ARID on next cycle
+    operation read_request when !first_cycle && rstn && ar_valid && ar_ready {
+        ensure read_returns_reg after 1 cycles:
+            !rstn || (r_valid && r_id == at_trigger(ar_id) && r_data == at_trigger(reg_val));
+    }
+
+    // Simultaneous AW+W write commits w_data and raises BVALID with matching AWID on next cycle
+    operation write_request when !first_cycle && rstn && aw_valid && aw_ready && w_valid && w_ready && w_last {
+        ensure write_commits_and_responds after 1 cycles:
+            !rstn || (b_valid && b_id == at_trigger(aw_id) && reg_val == at_trigger(w_data) && !aw_seen);
+    }
+
+    // Staggered AW-only capture latches aw_seen and aw_id_q
+    operation aw_only when !first_cycle && rstn && aw_valid && aw_ready && !(w_valid && w_ready && w_last) {
+        ensure aw_latched after 1 cycles:
+            !rstn || (aw_seen && aw_id_q == at_trigger(aw_id));
+    }
+
+    // Staggered W-last after AW completes the write and raises BVALID with latched aw_id_q
+    operation w_after_aw when !first_cycle && rstn && aw_seen && w_valid && w_ready && w_last {
+        ensure staggered_write_completes after 1 cycles:
+            !rstn || (b_valid && b_id == at_trigger(aw_id_q) && reg_val == at_trigger(w_data) && !aw_seen);
+    }
+
+    // Witnesses: backpressured B/R channels, staggered write, and completed handshakes
+    cover b_stall_witness: !first_cycle && rstn && b_valid && !b_ready;
+    cover r_stall_witness: !first_cycle && rstn && r_valid && !r_ready;
+    cover write_and_read:  !first_cycle && rstn && b_valid && b_ready && r_valid && r_ready;
+}

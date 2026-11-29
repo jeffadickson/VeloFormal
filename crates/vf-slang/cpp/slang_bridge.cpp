@@ -780,14 +780,18 @@ public:
                 jw.writeProperty("loc"); jw.writeValue(formatLoc(fl.sourceRange));
                 if (!fl.loopVars.empty()) {
                     auto* lv = fl.loopVars[0];
-                    jw.writeProperty("loop_var"); jw.writeValue(lv->name);
+                    auto it = symNames.find(lv);
+                    std::string lvName = (it != symNames.end()) ? it->second : std::string(lv->name);
+                    jw.writeProperty("loop_var"); jw.writeValue(lvName);
                     if (auto* init = lv->getInitializer()) {
                         jw.writeProperty("init"); emitExpr(*init);
                     }
                 } else if (!fl.initializers.empty()) {
                     if (auto* ae = fl.initializers[0]->as_if<AssignmentExpression>()) {
                         if (auto* nv = ae->left().as_if<ValueExpressionBase>()) {
-                            jw.writeProperty("loop_var"); jw.writeValue(nv->symbol.name);
+                            auto it = symNames.find(&nv->symbol);
+                            std::string lvName = (it != symNames.end()) ? it->second : std::string(nv->symbol.name);
+                            jw.writeProperty("loop_var"); jw.writeValue(lvName);
                         }
                         jw.writeProperty("init"); emitExpr(ae->right());
                     }
@@ -1209,6 +1213,9 @@ extern "C" int32_t vf_slang_elaborate(
             driver.diagEngine.issue(d);
         }
         std::string diagText = driver.textDiagClient->getString();
+        if (diagText.empty() && !diags.empty()) {
+            diagText = DiagnosticEngine::reportAll(driver.sourceManager, diags);
+        }
         if (out_diag && !diagText.empty()) {
             *out_diag = dupString(diagText);
         }

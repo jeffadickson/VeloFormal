@@ -1,0 +1,49 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU 32-bit RISC ALU (`cpuops.v`)
+// Proves single-cycle ALU operations (SUB, AND, ADD, OR, XOR, LODILO, MOV) and Zero/Negative
+// condition flags (`o_f`) non-invasively on unmodified ZipCPU silicon RTL.
+contract ZipCpuAluSpec for cpuops {
+    clock posedge i_clk;
+
+    // Exclude reset during active non-multiply strobe checks and avoid multiply stall overlap
+    require no_stb_when_busy: !o_busy || !i_stb;
+
+    // Reset clears valid and busy outputs on the next cycle
+    invariant reset_clears_ctrl: prev(i_reset) => (!o_valid && !o_busy);
+
+    // Zero flag `o_f[0]` always reflects `o_c == 0`
+    invariant zero_flag_exact: o_f[0] == (o_c == 32'd0);
+
+    // Non-multiply ALU opcodes assert `o_valid` on the exact next cycle
+    operation op_sub when !i_reset && i_stb && i_op == 4'b0000 {
+        ensure sub_exact after 1 cycles:
+            i_reset || (o_valid && o_c == at_trigger(i_a) - at_trigger(i_b));
+    }
+    operation op_and when !i_reset && i_stb && i_op == 4'b0001 {
+        ensure and_exact after 1 cycles:
+            i_reset || (o_valid && o_c == (at_trigger(i_a) & at_trigger(i_b)) && !o_f[1]);
+    }
+    operation op_add when !i_reset && i_stb && i_op == 4'b0010 {
+        ensure add_exact after 1 cycles:
+            i_reset || (o_valid && o_c == at_trigger(i_a) + at_trigger(i_b));
+    }
+    operation op_or when !i_reset && i_stb && i_op == 4'b0011 {
+        ensure or_exact after 1 cycles:
+            i_reset || (o_valid && o_c == (at_trigger(i_a) | at_trigger(i_b)) && !o_f[1]);
+    }
+    operation op_xor when !i_reset && i_stb && i_op == 4'b0100 {
+        ensure xor_exact after 1 cycles:
+            i_reset || (o_valid && o_c == (at_trigger(i_a) ^ at_trigger(i_b)) && !o_f[1]);
+    }
+    operation op_lodilo when !i_reset && i_stb && i_op == 4'b1001 {
+        ensure lodilo_exact after 1 cycles:
+            i_reset || (o_valid && o_c == {at_trigger(i_a[31:16]), at_trigger(i_b[15:0])});
+    }
+    operation op_mov when !i_reset && i_stb && i_op == 4'b1101 {
+        ensure mov_exact after 1 cycles:
+            i_reset || (o_valid && o_c == at_trigger(i_b));
+    }
+
+    // Witnesses: non-zero ADD result and zero-flag SUB result
+    cover add_nonzero: o_valid && o_c != 32'd0 && !o_f[0];
+    cover sub_zero:    o_valid && o_c == 32'd0 && o_f[0];
+}

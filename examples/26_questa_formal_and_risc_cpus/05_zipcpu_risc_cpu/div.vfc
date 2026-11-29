@@ -1,0 +1,35 @@
+// VeloFormal .vfc v1.0 Contract — ZipCPU 32-bit Hardware Divider (`div.v`)
+// Proves the core ZipCPU divider control protocol: busy/valid mutual exclusion,
+// single-cycle `o_valid` pulse, reset clearing, internal busy consistency, and
+// 2-cycle divide-by-zero error reporting (`o_err`).
+contract ZipCpuDivProtocol for div {
+    clock posedge i_clk;
+
+    // ZipCPU caller protocol: never issue a new divide while busy or during reset
+    require no_wr_when_busy:  !i_wr || (!o_busy && !i_reset);
+
+    // Core ZipCPU protocol invariants (from `div.v` header comments)
+    invariant busy_valid_mutex: !(o_busy && o_valid);
+    invariant valid_single_cycle: prev(o_valid) => !o_valid;
+    invariant err_implies_valid:  o_err => o_valid;
+    invariant internal_busy_sub:  r_busy => o_busy;
+    invariant sign_only_when_active: r_sign => (o_busy || o_valid);
+
+    // Reset immediately clears all control outputs on the following cycle
+    invariant reset_clears_ctrl: prev(i_reset) => (!o_busy && !o_valid && !o_err && !r_busy);
+
+    // Any divide request asserts `o_busy` on the next cycle
+    operation start_div when !i_reset && i_wr {
+        ensure enters_busy after 1 cycles:
+            i_reset || (o_busy && r_busy && !o_valid);
+    }
+
+    // Divide-by-zero completes in exactly 2 cycles with `o_valid && o_err && !o_busy`
+    operation div_by_zero when !i_reset && i_wr && i_denominator == 32'd0 {
+        ensure raises_div0_error after 2 cycles:
+            i_reset || prev(i_reset) || (o_valid && o_err && !o_busy);
+    }
+
+    // Witness: divide-by-zero raises `o_valid && o_err` cleanly
+    cover hit_div_by_zero: o_valid && o_err;
+}

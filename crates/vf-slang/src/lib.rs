@@ -72,6 +72,9 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
 
     let mut args = Vec::new();
     args.push("veloformal".to_string());
+    if resolved_files.len() > 1 {
+        args.push("--single-unit".to_string());
+    }
     if opts.formal_mode {
         args.push("-DFORMAL".to_string());
     }

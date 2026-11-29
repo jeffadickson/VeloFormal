@@ -1,0 +1,104 @@
+// VeloFormal .vfc v1.0 Contract — YosysHQ/nerv RISC-V RV32I+CSR+IRQ CPU (RVFI ISA Proof)
+// Proves exact architectural RV32I instruction semantics (ADD, SUB, XOR, OR, AND, LUI, AUIPC,
+// ADDI, plus x0 hardwired zero and sequential PC+4) directly on unmodified 53 KB `nerv.sv`
+// via RVFI — without needing the 780 KB `rvfi_macros.vh` generator or per-instruction `.sby` files.
+contract NervRv32iRvfiSpec for nerv {
+    clock posedge clock;
+
+    // Require synchronous reset on cycle 0 (standard RISC-V formal bring-up)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => reset;
+
+    // RV32I ADD: opcode 0110011, funct3 000, funct7 0000000
+    operation exec_add when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110011 && imem_data[14:12] == 3'b000 && imem_data[31:25] == 7'b0000000
+    {
+        ensure retires_add_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap && rvfi_ixl == 2'd1 && rvfi_mode == 2'd3 &&
+            rvfi_insn == at_trigger(imem_data) &&
+            rvfi_rd_addr == at_trigger(imem_data[11:7]) &&
+            rvfi_pc_rdata == at_trigger(pc) &&
+            rvfi_pc_wdata == at_trigger(pc) + 32'd4 &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == rvfi_rs1_rdata + rvfi_rs2_rdata));
+    }
+
+    // RV32I SUB: opcode 0110011, funct3 000, funct7 0100000
+    operation exec_sub when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110011 && imem_data[14:12] == 3'b000 && imem_data[31:25] == 7'b0100000
+    {
+        ensure retires_sub_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            rvfi_rd_addr == at_trigger(imem_data[11:7]) &&
+            rvfi_pc_wdata == at_trigger(pc) + 32'd4 &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == rvfi_rs1_rdata - rvfi_rs2_rdata));
+    }
+
+    // RV32I XOR / OR / AND bitwise R-type instructions
+    operation exec_xor when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110011 && imem_data[14:12] == 3'b100 && imem_data[31:25] == 7'b0000000
+    {
+        ensure retires_xor_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == (rvfi_rs1_rdata ^ rvfi_rs2_rdata)));
+    }
+
+    operation exec_or when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110011 && imem_data[14:12] == 3'b110 && imem_data[31:25] == 7'b0000000
+    {
+        ensure retires_or_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == (rvfi_rs1_rdata | rvfi_rs2_rdata)));
+    }
+
+    operation exec_and when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110011 && imem_data[14:12] == 3'b111 && imem_data[31:25] == 7'b0000000
+    {
+        ensure retires_and_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == (rvfi_rs1_rdata & rvfi_rs2_rdata)));
+    }
+
+    // RV32I LUI: opcode 0110111 loads upper 20-bit immediate
+    operation exec_lui when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0110111
+    {
+        ensure retires_lui_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            rvfi_rd_addr == at_trigger(imem_data[11:7]) &&
+            rvfi_pc_wdata == at_trigger(pc) + 32'd4 &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == {at_trigger(imem_data[31:12]), 12'd0}));
+    }
+
+    // RV32I AUIPC: opcode 0010111 adds upper 20-bit immediate to PC
+    operation exec_auipc when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0010111
+    {
+        ensure retires_auipc_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            rvfi_rd_addr == at_trigger(imem_data[11:7]) &&
+            rvfi_pc_wdata == at_trigger(pc) + 32'd4 &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == at_trigger(pc) + {at_trigger(imem_data[31:12]), 12'd0}));
+    }
+
+    // RV32I ADDI: opcode 0010011, funct3 000 adds sign-extended 12-bit immediate to rs1
+    operation exec_addi when !first_cycle && !reset && !reset_q && !stall && !mem_rd_enable_q && irq == 32'd0 &&
+        imem_data[6:0] == 7'b0010011 && imem_data[14:12] == 3'b000
+    {
+        ensure retires_addi_exact after 1 cycles:
+            rvfi_valid && !rvfi_trap &&
+            rvfi_rd_addr == at_trigger(imem_data[11:7]) &&
+            rvfi_pc_wdata == at_trigger(pc) + 32'd4 &&
+            (rvfi_rd_addr == 5'd0 ? (rvfi_rd_wdata == 32'd0) : (rvfi_rd_wdata == rvfi_rs1_rdata + {
+                at_trigger(imem_data[31]) ? 20'hfffff : 20'h00000,
+                at_trigger(imem_data[31:20])
+            }));
+    }
+
+    // Witnesses: post-reset retired ADD, LUI, and ADDI instructions writing a non-zero destination register
+    cover retire_add:  !first_cycle && !reset && rvfi_valid && !rvfi_trap && rvfi_insn[6:0] == 7'b0110011 && rvfi_insn[14:12] == 3'b000 && rvfi_insn[31:25] == 7'b0000000 && rvfi_rd_addr != 5'd0;
+    cover retire_lui:  !first_cycle && !reset && rvfi_valid && !rvfi_trap && rvfi_insn[6:0] == 7'b0110111 && rvfi_rd_addr != 5'd0;
+    cover retire_addi: !first_cycle && !reset && rvfi_valid && !rvfi_trap && rvfi_insn[6:0] == 7'b0010011 && rvfi_insn[14:12] == 3'b000 && rvfi_rd_addr != 5'd0;
+}

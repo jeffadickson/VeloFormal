@@ -67,6 +67,7 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
             bail!("no Verilog/SV files compiled yet (use `formal compile -d <top> <files...>`)");
         }
         let mut opts = CompileOptions::for_files(files.to_vec());
+        opts.include_dirs.push(base_dir.to_path_buf());
         opts.top = top.clone();
         compile_to_ir(&opts)
     };

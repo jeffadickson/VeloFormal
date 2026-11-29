@@ -82,6 +82,8 @@ pub struct SmtSolver {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     cancel: Option<Arc<CancelToken>>,
+    is_z3: bool,
+    bytes_sent: usize,
 }
 
 impl SmtSolver {
@@ -94,14 +96,17 @@ impl SmtSolver {
             bail!("solver cancelled before spawn");
         }
         let mut cmd = Command::new(solver_bin);
-        if solver_bin.contains("bitwuzla") {
+        let is_z3 = if solver_bin.contains("bitwuzla") {
             cmd.args(["--smt2", "--incremental"]);
+            false
         } else if solver_bin.contains("cvc5") {
             cmd.args(["--incremental", "--lang", "smt2"]);
+            false
         } else {
             // Z3 default
             cmd.args(["-in", "-smt2"]);
-        }
+            true
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -125,6 +130,8 @@ impl SmtSolver {
             stdin,
             stdout,
             cancel,
+            is_z3,
+            bytes_sent: 0,
         })
     }
 
@@ -133,6 +140,7 @@ impl SmtSolver {
     }
 
     pub fn send(&mut self, smt: &str) -> Result<()> {
+        self.bytes_sent += smt.len();
         self.stdin.write_all(smt.as_bytes())?;
         self.stdin.flush()?;
         Ok(())
@@ -147,7 +155,11 @@ impl SmtSolver {
     }
 
     pub fn check_sat(&mut self) -> Result<SatResult> {
-        self.send("(check-sat)\n")?;
+        if self.is_z3 && self.bytes_sent >= 65_536 {
+            self.send("(check-sat-using (or-else qfbv smt))\n")?;
+        } else {
+            self.send("(check-sat)\n")?;
+        }
         let line = self.read_nonempty_line()?;
         match line.trim() {
             "sat" => Ok(SatResult::Sat),

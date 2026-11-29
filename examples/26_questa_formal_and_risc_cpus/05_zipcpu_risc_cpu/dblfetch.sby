@@ -1,0 +1,23 @@
+[tasks]
+prf insn32 bus32
+cvr insn32 bus32
+
+[options]
+prf: mode prove
+prf: depth 8
+cvr: mode cover
+cvr: depth 8
+
+[engines]
+smtbmc
+
+[script]
+read -formal fwb_master.v
+read -formal ffetch.v
+read -formal dblfetch.v
+prep -top dblfetch
+
+[files]
+ffetch.v
+dblfetch.v
+fwb_master.v

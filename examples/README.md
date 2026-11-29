@@ -1,8 +1,8 @@
 # VeloFormal Examples
 
-Twenty-five self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0 Contract DSL vs traditional SVA, ZipCPU's formal verification corpus, industry-standard formats, and reusable `vip/` QFL checkers.
+Twenty-six self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0 Contract DSL vs traditional SVA, ZipCPU's formal verification corpus, real-world Questa Formal AXI suites & formally verified RISC / RISC-V CPUs (NERV, OpenTitan Ibex, ZipCPU), industry-standard formats, and reusable `vip/` QFL checkers.
 
-All examples are executed continuously in CI via [`examples_suite.rs`](../crates/vf-cli/tests/examples_suite.rs), [`dsl_and_standards.rs`](../crates/vf-cli/tests/dsl_and_standards.rs), [`flagship_tracks.rs`](../crates/vf-cli/tests/flagship_tracks.rs), [`questa_deep_gaps.rs`](../crates/vf-cli/tests/questa_deep_gaps.rs), [`agentic_formal.rs`](../crates/vf-cli/tests/agentic_formal.rs), [`silicon_gauntlet.rs`](../crates/vf-cli/tests/silicon_gauntlet.rs), [`v1_platform_suite.rs`](../crates/vf-cli/tests/v1_platform_suite.rs), and [`zipcpu_formal.rs`](../crates/vf-cli/tests/zipcpu_formal.rs).
+All examples are executed continuously in CI via [`examples_suite.rs`](../crates/vf-cli/tests/examples_suite.rs), [`dsl_and_standards.rs`](../crates/vf-cli/tests/dsl_and_standards.rs), [`flagship_tracks.rs`](../crates/vf-cli/tests/flagship_tracks.rs), [`questa_deep_gaps.rs`](../crates/vf-cli/tests/questa_deep_gaps.rs), [`agentic_formal.rs`](../crates/vf-cli/tests/agentic_formal.rs), [`silicon_gauntlet.rs`](../crates/vf-cli/tests/silicon_gauntlet.rs), [`v1_platform_suite.rs`](../crates/vf-cli/tests/v1_platform_suite.rs), [`zipcpu_formal.rs`](../crates/vf-cli/tests/zipcpu_formal.rs), and [`questa_and_risc_cpus.rs`](../crates/vf-cli/tests/questa_and_risc_cpus.rs).
 
 | # | Example | Feature / App | Expected Result |
 |---|---------|---------------|-----------------|
@@ -31,6 +31,7 @@ All examples are executed continuously in CI via [`examples_suite.rs`](../crates
 | 23 | [`23_silicon_gauntlet`](23_silicon_gauntlet/) | OpenTitan-style SV packages, 2D packed arrays, `interface`/`modport`, streaming & `case inside` | `PROVED`, `NON-VACUOUS`, `AutoCheck SAFE` |
 | 24 | [`24_hierarchical_compose`](24_hierarchical_compose/) | Automated Assume-Guarantee blackbox composition (`compose`) & traceable `vplan.json` | Clean `PROVED` & bad-caller `FAILED` |
 | 25 | [`25_zipcpu_formal`](25_zipcpu_formal/) | ZipCPU Formal Verification Corpus (12 iconic courseware & blog examples: native `.sby`/Verilog + `.vfc` DSL + `audit` + `compose`) | All 12 verified (`PROVED`, `NON-VACUOUS`, `AUDIT TRUSTWORTHY`, pitfalls caught) |
+| 26 | [`26_questa_formal_and_risc_cpus`](26_questa_formal_and_risc_cpus/) | Real-World Questa Formal (`formal_axi`, ICCAD '24 `eXpect`) & Formally Verified RISC / RISC-V CPUs (`YosysHQ/nerv`, `lowRISC/ibex`, `ZipCPU/zipcpu`) — Native vs `.vfc` | All 5 targets verified (`PROVED`, `NON-VACUOUS`, `X-FREE`, `AUDIT TRUSTWORTHY`) |
 
 ## Commands
 

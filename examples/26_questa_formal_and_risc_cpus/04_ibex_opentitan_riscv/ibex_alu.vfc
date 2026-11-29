@@ -1,0 +1,45 @@
+// VeloFormal .vfc v1.0 Contract — lowRISC/ibex OpenTitan RISC-V ALU (`ibex_alu.sv`, 885 LOC)
+// Proves bit-accurate RV32I arithmetic, bitwise, shift, and comparison operations directly on
+// unmodified OpenTitan silicon RTL (using `ibex_pkg::alu_op_e` encodings).
+contract IbexAluRv32iSpec for ibex_alu {
+    // Exclude multdiv shared-adder mode so invariants target standard ALU operations
+    require alu_mode: !multdiv_sel_i;
+
+    // Arithmetic operations (ALU_ADD = 0, ALU_SUB = 1)
+    invariant op_add_exact: (operator_i == 7'd0) => (
+        adder_result_o == operand_a_i + operand_b_i &&
+        result_o       == operand_a_i + operand_b_i
+    );
+    invariant op_sub_exact: (operator_i == 7'd1) => (
+        adder_result_o == operand_a_i - operand_b_i &&
+        result_o       == operand_a_i - operand_b_i
+    );
+
+    // Bitwise logic operations (ALU_XOR = 2, ALU_OR = 3, ALU_AND = 4)
+    invariant op_xor_exact: (operator_i == 7'd2) => (result_o == (operand_a_i ^ operand_b_i));
+    invariant op_or_exact:  (operator_i == 7'd3) => (result_o == (operand_a_i | operand_b_i));
+    invariant op_and_exact: (operator_i == 7'd4) => (result_o == (operand_a_i & operand_b_i));
+
+    // Shift operations (ALU_SRL = 9, ALU_SLL = 10; RV32I uses lower 5 bits of operand_b_i)
+    invariant op_srl_exact: (operator_i == 7'd9)  => (result_o == (operand_a_i >> operand_b_i[4:0]));
+    invariant op_sll_exact: (operator_i == 7'd10) => (result_o == (operand_a_i << operand_b_i[4:0]));
+
+    // Equality & unsigned branch comparisons (ALU_LTU = 24, ALU_GEU = 26, ALU_EQ = 27, ALU_NE = 28)
+    // Note: Ibex shares the subtractor for equality, so `is_equal_result_o` equals `(a == b)` on SUB/EQ/NE.
+    invariant is_equal_exact: (operator_i == 7'd1 || operator_i == 7'd27 || operator_i == 7'd28) => (
+        is_equal_result_o == (operand_a_i == operand_b_i)
+    );
+    invariant op_ltu_exact:   (operator_i == 7'd24) => (comparison_result_o == (unsigned(operand_a_i) <  unsigned(operand_b_i)));
+    invariant op_geu_exact:   (operator_i == 7'd26) => (comparison_result_o == (unsigned(operand_a_i) >= unsigned(operand_b_i)));
+    invariant op_eq_exact:    (operator_i == 7'd27) => (comparison_result_o == (operand_a_i == operand_b_i));
+    invariant op_ne_exact:    (operator_i == 7'd28) => (comparison_result_o == (operand_a_i != operand_b_i));
+
+    // Signed/unsigned Set-Less-Than (ALU_SLT = 40, ALU_SLTU = 41)
+    invariant op_slt_exact:  (operator_i == 7'd40) => (result_o == (signed(operand_a_i)   < signed(operand_b_i)   ? 32'd1 : 32'd0));
+    invariant op_sltu_exact: (operator_i == 7'd41) => (result_o == (unsigned(operand_a_i) < unsigned(operand_b_i) ? 32'd1 : 32'd0));
+
+    // Witnesses: non-trivial ADD wraparound, negative signed SLT, and shift
+    cover add_wrap:  operator_i == 7'd0 && operand_a_i == 32'hffffffff && operand_b_i == 32'd1 && result_o == 32'd0;
+    cover slt_neg:   operator_i == 7'd40 && operand_a_i[31] && !operand_b_i[31] && result_o == 32'd1;
+    cover sll_shift: operator_i == 7'd10 && operand_b_i[4:0] == 5'd16 && result_o != 32'd0;
+}

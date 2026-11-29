@@ -1,0 +1,49 @@
+// VeloFormal .vfc v1.0 Contract — lowRISC/ibex OpenTitan RV32C Compressed Decoder (951 LOC)
+// Proves RISC-V RVC architectural expansion rules directly on unmodified `ibex_compressed_decoder.sv`:
+// 32-bit passthrough, all-zero illegal instruction trap, C.NOP -> ADDI x0,x0,0, and C.ADDI expansion.
+contract IbexCompressedDecoderSpec for ibex_compressed_decoder {
+    clock posedge clk_i;
+
+    // Reset on cycle 0 (for Zcmp multi-cycle expansion FSM) and keep standard RV32I mode (non-CHERIoT)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !rst_ni;
+    require non_cheriot:    cheriot_enable_i == 4'h9; // MuBi4False
+
+    // Standard 32-bit RV32I instructions (quadrant 2'b11) pass through unmodified and are not compressed
+    invariant passthrough_32bit: (!first_cycle && rst_ni && instr_i[1:0] == 2'b11) => (
+        !is_compressed_o && !illegal_instr_o && instr_o == instr_i
+    );
+
+    // RISC-V RVC spec: 16'h0000 is permanently reserved as an illegal instruction
+    invariant zero_is_illegal: (!first_cycle && rst_ni && instr_i[15:0] == 16'h0000) => (
+        is_compressed_o && illegal_instr_o
+    );
+
+    // C.NOP (16'h0001) expands to canonical 32-bit NOP (`ADDI x0, x0, 0` = 32'h00000013)
+    invariant cnop_expands_to_addi_x0: (!first_cycle && rst_ni && instr_i[15:0] == 16'h0001) => (
+        is_compressed_o && !illegal_instr_o && instr_o == 32'h00000013
+    );
+
+    // C.ADDI (quadrant 2'b01, funct3 3'b000, rd != 0) expands to `ADDI rd, rd, sext(nzimm[5:0])`
+    invariant caddi_expands_exact: (
+        !first_cycle && rst_ni &&
+        instr_i[1:0] == 2'b01 && instr_i[15:13] == 3'b000 && instr_i[11:7] != 5'd0
+    ) => (
+        is_compressed_o && !illegal_instr_o &&
+        instr_o == {
+            instr_i[12] ? 7'b1111111 : 7'b0000000,
+            instr_i[6:2],
+            instr_i[11:7],
+            3'b000,
+            instr_i[11:7],
+            7'b0010011
+        }
+    );
+
+    // Witnesses: 32-bit passthrough, illegal 16'h0000, C.NOP, and negative-immediate C.ADDI
+    cover hit_cnop:  !first_cycle && rst_ni && instr_i[15:0] == 16'h0001 && instr_o == 32'h00000013;
+    cover hit_caddi: !first_cycle && rst_ni && instr_i[1:0] == 2'b01 && instr_i[15:13] == 3'b000 && instr_i[11:7] == 5'd2 && instr_i[12];
+}

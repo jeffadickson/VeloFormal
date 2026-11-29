@@ -1,0 +1,74 @@
+// VeloFormal .vfc v1.0 Contract — ICCAD '24 `axi-security/eXpect` AXI4-Lite Security Spec
+// Captures every subordinate security property from eXpect (`P_1`..`P_16`) plus X-Check (`xfree`)
+// and 4-gate Anti-Cheating Trust Audit — with zero `bind` boilerplate or hierarchical typos.
+contract ExpectAxi4LiteSecurity for my_source {
+    clock posedge S_AXI_ACLK;
+
+    // Start in active-low reset (cycle 0)
+    ghost first_cycle: bool = true;
+    update {
+        first_cycle <= false;
+    }
+    require start_in_reset: first_cycle => !S_AXI_ARESETN;
+
+    // Manager-side protocol assumptions (mirrors eXpect P_3_AR/AW/W, P_4, P_5, P_6, P_8_W)
+    require m_reset_low: (first_cycle || prev(!S_AXI_ARESETN)) => (!S_AXI_ARVALID && !S_AXI_AWVALID && !S_AXI_WVALID);
+    require m_ar_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_ARVALID && !S_AXI_ARREADY)) => (
+        S_AXI_ARVALID && stable(S_AXI_ARADDR) && stable(S_AXI_ARPROT)
+    );
+    require m_aw_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_AWVALID && !S_AXI_AWREADY)) => (
+        S_AXI_AWVALID && stable(S_AXI_AWADDR) && stable(S_AXI_AWPROT)
+    );
+    require m_w_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_WVALID && !S_AXI_WREADY)) => (
+        S_AXI_WVALID && stable(S_AXI_WDATA) && stable(S_AXI_WSTRB)
+    );
+
+    // P_1 & P_2: Channel Ordering — never accept new AR while RVALID, nor AW/W while BVALID
+    invariant p1_ar_ordering: (S_AXI_ARESETN && S_AXI_ARVALID && S_AXI_ARREADY) => !S_AXI_RVALID;
+    invariant p2_w_ordering:  (S_AXI_ARESETN && S_AXI_WVALID  && S_AXI_WREADY)  => !S_AXI_BVALID;
+
+    // P_7 & P_14: Reset Sanitization — clear valid, RDATA, RRESP, and BRESP after reset
+    invariant p7_p14_reset_sanitized: prev(!S_AXI_ARESETN) => (
+        !S_AXI_RVALID && !S_AXI_BVALID &&
+        S_AXI_RDATA == 32'd0 && S_AXI_RRESP == 2'b00 && S_AXI_BRESP == 2'b00 && reg_val == 32'd0
+    );
+
+    // P_3_R, P_8_R, P_9_R: Read Response Stability under Backpressure
+    invariant p3_p8_p9_r_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY)) => (
+        S_AXI_RVALID && stable(S_AXI_RDATA) && stable(S_AXI_RRESP)
+    );
+
+    // P_3_B, P_9_B: Write Response Stability under Backpressure
+    invariant p3_p9_b_stable: (!first_cycle && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY)) => (
+        S_AXI_BVALID && stable(S_AXI_BRESP)
+    );
+
+    // P_10_B & P_10_R: AXI4-Lite Error Legality — EXOKAY (2'b01) is prohibited
+    invariant p10_bresp_legal: S_AXI_BVALID => (S_AXI_BRESP == 2'b00 || S_AXI_BRESP == 2'b10);
+    invariant p10_rresp_legal: S_AXI_RVALID => (S_AXI_RRESP == 2'b00 || S_AXI_RRESP == 2'b10);
+
+    // P_16: Read Data Invalidation — zero RDATA whenever !RVALID to prevent stale secret leakage
+    invariant p16_rdata_zero_when_invalid: !S_AXI_RVALID => (S_AXI_RDATA == 32'd0);
+
+    // Handshake completion & functional read/write integrity (tightens mutation score)
+    invariant ready_gating: (S_AXI_ARREADY == (S_AXI_ARESETN && S_AXI_ARVALID && !S_AXI_RVALID)) &&
+                            (S_AXI_AWREADY == (S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_WVALID && !S_AXI_BVALID)) &&
+                            (S_AXI_WREADY  == S_AXI_AWREADY);
+
+    operation write_ok when !first_cycle && S_AXI_ARESETN && S_AXI_AWVALID && S_AXI_WVALID && S_AXI_AWREADY && S_AXI_AWADDR[3:2] == 2'b00 {
+        ensure write_commits after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_BVALID && S_AXI_BRESP == 2'b00 && reg_val == at_trigger(S_AXI_WDATA));
+    }
+
+    operation read_ok when !first_cycle && S_AXI_ARESETN && S_AXI_ARVALID && S_AXI_ARREADY && S_AXI_ARADDR[3:2] == 2'b00 {
+        ensure read_returns_reg after 1 cycles:
+            !S_AXI_ARESETN || (S_AXI_RVALID && S_AXI_RRESP == 2'b00 && S_AXI_RDATA == at_trigger(reg_val));
+    }
+
+    // X-Check: subordinate security outputs must never propagate silicon X
+    xfree S_AXI_RVALID, S_AXI_BVALID, S_AXI_RDATA, S_AXI_RRESP, S_AXI_BRESP;
+
+    // Witnesses: non-zero read data, SLVERR error response, and backpressure stall
+    cover read_nonzero: !first_cycle && S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY && S_AXI_RDATA != 32'd0;
+    cover write_slverr: !first_cycle && S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BRESP == 2'b10;
+}

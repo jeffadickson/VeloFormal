@@ -971,7 +971,10 @@ impl Lowerer {
                 let prev = self.const_locals.insert(var.clone(), start);
                 let mut iters = 0usize;
                 loop {
-                    if self.try_eval_i64(stop_e).unwrap_or(0) == 0 {
+                    let cond_val = self.try_eval_i64(stop_e).ok_or_else(|| {
+                        anyhow!("non-constant for-loop stop condition at {loc} for loop var '{var}'")
+                    })?;
+                    if cond_val == 0 {
                         break;
                     }
                     iters += 1;
@@ -1734,13 +1737,18 @@ impl Lowerer {
                     self.local_exprs.insert(name.clone(), val);
                     return Ok(());
                 }
-                let sig = self
-                    .module
-                    .find_signal(name)
-                    .ok_or_else(|| anyhow!("unknown signal in assignment LHS: {name}"))?;
-                let val = self.module.resize(rhs, *width, false);
-                target.insert(sig, val);
-                Ok(())
+                if let Some(sig) = self.module.find_signal(name) {
+                    let val = self.module.resize(rhs, *width, false);
+                    target.insert(sig, val);
+                    return Ok(());
+                }
+                if !is_nba {
+                    // Procedural/function-local automatic variable (already type-checked by Slang).
+                    let val = self.module.resize(rhs, *width, false);
+                    self.local_exprs.insert(name.clone(), val);
+                    return Ok(());
+                }
+                bail!("unknown signal in assignment LHS: {name}")
             }
             Expr::Concat { operands, .. } => {
                 let mut offset = self.module.width(rhs);
@@ -1838,25 +1846,92 @@ impl Lowerer {
                 bail!("unsupported bit-select assignment LHS")
             }
             Expr::RangeSelect {
+                width,
                 value,
-                left_const: Some(l),
-                right_const: Some(r),
+                sel_kind,
+                left_const,
+                right_const,
+                left,
                 range_left,
                 range_right,
                 ..
             } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let base = target
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.sig_expr(sig));
-                        let hi = self.normalize_bit_index(*l, *range_left, *range_right);
-                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                        let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        target.insert(sig, updated);
-                        return Ok(());
+                if let Expr::Ref { name, width: val_w, .. } = value.as_ref() {
+                    let sig_opt = self.module.find_signal(name);
+                    let base_opt = if let Some(sig) = sig_opt {
+                        Some(
+                            target
+                                .get(&sig)
+                                .copied()
+                                .unwrap_or_else(|| self.module.sig_expr(sig)),
+                        )
+                    } else if !is_nba {
+                        Some(
+                            self.local_exprs
+                                .get(name)
+                                .copied()
+                                .unwrap_or_else(|| self.module.c_u64((*val_w).max(1), 0)),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(base) = base_opt {
+                        let w = self.module.width(base);
+                        let slice_w = (*width).max(1);
+                        let eff_left_const = left_const
+                            .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                        let updated_opt = match (sel_kind.as_str(), eff_left_const, right_const) {
+                            ("simple", Some(l), Some(r)) => {
+                                let hi = self.normalize_bit_index(l, *range_left, *range_right);
+                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                                let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+                                Some(self.module.update_slice(base, hi, lo, rhs))
+                            }
+                            ("indexed_up", Some(base_idx), _) => {
+                                let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                let hi = lo + slice_w - 1;
+                                Some(self.module.update_slice(base, hi, lo, rhs))
+                            }
+                            ("indexed_down", Some(base_idx), _) => {
+                                let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                let lo = hi + 1 - slice_w;
+                                Some(self.module.update_slice(base, hi, lo, rhs))
+                            }
+                            ("indexed_up" | "indexed_down", None, _) => {
+                                if let Some(base_expr) = left.as_ref() {
+                                    let shift_raw = self.lower_expr(base_expr, target)?;
+                                    let shift_w = self.module.resize(shift_raw, w, false);
+                                    let bit_shift = if sel_kind == "indexed_down" {
+                                        let off = self.module.c_u64(w, (slice_w - 1) as u64);
+                                        self.module.intern(w, ExprKind::Sub(shift_w, off))
+                                    } else {
+                                        shift_w
+                                    };
+                                    let elem_mask = self.module.c_bits(
+                                        ConstBits::new(slice_w, "1".repeat(slice_w as usize))
+                                            .resize_zext(w),
+                                    );
+                                    let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
+                                    let not_mask = self.module.not(mask);
+                                    let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
+                                    let rhs_sized = self.module.resize(rhs, slice_w, false);
+                                    let rhs_zext = self.module.resize(rhs_sized, w, false);
+                                    let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
+                                    Some(self.module.intern(w, ExprKind::Or(cleared, shifted)))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(updated) = updated_opt {
+                            if let Some(sig) = sig_opt {
+                                target.insert(sig, updated);
+                            } else {
+                                self.local_exprs.insert(name.clone(), updated);
+                            }
+                            return Ok(());
+                        }
                     }
                 }
                 bail!("unsupported range-select assignment LHS")
@@ -2469,21 +2544,23 @@ impl Lowerer {
                 ..
             } => {
                 let base = self.lower_expr(value, env)?;
-                match (sel_kind.as_str(), left_const, right_const) {
+                let eff_left_const = left_const
+                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                match (sel_kind.as_str(), eff_left_const, right_const) {
                     ("simple", Some(l), Some(r)) => {
-                        let hi = self.normalize_bit_index(*l, *range_left, *range_right);
+                        let hi = self.normalize_bit_index(l, *range_left, *range_right);
                         let lo = self.normalize_bit_index(*r, *range_left, *range_right);
                         let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
                         Ok(self.module.slice(base, hi, lo))
                     }
-                    ("indexed_up", Some(base_idx), Some(w)) => {
-                        let lo = self.normalize_bit_index(*base_idx, *range_left, *range_right);
-                        let hi = lo + (*w as u32) - 1;
+                    ("indexed_up", Some(base_idx), _) => {
+                        let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let hi = lo + (*width).max(1) - 1;
                         Ok(self.module.slice(base, hi, lo))
                     }
-                    ("indexed_down", Some(base_idx), Some(w)) => {
-                        let hi = self.normalize_bit_index(*base_idx, *range_left, *range_right);
-                        let lo = hi + 1 - (*w as u32);
+                    ("indexed_down", Some(base_idx), _) => {
+                        let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let lo = hi + 1 - (*width).max(1);
                         Ok(self.module.slice(base, hi, lo))
                     }
                     ("indexed_up", None, _) => {
@@ -2697,6 +2774,7 @@ impl Lowerer {
                 }
                 Ok(acc)
             }
+            "$isunknown" => Ok(self.module.c_bool(false)),
             other => bail!("unsupported system function call '{other}'"),
         }
     }
@@ -2945,7 +3023,20 @@ fn collapse_slice_concat_inner(
 /// (indicating an unassigned path / inferred latch inside `always_comb`). Returns `None` if
 /// every path assigns `sig` (or if `sig` appears only inside a genuine combinational feedback loop).
 fn unassigned_path_cond(module: &mut Module, expr: ExprId, sig: SignalId) -> Option<ExprId> {
-    match module.expr(expr).kind.clone() {
+    let mut cache: HashMap<ExprId, Option<ExprId>> = HashMap::new();
+    unassigned_path_cond_inner(module, expr, sig, &mut cache)
+}
+
+fn unassigned_path_cond_inner(
+    module: &mut Module,
+    expr: ExprId,
+    sig: SignalId,
+    cache: &mut HashMap<ExprId, Option<ExprId>>,
+) -> Option<ExprId> {
+    if let Some(&cached) = cache.get(&expr) {
+        return cached;
+    }
+    let res = match module.expr(expr).kind.clone() {
         ExprKind::Signal(s) if s == sig => Some(module.c_bool(true)),
         ExprKind::Slice { expr: inner, .. } => {
             if matches!(module.expr(inner).kind, ExprKind::Signal(s) if s == sig) {
@@ -2959,8 +3050,8 @@ fn unassigned_path_cond(module: &mut Module, expr: ExprId, sig: SignalId) -> Opt
             then_val,
             else_val,
         } => {
-            let t = unassigned_path_cond(module, then_val, sig);
-            let e = unassigned_path_cond(module, else_val, sig);
+            let t = unassigned_path_cond_inner(module, then_val, sig, cache);
+            let e = unassigned_path_cond_inner(module, else_val, sig, cache);
             match (t, e) {
                 (None, None) => None,
                 (Some(tc), None) => Some(module.logic_and(cond, tc)),
@@ -2979,7 +3070,7 @@ fn unassigned_path_cond(module: &mut Module, expr: ExprId, sig: SignalId) -> Opt
         ExprKind::Concat(parts) => {
             let mut acc: Option<ExprId> = None;
             for p in parts {
-                if let Some(pc) = unassigned_path_cond(module, p, sig) {
+                if let Some(pc) = unassigned_path_cond_inner(module, p, sig, cache) {
                     acc = Some(match acc {
                         None => pc,
                         Some(prev) => module.logic_or(prev, pc),
@@ -2989,7 +3080,9 @@ fn unassigned_path_cond(module: &mut Module, expr: ExprId, sig: SignalId) -> Opt
             acc
         }
         _ => None,
-    }
+    };
+    cache.insert(expr, res);
+    res
 }
 
 /// Replace all leaf occurrences of `Signal(target)` inside `expr` with `replacement`.
