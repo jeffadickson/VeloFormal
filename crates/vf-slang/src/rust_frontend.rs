@@ -109,11 +109,197 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
 
     let tree_refs: Vec<&SyntaxTree> = trees.iter().collect();
     let db = UhdmElaborator::elaborate(&tree_refs, &eopts);
+    lower_uhdm_database(&db, opts)
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalUhdmFrontend {
+    /// New C++23 `velosim-frontend/cpp` (`slang-cpp`)
+    Cpp,
+    /// New C# .NET 11 `velosim-frontend/csharp` (`slang-cs.dll`)
+    Csharp,
+}
+
+fn find_velosim_root() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("VELOSIM_FRONTEND_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for ancestor in manifest_dir.ancestors() {
+        let cand = ancestor.join("velosim-frontend");
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let cand = ancestor.join("velosim-frontend");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_dotnet_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("VF_DOTNET") {
+        return PathBuf::from(p);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = PathBuf::from(home).join(".dotnet/dotnet");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("dotnet")
+}
+
+/// Elaborate using `velosim-frontend/cpp` (`slang-cpp`) or `velosim-frontend/csharp` (`slang-cs`)
+/// via their shared Cap'n Proto packed UHDM binary (`--uhdm`), then lower through `UhdmToAst`.
+pub fn elaborate_external_uhdm(
+    opts: &CompileOptions,
+    backend: ExternalUhdmFrontend,
+) -> Result<ElaboratedDesign> {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let uid = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let uhdm_path = std::env::temp_dir().join(format!("vf_ext_{pid}_{uid}.uhdm"));
+
+    let mut temp_files: Vec<PathBuf> = Vec::new();
+    let mut resolved_files: Vec<PathBuf> = Vec::with_capacity(opts.files.len());
+    let mut extra_inc_dirs: Vec<PathBuf> = Vec::new();
+
+    for (idx, f) in opts.files.iter().enumerate() {
+        if let Ok(src) = std::fs::read_to_string(f) {
+            if src.contains("$global_clock") && !src.contains("global clocking") {
+                let rewritten = rewrite_yosys_global_clock(&src, &f.to_string_lossy());
+                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("sv");
+                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("src");
+                let tmp = std::env::temp_dir()
+                    .join(format!("vf_ext_gclk_{stem}_{idx}_{pid}_{uid}.{ext}"));
+                std::fs::write(&tmp, rewritten)?;
+                if let Some(parent) = f.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        extra_inc_dirs.push(parent.to_path_buf());
+                    }
+                }
+                temp_files.push(tmp.clone());
+                resolved_files.push(tmp);
+                continue;
+            }
+        }
+        resolved_files.push(f.clone());
+    }
+
+    let mut cmd = match backend {
+        ExternalUhdmFrontend::Cpp => {
+            let bin = std::env::var("VF_SLANG_CPP")
+                .map(PathBuf::from)
+                .ok()
+                .or_else(|| {
+                    find_velosim_root().map(|r| r.join("cpp/build/slang-cpp"))
+                })
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("slang-cpp"));
+            Command::new(bin)
+        }
+        ExternalUhdmFrontend::Csharp => {
+            let dll = std::env::var("VF_SLANG_CS")
+                .map(PathBuf::from)
+                .ok()
+                .or_else(|| {
+                    find_velosim_root()
+                        .map(|r| r.join("csharp/src/Slang.Cli/bin/Debug/net11.0/slang-cs.dll"))
+                })
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "slang-cs.dll not found; build velosim-frontend/csharp/src/Slang.Cli or set VF_SLANG_CS"
+                    )
+                })?;
+            let mut c = Command::new(resolve_dotnet_bin());
+            c.arg(dll);
+            c
+        }
+    };
+
+    cmd.arg("--uhdm").arg(&uhdm_path);
+    if resolved_files.len() > 1 {
+        cmd.arg("--single-unit");
+    }
+    if opts.formal_mode {
+        cmd.arg("-DFORMAL");
+    }
+    for d in &opts.defines {
+        cmd.arg(format!("-D{d}"));
+    }
+    for inc in &opts.include_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+    for inc in &extra_inc_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+    for f in &opts.files {
+        if let Some(p) = f.parent() {
+            if !p.as_os_str().is_empty() {
+                cmd.arg("-I").arg(p);
+            }
+        }
+    }
+    if let Some(top) = &opts.top {
+        cmd.arg("--top").arg(top);
+    }
+    for p in &opts.params {
+        if let Some((k, v)) = p.split_once('=') {
+            if let Some(val) = parse_param_int(v.trim()) {
+                cmd.arg("-G").arg(format!("{}={}", k.trim(), val));
+            }
+        }
+    }
+    for f in &resolved_files {
+        cmd.arg(f);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        anyhow!("failed to invoke external velosim-frontend ({backend:?}): {e}")
+    })?;
+
+    for tmp in &temp_files {
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&uhdm_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "external velosim-frontend ({backend:?}) failed (status {}):\n{stderr}{stdout}",
+            output.status
+        );
+    }
+
+    let bytes = std::fs::read(&uhdm_path).map_err(|e| {
+        anyhow!("failed to read packed UHDM from {}: {e}", uhdm_path.display())
+    })?;
+    let _ = std::fs::remove_file(&uhdm_path);
+
+    let db = UhdmDatabase::from_packed_bytes(&bytes)
+        .map_err(|e| anyhow!("failed to decode packed UHDM from {backend:?}: {e}"))?;
+    lower_uhdm_database(&db, opts)
+}
+
+fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<ElaboratedDesign> {
     let design_id = *db
         .designs()
         .first()
-        .ok_or_else(|| anyhow!("slang-rs elaboration produced no design root"))?;
+        .ok_or_else(|| anyhow!("UHDM elaboration produced no design root"))?;
     let design_node = db.node(design_id);
     let top_modules = design_node.get_list_field("TopModules");
     let matches_top = |id: UhdmNodeId, req: &str| -> bool {
@@ -153,7 +339,7 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
         .to_string();
 
     let mut conv = UhdmToAst {
-        db: &db,
+        db,
         signals: Vec::new(),
         signal_index: HashMap::new(),
         sig_meta: HashMap::new(),
@@ -270,6 +456,7 @@ impl<'a> UhdmToAst<'a> {
     }
 
     fn typespec_width_signed_range(&self, ts_id: UhdmNodeId) -> (u32, bool, Option<i64>, Option<i64>) {
+        let ts_id = self.unwrap_typespec(ts_id);
         let n = self.db.node(ts_id);
         let signed = n.get_bool_field("VpiSigned");
         if let Some(sz) = n.get_int_field("VpiSize") {
@@ -392,14 +579,29 @@ impl<'a> UhdmToAst<'a> {
             .collect()
     }
 
+    fn unwrap_typespec(&self, mut id: UhdmNodeId) -> UhdmNodeId {
+        for _ in 0..4 {
+            let n = self.db.node(id);
+            if n.object_type() == UhdmObjectType::RefTypespec {
+                if let Some(act) = n.get_ref_field("Actual_typespec") {
+                    id = act;
+                    continue;
+                }
+            }
+            break;
+        }
+        id
+    }
+
     fn record_struct_fields(&mut self, full_name: &str, decl_id: UhdmNodeId) {
         let mut cur = decl_id;
         if let Some(ag) = self.db.node(cur).get_ref_field("Actual_group") {
             cur = ag;
         }
-        let Some(ts_id) = self.db.node(cur).get_ref_field("Typespec") else {
+        let Some(raw_ts_id) = self.db.node(cur).get_ref_field("Typespec") else {
             return;
         };
+        let ts_id = self.unwrap_typespec(raw_ts_id);
         let ts = self.db.node(ts_id);
         if ts.object_type() != UhdmObjectType::StructTypespec {
             return;
@@ -863,11 +1065,12 @@ impl<'a> UhdmToAst<'a> {
         let mut depth = 1u32;
         let mut lo_idx = 0i32;
 
-        if let Some(ts_id) = vn.get_ref_field("Typespec") {
+        if let Some(raw_ts_id) = vn.get_ref_field("Typespec") {
+            let ts_id = self.unwrap_typespec(raw_ts_id);
             let ts = self.db.node(ts_id);
             if ts.object_type() == UhdmObjectType::ArrayTypespec {
                 if let Some(ets) = ts.get_ref_field("Elem_typespec") {
-                    let (ew, es, _, _) = self.typespec_width_signed_range(ets);
+                    let (ew, es, _, _) = self.typespec_width_signed_range(self.unwrap_typespec(ets));
                     dw = ew;
                     signed = signed || es;
                 }
@@ -881,6 +1084,10 @@ impl<'a> UhdmToAst<'a> {
                 dw = ew;
                 signed = signed || es;
             }
+        } else if let Some(&elem_id) = vn.get_list_field("Variables").first() {
+            let (ew, es, _, _) = self.decl_width_signed_range(elem_id);
+            dw = ew;
+            signed = signed || es;
         }
         let ranges = vn.get_list_field("Ranges");
         if !ranges.is_empty() {

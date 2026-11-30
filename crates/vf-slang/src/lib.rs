@@ -20,13 +20,17 @@ extern "C" {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Frontend {
-    /// Respect `VF_FRONTEND` env var (`rust` or `slang`), defaulting to C++ Slang.
+    /// Respect `VF_FRONTEND` env var (`slang`, `rust`, `cpp`, `csharp`), defaulting to C++ Slang.
     #[default]
     Auto,
-    /// Embedded C++ Slang frontend (via JSON bridge).
+    /// Embedded upstream C++ Slang frontend (via JSON bridge).
     Slang,
     /// Pure-Rust `velosim-frontend/rust` (`slang-rs`) UHDM frontend (zero C++, zero JSON).
     Rust,
+    /// New C++23 `velosim-frontend/cpp` (`slang-cpp`) UHDM frontend (packed Cap'n Proto UHDM).
+    VelosimCpp,
+    /// New C# .NET 11 `velosim-frontend/csharp` (`slang-cs`) UHDM frontend (packed Cap'n Proto UHDM).
+    VelosimCsharp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -38,7 +42,7 @@ pub struct CompileOptions {
     pub params: Vec<String>,
     /// Define `FORMAL` preprocessor macro automatically (default: true).
     pub formal_mode: bool,
-    /// Select SystemVerilog elaboration frontend (`Auto`, `Slang`, or `Rust`).
+    /// Select SystemVerilog elaboration frontend (`Auto`, `Slang`, `Rust`, `VelosimCpp`, or `VelosimCsharp`).
     pub frontend: Frontend,
 }
 
@@ -55,6 +59,8 @@ impl CompileOptions {
         match self.frontend {
             Frontend::Auto => match std::env::var("VF_FRONTEND").ok().as_deref() {
                 Some("rust" | "slang-rs" | "velosim") => Frontend::Rust,
+                Some("cpp" | "slang-cpp" | "velosim-cpp") => Frontend::VelosimCpp,
+                Some("csharp" | "cs" | "slang-cs" | "velosim-cs") => Frontend::VelosimCsharp,
                 _ => Frontend::Slang,
             },
             other => other,
@@ -225,6 +231,14 @@ pub fn compile_to_ir_with_options(
 ) -> Result<Module> {
     let design = match opts.effective_frontend() {
         Frontend::Rust => rust_frontend::elaborate_rust(opts)?,
+        Frontend::VelosimCpp => rust_frontend::elaborate_external_uhdm(
+            opts,
+            rust_frontend::ExternalUhdmFrontend::Cpp,
+        )?,
+        Frontend::VelosimCsharp => rust_frontend::elaborate_external_uhdm(
+            opts,
+            rust_frontend::ExternalUhdmFrontend::Csharp,
+        )?,
         Frontend::Slang | Frontend::Auto => {
             let (json, _diag) = elaborate_json(opts)?;
             serde_json::from_str(&json)

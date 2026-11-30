@@ -101,8 +101,8 @@ struct SourceArgs {
     #[arg(long = "abstract-counter")]
     abstract_counters: Vec<String>,
 
-    /// SystemVerilog elaboration frontend: `slang` (C++ Slang) or `rust` (pure-Rust velosim-frontend/slang-rs, zero JSON)
-    #[arg(long, value_parser = ["auto", "slang", "rust"], default_value = "auto")]
+    /// SystemVerilog elaboration frontend: `slang` (upstream C++ Slang), `rust` (velosim-frontend/rust), `cpp` (velosim-frontend/cpp), or `csharp` (velosim-frontend/csharp)
+    #[arg(long, value_parser = ["auto", "slang", "rust", "cpp", "csharp"], default_value = "auto")]
     frontend: String,
 }
 
@@ -110,6 +110,8 @@ impl SourceArgs {
     fn to_compile_options(&self) -> CompileOptions {
         let frontend = match self.frontend.as_str() {
             "rust" => vf_slang::Frontend::Rust,
+            "cpp" => vf_slang::Frontend::VelosimCpp,
+            "csharp" => vf_slang::Frontend::VelosimCsharp,
             "slang" => vf_slang::Frontend::Slang,
             _ => vf_slang::Frontend::Auto,
         };
