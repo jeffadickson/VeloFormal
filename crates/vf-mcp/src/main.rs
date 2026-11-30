@@ -10,10 +10,11 @@ use vf_apps::compose::{parse_sub_arg, run_compose, ComposeConfig};
 use vf_apps::fault::{run_fault_analysis, FaultConfig, FaultModel, FaultStatus};
 use vf_apps::power::{parse_upf_file, run_powercheck, PowerCheckConfig, PowerStatus};
 use vf_apps::vip::{render_vip_sva, render_vip_vfc, VIP_CATALOG};
-use vf_dsl::{lower_contract_to_ir, parse_contract, ContractRole};
+use vf_dsl::{lower_contract_to_ir, ContractRole};
 use vf_engine::backtrace::{compute_cex_backtrace, format_agent_trace_table};
 use vf_engine::btor_engine::{run_btor, BtorConfig, BtorSolver};
 use vf_engine::cover::{run_cover, CoverConfig};
+use vf_engine::coverage::{run_mutation_analysis, MutationConfig};
 use vf_engine::deadend::{check_deadends, DeadEndConfig, DeadEndOutcome};
 use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
@@ -472,6 +473,28 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "run_mutate",
+            "description": "MCY-Class Formal Mutation Coverage: inject targeted RTL bugs across 7 operator categories (cmp, arith, bitwise, mux, const, ff, comb), filter equivalent mutants (EQ) via formal equivalence checking, cache results in a persistent JSON DB, and optionally run hybrid simulation testbenches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "contract_file": { "type": "string" },
+                    "contract_text": { "type": "string" },
+                    "top": { "type": "string" },
+                    "params": { "type": "array", "items": { "type": "string" } },
+                    "depth": { "type": "integer" },
+                    "max_mutants": { "type": "integer" },
+                    "check_equivalence": { "type": "boolean" },
+                    "categories": { "type": "array", "items": { "type": "string" } },
+                    "db_path": { "type": "string" },
+                    "reset_db": { "type": "boolean" },
+                    "sim_cmd": { "type": "string" }
+                },
+                "required": ["files"]
+            }
+        },
+        {
             "name": "get_vip_template",
             "description": "Turnkey Protocol Verification IP Library: list all 8 built-in bus/ISA VIP protocols (axi4_lite, axi4_full, axi4_stream, apb, ahb_lite, tilelink_ul, wishbone_b4, rvfi) or generate a ready-to-prove .vfc contract or portable SVA bind template.",
             "inputSchema": {
@@ -504,7 +527,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
         "verify_contract" => {
             let base = compile_from_args(args, "files")?;
             let contract_src = load_contract_source(args)?;
-            let contract = parse_contract(&contract_src)?;
+            let contract = vf_cameo::parse_spec_str(&contract_src, args.get("contract_file").and_then(|v| v.as_str()))?;
             let param_map = parse_param_map(args);
             let lowered = lower_contract_to_ir(&base, &contract, ContractRole::Provider, &param_map)?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(15) as usize;
@@ -893,7 +916,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let mut m = compile_from_args(args, "files")?;
             if args.get("contract_file").is_some() || args.get("contract_text").is_some() {
                 let src = load_contract_source(args)?;
-                let contract = parse_contract(&src)?;
+                let contract = vf_cameo::parse_spec_str(&src, args.get("contract_file").and_then(|v| v.as_str()))?;
                 let param_map = parse_param_map(args);
                 m = lower_contract_to_ir(&m, &contract, ContractRole::Provider, &param_map)?.module;
             }
@@ -910,6 +933,48 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                         .and_then(|v| v.as_f64())
                         .unwrap_or(50.0),
                     solver: "z3".into(),
+                },
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "run_mutate" => {
+            let mut m = compile_from_args(args, "files")?;
+            if args.get("contract_file").is_some() || args.get("contract_text").is_some() {
+                let src = load_contract_source(args)?;
+                let contract = vf_cameo::parse_spec_str(&src, args.get("contract_file").and_then(|v| v.as_str()))?;
+                let param_map = parse_param_map(args);
+                m = lower_contract_to_ir(&m, &contract, ContractRole::Provider, &param_map)?.module;
+            }
+            let report = run_mutation_analysis(
+                &m,
+                &MutationConfig {
+                    depth: args.get("depth").and_then(|v| v.as_u64()).unwrap_or(10) as usize,
+                    max_mutants: args
+                        .get("max_mutants")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(24) as usize,
+                    solver: args
+                        .get("solver")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("z3")
+                        .to_string(),
+                    check_equivalence: args
+                        .get("check_equivalence")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    categories: str_array(args, "categories"),
+                    db_path: args
+                        .get("db_path")
+                        .and_then(|v| v.as_str())
+                        .map(PathBuf::from),
+                    reset_db: args
+                        .get("reset_db")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    sim_cmd: args
+                        .get("sim_cmd")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
                 },
             )?;
             Ok(serde_json::to_value(report)?)

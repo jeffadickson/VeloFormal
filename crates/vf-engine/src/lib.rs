@@ -9,6 +9,7 @@ pub mod deadend;
 pub mod equiv;
 pub mod kind;
 pub mod live;
+pub mod native_pdr;
 pub mod pdr;
 pub mod portfolio;
 pub mod vacuity;

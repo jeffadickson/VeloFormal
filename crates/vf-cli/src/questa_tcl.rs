@@ -11,7 +11,7 @@ use vf_apps::regcheck::{
     parse_regmap_auto, run_regcheck, RegBusConfig, RegCheckStatus, RegProtocol,
 };
 use vf_apps::xcheck::{run_xcheck, XCheckConfig, XStatus};
-use vf_dsl::{lower_contract_to_ir, parse_contract, ContractRole};
+use vf_dsl::{lower_contract_to_ir, ContractRole};
 use vf_engine::deadend::{check_deadends, DeadEndConfig, DeadEndOutcome};
 use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
@@ -148,7 +148,7 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let depth = flag_usize(&toks, "-depth").unwrap_or(15);
                     let engine = flag_str(&toks, "-engine").unwrap_or("auto");
                     let c_src = fs::read_to_string(resolve(spec_p))?;
-                    let contract = parse_contract(&c_src)?;
+                    let contract = vf_cameo::parse_spec_str(&c_src, None)?;
                     let base = prepare(compile_raw(&files, &top)?);
                     let lowered = lower_contract_to_ir(&base, &contract, ContractRole::Provider, &HashMap::new())?;
                     report.module_name = lowered.module.name.clone();

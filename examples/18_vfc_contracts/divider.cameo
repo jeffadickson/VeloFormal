@@ -1,0 +1,34 @@
+// Cameo.Formal functional specification for `divider_rtl`
+// Demonstrates pure Cameo helper functions inlined directly into formal proof obligations.
+
+fn expected_quot(a, b) {
+    return a / b
+}
+
+fn expected_rem(a, b) {
+    return a % b
+}
+
+@contract(module = "divider_rtl", clock = "posedge clk", reset = "rst")
+fn DividerCorrectness() {
+    @require
+    let nonzero_den = !valid_in || den != 8'd0
+
+    @operation(when = "valid_in && den != 8'd0")
+    fn divide() {
+        @ensure(after = 1)
+        let sets_valid = valid_out == 1'b1
+
+        @ensure(after = 1)
+        let exact_quot = quot == expected_quot(at_trigger(num), at_trigger(den))
+
+        @ensure(after = 1)
+        let exact_rem = rem == expected_rem(at_trigger(num), at_trigger(den))
+
+        @ensure(after = 1)
+        let rem_lt_den = rem < at_trigger(den)
+    }
+
+    @cover
+    let reaches_valid_out = valid_out
+}

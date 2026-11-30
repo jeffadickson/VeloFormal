@@ -14,6 +14,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vf-apps = { path = "../vf-apps" }
+vf-cameo = { path = "../vf-cameo" }
 vf-dsl = { path = "../vf-dsl" }
 vf-engine = { path = "../vf-engine" }
 vf-ir = { path = "../vf-ir" }

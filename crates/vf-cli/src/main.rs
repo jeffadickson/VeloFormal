@@ -18,6 +18,7 @@ use vf_apps::compose::{parse_sub_arg, run_compose, ComposeConfig};
 use vf_apps::connectivity::{parse_connectivity_csv, run_connectivity, ConnStatus};
 use vf_apps::covercheck::{run_covercheck, CoverCheckConfig, CoverageStatus};
 use vf_apps::fault::{run_fault_analysis, FaultConfig, FaultModel, FaultStatus};
+use vf_apps::formal_cov::{run_formal_coverage, CovGoalStatus, FormalCovConfig};
 use vf_apps::power::{parse_upf_file, run_powercheck, PowerCheckConfig, PowerStatus};
 use vf_apps::regcheck::{
     parse_regmap_auto, run_regcheck, RegBusConfig, RegCheckStatus, RegProtocol,
@@ -28,7 +29,7 @@ use vf_apps::vplan::run_vplan_file;
 use vf_apps::xcheck::{run_xcheck, XCheckConfig, XStatus};
 use vf_dsl::{emit_sva, format_contract, lower_contract_to_ir, parse_contract, ContractRole};
 use vf_engine::backtrace::{compute_cex_backtrace, format_agent_trace_table};
-use vf_engine::bmc::{run_bmc, BmcConfig, BmcOutcome};
+use vf_engine::bmc::{run_bmc, run_fuzz_bmc, BmcConfig, BmcOutcome};
 use vf_engine::btor_engine::{run_btor, BtorConfig, BtorSolver};
 use vf_engine::cert::ProofCertificate;
 use vf_engine::cover::{run_cover, CoverConfig};
@@ -38,12 +39,14 @@ use vf_engine::coverage::{
 use vf_engine::deadend::{check_deadends, DeadEndConfig, DeadEndOutcome};
 use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
-use vf_engine::live::{run_live, LiveConfig, LiveOutcome};
+use vf_engine::live::{run_live, run_live_with_engine, LiveConfig, LiveOutcome};
+use vf_engine::native_pdr::{run_native_pdr, NativePdrConfig};
 use vf_engine::pdr::{run_pdr, PdrConfig};
 use vf_engine::portfolio::{parse_case_split, run_case_split, run_portfolio, PortfolioConfig};
 use vf_engine::vacuity::{check_vacuity, VacuityConfig, VacuityStatus};
 use vf_ir::passes::{
-    apply_cutpoint, async2sync, blackbox_instance, clk2fflogic, coi_prune, has_multiple_clocks,
+    abstract_counter, abstract_memory, apply_cutpoint, async2sync, blackbox_instance, clk2fflogic,
+    coi_prune, has_multiple_clocks,
 };
 use vf_ir::Module;
 use vf_slang::{compile_to_ir, CompileOptions};
@@ -89,6 +92,14 @@ struct SourceArgs {
     /// Do not automatically define `-DFORMAL` (useful when running `.vfc` contracts on RTL that also contains legacy `ifdef FORMAL blocks)
     #[arg(long)]
     no_formal: bool,
+
+    /// Memory name(s) (or `*` for all) to abstract via sound 2-slot symbolic forwarding
+    #[arg(long = "abstract-mem")]
+    abstract_mems: Vec<String>,
+
+    /// Wide timer/counter FF name(s) to abstract to unconstrained symbolic next-state
+    #[arg(long = "abstract-counter")]
+    abstract_counters: Vec<String>,
 }
 
 impl SourceArgs {
@@ -115,13 +126,21 @@ impl SourceArgs {
         if m.ffs.iter().any(|f| f.async_reset.is_some()) {
             async2sync(&mut m);
         }
+        if !self.abstract_mems.is_empty() {
+            let n = abstract_memory(&mut m, &self.abstract_mems);
+            eprintln!("abstracted {n} memory array(s) via 2-slot symbolic forwarding");
+        }
+        if !self.abstract_counters.is_empty() {
+            let n = abstract_counter(&mut m, &self.abstract_counters);
+            eprintln!("abstracted {n} counter register(s)");
+        }
         Ok(m)
     }
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run Bounded Model Checking (BMC) on Verilog/SystemVerilog assertions
+    /// Run Bounded Model Checking (BMC) on Verilog/SystemVerilog assertions (with optional hybrid fuzzing)
     Bmc {
         #[command(flatten)]
         src: SourceArgs,
@@ -134,6 +153,9 @@ enum Commands {
         /// Append N extra cycles after a failing assertion in VCD trace
         #[arg(long, default_value_t = 0)]
         append: usize,
+        /// Optional concrete random-simulation prefix (cycles) for deep bug hunting before BMC
+        #[arg(long, default_value_t = 0)]
+        fuzz_cycles: usize,
         /// SMT solver executable (z3, bitwuzla, cvc5)
         #[arg(long, default_value = "z3")]
         solver: String,
@@ -154,7 +176,7 @@ enum Commands {
         /// Maximum induction depth k (for k-induction)
         #[arg(long, default_value_t = 20)]
         depth: usize,
-        /// Proof engine: auto, portfolio (parallel k-ind + PDR race), kind, or pdr
+        /// Proof engine: auto, portfolio (parallel k-ind + PDR race), kind, pdr, or native-pdr (pure-Rust IC3/PDR)
         #[arg(long, default_value = "auto")]
         engine: String,
         /// Apply Cone-of-Influence (COI) pruning before proving
@@ -172,6 +194,9 @@ enum Commands {
         /// Optional incremental COI proof cache directory (e.g. `.vf-cache`)
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Optional output path to emit a checkable proof certificate (embeds AIGER + inductive invariant witness with native-pdr)
+        #[arg(long)]
+        emit_cert: Option<PathBuf>,
         /// SMT solver executable (z3, bitwuzla, cvc5)
         #[arg(long, default_value = "z3")]
         solver: String,
@@ -185,13 +210,21 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         reset_cycles: usize,
     },
-    /// Check liveness & fairness properties (`s_eventually`) via bounded lasso detection
+    /// Independently verify a proof certificate (MAC integrity + 3-obligation AIGER inductive invariant witness)
+    VerifyCert {
+        /// Path to proof certificate JSON file
+        cert: PathBuf,
+    },
+    /// Check liveness & fairness properties (`s_eventually`): bounded (`bmc`) or unbounded (`l2s`, `klive`, `auto`)
     Live {
         #[command(flatten)]
         src: SourceArgs,
-        /// Maximum lasso length (cycles)
+        /// Maximum lasso length / k-liveness bound (cycles)
         #[arg(long, default_value_t = 20)]
         depth: usize,
+        /// Liveness engine: bmc, l2s (unbounded liveness-to-safety), klive (k-liveness), or auto
+        #[arg(long, default_value = "bmc")]
+        engine: String,
         /// SMT solver executable
         #[arg(long, default_value = "z3")]
         solver: String,
@@ -599,7 +632,8 @@ enum Commands {
         #[arg(long, default_value = "z3")]
         solver: String,
     },
-    /// Formal Mutation Testing: inject targeted RTL bugs and measure formal specification completeness (%)
+    /// MCY-Class Formal Mutation Testing: inject targeted RTL bugs, filter equivalent mutants (EQ),
+    /// cache results in a persistent DB, and optionally run hybrid simulation testbenches
     Mutate {
         #[command(flatten)]
         src: SourceArgs,
@@ -612,6 +646,50 @@ enum Commands {
         /// Maximum number of mutants to inject
         #[arg(long, default_value_t = 24)]
         max_mutants: usize,
+        /// SMT solver executable
+        #[arg(long, default_value = "z3")]
+        solver: String,
+        /// Disable formal equivalence filtering (`EQ` check) on surviving mutants
+        #[arg(long, default_value_t = false)]
+        no_equiv: bool,
+        /// Comma-separated mutation categories to enable (cmp,arith,bitwise,mux,const,ff,comb)
+        #[arg(long)]
+        categories: Option<String>,
+        /// Persistent JSON mutant database path for incremental caching and resume
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Ignore existing cached entries in `--db` and re-evaluate all mutants
+        #[arg(long, default_value_t = false)]
+        reset_db: bool,
+        /// Optional shell command for hybrid simulation/testbench evaluation (non-zero exit = killed)
+        #[arg(long)]
+        sim_cmd: Option<String>,
+        /// Optional minimum mutation kill score (%) required for exit code 0 (CI gating)
+        #[arg(long)]
+        min_score: Option<f64>,
+        /// Write Interactive HTML Sign-Off Dashboard
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Output format: text, json, junit, or sarif
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Structural RTL Formal Coverage App (branch, toggle, and FSM reachability + dead-code proofs)
+    FormalCov {
+        #[command(flatten)]
+        src: SourceArgs,
+        /// Optional `.vfc` contract file whose assumptions constrain coverage reachability
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Comma-separated coverage kinds: branch, toggle, fsm (default: all)
+        #[arg(long)]
+        kinds: Option<String>,
+        /// Maximum cover depth (cycles)
+        #[arg(long, default_value_t = 12)]
+        depth: usize,
+        /// Maximum number of coverage goals to evaluate
+        #[arg(long, default_value_t = 64)]
+        max_goals: usize,
         /// SMT solver executable
         #[arg(long, default_value = "z3")]
         solver: String,
@@ -633,6 +711,14 @@ enum Commands {
         #[arg(long)]
         top: Option<String>,
         /// Output `.sv` file path (prints to stdout if omitted)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Convert a `.vfc` contract into canonical Cameo.Formal (`.cameo`) syntax
+    MigrateVfc {
+        /// Path to input `.vfc` contract file
+        spec: PathBuf,
+        /// Output `.cameo` file path (prints to stdout if omitted)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
@@ -885,6 +971,7 @@ fn run() -> Result<ExitCode> {
             depth,
             skip,
             append,
+            fuzz_cycles,
             solver,
             vcd: vcd_path,
             reset,
@@ -894,15 +981,17 @@ fn run() -> Result<ExitCode> {
             if let Some(ref rs) = reset {
                 apply_initial_reset_assumption(&mut module, rs, reset_cycles)?;
             }
-            let outcome = run_bmc(
-                &module,
-                &BmcConfig {
-                    depth,
-                    solver,
-                    skip,
-                    append,
-                },
-            )?;
+            let bmc_cfg = BmcConfig {
+                depth,
+                solver,
+                skip,
+                append,
+            };
+            let outcome = if fuzz_cycles > 0 {
+                run_fuzz_bmc(&module, &bmc_cfg, fuzz_cycles)?
+            } else {
+                run_bmc(&module, &bmc_cfg)?
+            };
             match outcome {
                 BmcOutcome::Pass { depth } => {
                     println!("PASS (BMC depth {depth}) — no assertion failed within {depth} cycles");
@@ -941,6 +1030,7 @@ fn run() -> Result<ExitCode> {
             blackbox,
             cutpoints,
             cache_dir,
+            emit_cert,
             solver,
             vcd: vcd_path,
             reset,
@@ -964,6 +1054,7 @@ fn run() -> Result<ExitCode> {
             }
 
             let mut winner_note: Option<String> = None;
+            let mut witness_clauses: Option<Vec<Vec<i32>>> = None;
             let outcome = if let Some(cs) = &case_split {
                 let spec = parse_case_split(cs)?;
                 let pr = run_case_split(
@@ -978,6 +1069,16 @@ fn run() -> Result<ExitCode> {
                 )?;
                 winner_note = Some(pr.winner);
                 pr.outcome
+            } else if engine == "native-pdr" || engine == "native_pdr" {
+                let (out, inv) = run_native_pdr(
+                    &module,
+                    &NativePdrConfig {
+                        max_frames: depth.max(16),
+                    },
+                )?;
+                winner_note = Some("native-pdr".into());
+                witness_clauses = inv;
+                out
             } else if engine == "portfolio" || cache_dir.is_some() {
                 let pr = run_portfolio(
                     &module,
@@ -1046,12 +1147,36 @@ fn run() -> Result<ExitCode> {
             };
             match outcome {
                 ProveOutcome::Proved { k } => {
-                    if let Some(w) = winner_note {
+                    if let Some(w) = winner_note.as_deref() {
                         println!("PROVED (unbounded, winner={w})");
                     } else if engine == "pdr" || k == 0 {
                         println!("PROVED (unbounded)");
                     } else {
                         println!("PROVED (unbounded, k-induction k={k})");
+                    }
+                    if let Some(cert_path) = emit_cert {
+                        let eng = winner_note.unwrap_or_else(|| engine.clone());
+                        let cert = if let Some(clauses) = witness_clauses {
+                            let aig_bytes = aiger::bitblast_to_aig(&module)?.to_binary_aig();
+                            ProofCertificate::create_with_witness(
+                                module.name.clone(),
+                                &module,
+                                "",
+                                eng,
+                                &aig_bytes,
+                                clauses,
+                            )
+                        } else {
+                            ProofCertificate::create(
+                                module.name.clone(),
+                                &module,
+                                "",
+                                "PROVED",
+                                eng,
+                            )
+                        };
+                        cert.save(&cert_path)?;
+                        println!("Proof certificate written to {}", cert_path.display());
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1061,11 +1186,13 @@ fn run() -> Result<ExitCode> {
                     trace,
                 } => {
                     println!("FAIL — assertion `{property}` violated at cycle {step}");
-                    let bt = compute_cex_backtrace(&module, Some(&property), &trace);
-                    print!("{}", bt.format_text());
-                    if let Some(path) = vcd_path {
-                        fs::write(&path, vcd::write_vcd(&module, &trace))?;
-                        println!("Counterexample VCD written to {}", path.display());
+                    if !trace.is_empty() {
+                        let bt = compute_cex_backtrace(&module, Some(&property), &trace);
+                        print!("{}", bt.format_text());
+                        if let Some(path) = vcd_path {
+                            fs::write(&path, vcd::write_vcd(&module, &trace))?;
+                            println!("Counterexample VCD written to {}", path.display());
+                        }
                     }
                     Ok(ExitCode::from(1))
                 }
@@ -1079,14 +1206,41 @@ fn run() -> Result<ExitCode> {
                 }
             }
         }
+        Commands::VerifyCert { cert: cert_path } => {
+            let cert = ProofCertificate::load_and_verify(&cert_path, None)?;
+            println!(
+                "MAC OK — contract=`{}` module=`{}` engine=`{}` verdict=`{}`",
+                cert.contract_name, cert.module_name, cert.engine, cert.verdict
+            );
+            if cert.aiger_hex.is_some() && cert.invariant_clauses.is_some() {
+                if cert.verify_witness()? {
+                    println!(
+                        "WITNESS VERIFIED — all 3 inductive obligations (I => Inv, Inv & T => Inv', Inv => !Bad) hold ({} invariant clauses)",
+                        cert.invariant_clauses.as_ref().map(|c| c.len()).unwrap_or(0)
+                    );
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    eprintln!("WITNESS INVALID — inductive invariant failed independent verification!");
+                    Ok(ExitCode::from(1))
+                }
+            } else {
+                println!("NOTE — certificate has no embedded AIGER witness (MAC-only attestation)");
+                Ok(ExitCode::SUCCESS)
+            }
+        }
         Commands::Live {
             src,
             depth,
+            engine,
             solver,
             vcd: vcd_path,
         } => {
             let module = src.compile_and_prepare()?;
-            match run_live(&module, &LiveConfig { depth, solver })? {
+            match run_live_with_engine(&module, &LiveConfig { depth, solver }, &engine)? {
+                LiveOutcome::Proved { engine, k } => {
+                    println!("PROVED (unbounded liveness via {engine}, k={k})");
+                    Ok(ExitCode::SUCCESS)
+                }
                 LiveOutcome::Pass { depth } => {
                     println!("PASS (live depth {depth}) — no fair starving lasso found");
                     Ok(ExitCode::SUCCESS)
@@ -1991,7 +2145,7 @@ fn run() -> Result<ExitCode> {
             verify_cert,
         } => {
             let spec_text = fs::read_to_string(&spec)?;
-            let contract = parse_contract(&spec_text)?;
+            let contract = vf_cameo::parse_spec_file(&spec)?;
             if let Some(cp) = &verify_cert {
                 let cert = ProofCertificate::load_and_verify(cp, Some(&spec_text))?;
                 if format == "text" {
@@ -2227,6 +2381,15 @@ fn run() -> Result<ExitCode> {
                         solver: solver.clone(),
                     },
                 )? {
+                    LiveOutcome::Proved { engine, k } => rep.items.push(ReportItem {
+                        name: format!("{}_liveness", contract.name),
+                        category: "contract:live".into(),
+                        status: "PASS".into(),
+                        engine,
+                        detail: format!("unbounded liveness PROVED (k={k})"),
+                        source: None,
+                        trace: None,
+                    }),
                     LiveOutcome::Pass { depth } => rep.items.push(ReportItem {
                         name: format!("{}_liveness", contract.name),
                         category: "contract:live".into(),
@@ -2460,13 +2623,18 @@ fn run() -> Result<ExitCode> {
             depth,
             max_mutants,
             solver,
+            no_equiv,
+            categories,
+            db,
+            reset_db,
+            sim_cmd,
+            min_score,
             report: report_html,
             format,
         } => {
             let mut module = src.compile_and_prepare()?;
             if let Some(spec_path) = spec {
-                let text = fs::read_to_string(&spec_path)?;
-                let contract = parse_contract(&text)?;
+                let contract = vf_cameo::parse_spec_file(&spec_path)?;
                 let mut param_map = HashMap::new();
                 for p in &src.params {
                     if let Some((k, v)) = p.split_once('=') {
@@ -2477,18 +2645,36 @@ fn run() -> Result<ExitCode> {
                 }
                 module = lower_contract_to_ir(&module, &contract, ContractRole::Provider, &param_map)?.module;
             }
+            let cat_list: Vec<String> = categories
+                .as_deref()
+                .map(|s| {
+                    s.split(',')
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mrep = run_mutation_analysis(
                 &module,
                 &MutationConfig {
                     depth,
                     max_mutants,
                     solver,
+                    check_equivalence: !no_equiv,
+                    categories: cat_list,
+                    db_path: db,
+                    reset_db,
+                    sim_cmd,
                 },
             )?;
             let mut rep = SignOffReport::new(
                 format!(
-                    "Formal Mutation Coverage: {}/{} killed ({:.1}%)",
-                    mrep.killed, mrep.total, mrep.score_percent
+                    "Formal Mutation Coverage: {}/{} effective killed ({:.1}%, {} EQ, {} cached)",
+                    mrep.killed,
+                    mrep.effective_total,
+                    mrep.score_percent,
+                    mrep.equivalent,
+                    mrep.cached_hits
                 ),
                 module.name.clone(),
             );
@@ -2496,24 +2682,132 @@ fn run() -> Result<ExitCode> {
                 let status = match m.status {
                     MutantStatus::Killed => "PASS",
                     MutantStatus::Survived => "WARN",
+                    MutantStatus::Equivalent | MutantStatus::NoChange => "INFO",
                 };
                 rep.items.push(ReportItem {
-                    name: format!("mutant_{}", m.id),
-                    category: "mutation".into(),
+                    name: format!("mutant_{} [{}]", m.id, m.tag),
+                    category: format!("mutation/{}", m.category),
                     status: status.into(),
-                    engine: "mutate".into(),
-                    detail: format!("{} — {}", m.description, m.detail),
-                    source: None,
+                    engine: m
+                        .killed_by
+                        .clone()
+                        .unwrap_or_else(|| "mutate".to_string()),
+                    detail: format!("[{}] {} — {}", m.target, m.description, m.detail),
+                    source: m.source.clone().or_else(|| Some(m.target.clone())),
                     trace: None,
                 });
             }
-            if format == "text" {
-                println!(
-                    "Formal Mutation Score: {}/{} killed ({:.1}%)",
-                    mrep.killed, mrep.total, mrep.score_percent
-                );
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&mrep)?);
+                if let Some(path) = report_html.as_deref() {
+                    emit_signoff_report(&rep, "text", Some(path))?;
+                }
+            } else {
+                if format == "text" {
+                    println!(
+                        "Formal Mutation Score: {}/{} effective killed ({:.1}%) [formal={}, sim={}, survived={}, EQ={}, nochange={}, cached={}]",
+                        mrep.killed,
+                        mrep.effective_total,
+                        mrep.score_percent,
+                        mrep.killed_formal,
+                        mrep.killed_sim,
+                        mrep.survived,
+                        mrep.equivalent,
+                        mrep.nochange,
+                        mrep.cached_hits
+                    );
+                }
+                emit_signoff_report(&rep, &format, report_html.as_deref())?;
             }
-            emit_signoff_report(&rep, &format, report_html.as_deref())?;
+            if let Some(min_pct) = min_score {
+                if mrep.effective_total > 0 && mrep.score_percent < min_pct {
+                    eprintln!(
+                        "Mutation score {:.1}% is below --min-score {:.1}%",
+                        mrep.score_percent, min_pct
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::FormalCov {
+            src,
+            spec,
+            kinds,
+            depth,
+            max_goals,
+            solver,
+            report: report_html,
+            format,
+        } => {
+            let mut module = src.compile_and_prepare()?;
+            if let Some(spec_path) = spec {
+                let contract = vf_cameo::parse_spec_file(&spec_path)?;
+                let mut param_map = HashMap::new();
+                for p in &src.params {
+                    if let Some((k, v)) = p.split_once('=') {
+                        if let Ok(iv) = v.trim().parse::<i64>() {
+                            param_map.insert(k.trim().to_string(), iv);
+                        }
+                    }
+                }
+                module = lower_contract_to_ir(&module, &contract, ContractRole::Provider, &param_map)?.module;
+            }
+            let kind_list: Vec<String> = kinds
+                .as_deref()
+                .map(|s| {
+                    s.split(',')
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cov = run_formal_coverage(
+                &module,
+                &FormalCovConfig {
+                    depth,
+                    solver,
+                    kinds: kind_list,
+                    max_goals,
+                },
+            )?;
+            let mut rep = SignOffReport::new(
+                format!(
+                    "Structural Formal Coverage: {}/{} reachable ({:.1}%, {} dead/unreachable)",
+                    cov.reachable, cov.total, cov.coverage_pct, cov.unreachable
+                ),
+                module.name.clone(),
+            );
+            for item in &cov.items {
+                let status = match item.status {
+                    CovGoalStatus::Reachable { .. } => "PASS",
+                    CovGoalStatus::Unreachable => "WARN",
+                    CovGoalStatus::Unknown => "UNKNOWN",
+                };
+                rep.items.push(ReportItem {
+                    name: item.name.clone(),
+                    category: format!("formal_cov/{}", item.kind),
+                    status: status.into(),
+                    engine: "formal-cov".into(),
+                    detail: format!("{} — {}", item.description, item.detail),
+                    source: item.source.clone().or_else(|| Some(item.target.clone())),
+                    trace: None,
+                });
+            }
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&cov)?);
+                if let Some(path) = report_html.as_deref() {
+                    emit_signoff_report(&rep, "text", Some(path))?;
+                }
+            } else {
+                if format == "text" {
+                    println!(
+                        "Structural Formal Coverage: {}/{} reachable ({:.1}%) [unreachable={}, unknown={}]",
+                        cov.reachable, cov.total, cov.coverage_pct, cov.unreachable, cov.unknown
+                    );
+                }
+                emit_signoff_report(&rep, &format, report_html.as_deref())?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::EmitSva {
@@ -2522,8 +2816,7 @@ fn run() -> Result<ExitCode> {
             top,
             output,
         } => {
-            let text = fs::read_to_string(&spec)?;
-            let contract = parse_contract(&text)?;
+            let contract = vf_cameo::parse_spec_file(&spec)?;
             let rtl_ir = if !rtl.is_empty() {
                 let mut opts = CompileOptions::for_files(rtl);
                 opts.top = top;
@@ -2537,6 +2830,18 @@ fn run() -> Result<ExitCode> {
                 println!("Wrote IEEE 1800 SVA bind module to {}", out_path.display());
             } else {
                 print!("{sv}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::MigrateVfc { spec, output } => {
+            let text = fs::read_to_string(&spec)?;
+            let contract = parse_contract(&text)?;
+            let cameo = vf_cameo::emit_cameo(&contract);
+            if let Some(out_path) = output {
+                fs::write(&out_path, &cameo)?;
+                println!("Wrote Cameo.Formal contract to {}", out_path.display());
+            } else {
+                print!("{cameo}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2729,8 +3034,7 @@ fn run() -> Result<ExitCode> {
         } => {
             let mut module = src.compile_and_prepare()?;
             if let Some(spec_path) = spec {
-                let text = fs::read_to_string(&spec_path)?;
-                let contract = parse_contract(&text)?;
+                let contract = vf_cameo::parse_spec_file(&spec_path)?;
                 let mut param_map: HashMap<String, i64> = HashMap::new();
                 for p in &src.params {
                     if let Some((k, v)) = p.split_once('=') {

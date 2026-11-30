@@ -425,6 +425,7 @@ pub struct TrustAuditReport {
     pub vacuous_properties: Vec<String>,
     pub mutation_total: usize,
     pub mutation_killed: usize,
+    pub mutation_equivalent: usize,
     pub mutation_score_pct: f64,
     pub surviving_mutants: Vec<String>,
     pub issues: Vec<String>,
@@ -554,35 +555,50 @@ pub fn run_trust_audit(m: &Module, cfg: &TrustAuditConfig) -> Result<TrustAuditR
     let non_vacuous = vacuous_properties.is_empty();
 
     // Gate 4: Formal Mutation Testing (only meaningful when proof passes & no dead-end).
-    let (mutation_total, mutation_killed, mutation_score_pct, surviving_mutants, mutation_ok) =
-        if proof_ok && deadend_ok && cfg.max_mutants > 0 {
-            let mrep = run_mutation_analysis(
-                m,
-                &MutationConfig {
-                    depth: cfg.depth.min(10),
-                    max_mutants: cfg.max_mutants,
-                    solver: cfg.solver.clone(),
-                },
-            )?;
-            let survivors: Vec<String> = mrep
-                .mutants
-                .iter()
-                .filter(|x| x.status == MutantStatus::Survived)
-                .map(|x| x.description.clone())
-                .collect();
-            let ok = mrep.total == 0 || mrep.score_percent >= cfg.min_mutation_score;
-            if !ok {
-                issues.push(format!(
-                    "weak specification: mutation score {:.1}% is below minimum {:.1}% ({} surviving mutants)",
-                    mrep.score_percent,
-                    cfg.min_mutation_score,
-                    survivors.len()
-                ));
-            }
-            (mrep.total, mrep.killed, mrep.score_percent, survivors, ok)
-        } else {
-            (0, 0, 0.0, Vec::new(), !proof_ok)
-        };
+    let (
+        mutation_total,
+        mutation_killed,
+        mutation_equivalent,
+        mutation_score_pct,
+        surviving_mutants,
+        mutation_ok,
+    ) = if proof_ok && deadend_ok && cfg.max_mutants > 0 {
+        let mrep = run_mutation_analysis(
+            m,
+            &MutationConfig {
+                depth: cfg.depth.min(10),
+                max_mutants: cfg.max_mutants,
+                solver: cfg.solver.clone(),
+                ..Default::default()
+            },
+        )?;
+        let survivors: Vec<String> = mrep
+            .mutants
+            .iter()
+            .filter(|x| x.status == MutantStatus::Survived)
+            .map(|x| format!("[{}] {}: {}", x.category, x.target, x.description))
+            .collect();
+        let ok = mrep.effective_total == 0 || mrep.score_percent >= cfg.min_mutation_score;
+        if !ok {
+            issues.push(format!(
+                "weak specification: mutation score {:.1}% is below minimum {:.1}% ({} surviving mutants, {} equivalent filtered)",
+                mrep.score_percent,
+                cfg.min_mutation_score,
+                survivors.len(),
+                mrep.equivalent
+            ));
+        }
+        (
+            mrep.effective_total,
+            mrep.killed,
+            mrep.equivalent,
+            mrep.score_percent,
+            survivors,
+            ok,
+        )
+    } else {
+        (0, 0, 0, 0.0, Vec::new(), !proof_ok)
+    };
 
     let trustworthy =
         assert_count > 0 && proof_ok && deadend_ok && non_vacuous && mutation_ok;
@@ -597,6 +613,7 @@ pub fn run_trust_audit(m: &Module, cfg: &TrustAuditConfig) -> Result<TrustAuditR
         vacuous_properties,
         mutation_total,
         mutation_killed,
+        mutation_equivalent,
         mutation_score_pct,
         surviving_mutants,
         issues,

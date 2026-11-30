@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use vf_dsl::{lower_contract_to_ir, lower_contract_to_ir_for_instance, parse_contract, ContractRole};
+use vf_dsl::{lower_contract_to_ir, lower_contract_to_ir_for_instance, ContractRole};
 use vf_engine::kind::ProveOutcome;
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
 use vf_ir::passes::{async2sync, blackbox_instance, clk2fflogic, has_multiple_clocks};
@@ -148,8 +148,11 @@ pub fn run_compose(cfg: &ComposeConfig) -> Result<ComposeResult> {
     for sub in &cfg.submodules {
         let spec_text = fs::read_to_string(&sub.spec_file)
             .with_context(|| format!("failed to read submodule spec {}", sub.spec_file.display()))?;
-        let contract = parse_contract(&spec_text)
-            .with_context(|| format!("failed to parse submodule spec {}", sub.spec_file.display()))?;
+        let contract =
+            vf_cameo::parse_spec_str(&spec_text, Some(&sub.spec_file.to_string_lossy()))
+                .with_context(|| {
+                    format!("failed to parse submodule spec {}", sub.spec_file.display())
+                })?;
 
         let mut opts = CompileOptions::for_files(sub.rtl_files.clone());
         opts.top = sub
@@ -195,8 +198,9 @@ pub fn run_compose(cfg: &ComposeConfig) -> Result<ComposeResult> {
     // Phase 2: Compile top-level SoC, blackbox verified submodules, bind Caller contracts + top Provider contract.
     let top_spec_text = fs::read_to_string(&cfg.top_spec_file)
         .with_context(|| format!("failed to read top spec {}", cfg.top_spec_file.display()))?;
-    let top_contract = parse_contract(&top_spec_text)
-        .with_context(|| format!("failed to parse top spec {}", cfg.top_spec_file.display()))?;
+    let top_contract =
+        vf_cameo::parse_spec_str(&top_spec_text, Some(&cfg.top_spec_file.to_string_lossy()))
+            .with_context(|| format!("failed to parse top spec {}", cfg.top_spec_file.display()))?;
 
     let mut top_opts = CompileOptions::for_files(cfg.top_rtl_files.clone());
     top_opts.top = cfg

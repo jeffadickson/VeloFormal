@@ -724,6 +724,7 @@ public:
                 auto& es = stmt.as<ExpressionStatement>();
                 if (auto* ae = es.expr.as_if<AssignmentExpression>()) {
                     jw.writeProperty("kind"); jw.writeValue(std::string_view(ae->isNonBlocking() ? "nba" : "assign"));
+                    jw.writeProperty("loc"); jw.writeValue(formatLoc(es.sourceRange));
                     jw.writeProperty("lhs"); emitExpr(ae->left());
                     auto* prevLhs = curAssignLhs;
                     curAssignLhs = &ae->left();

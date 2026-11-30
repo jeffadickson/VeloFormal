@@ -507,3 +507,155 @@ pub fn apply_cutpoint(m: &mut Module, signal_name: &str) -> bool {
     true
 }
 
+/// Apply multiple signal cutpoints at once, returning how many matched.
+pub fn insert_cutpoints(m: &mut Module, signal_names: &[String]) -> usize {
+    signal_names
+        .iter()
+        .filter(|name| apply_cutpoint(m, name))
+        .count()
+}
+
+/// Sound 2-slot symbolic memory abstraction (JasperGold/Questa Memory Abstraction):
+/// replaces each matching `Memory` array (or all memories when `mem_names` contains `"*"`)
+/// with a single arbitrary fixed address `$abs_addr_<mem>` (`AnyConst`), a 1-bit valid flag,
+/// a tracked data register, and an unconstrained `AnySeq` fallback for all other addresses.
+/// Any safety proof on the abstracted module is guaranteed sound for the concrete memory of any depth.
+pub fn abstract_memory(m: &mut Module, mem_names: &[String]) -> usize {
+    if mem_names.is_empty() || m.memories.is_empty() {
+        return 0;
+    }
+    let wildcard = mem_names.iter().any(|n| n == "*");
+    let targets: Vec<_> = m
+        .memories
+        .iter()
+        .filter(|mem| wildcard || mem_names.iter().any(|n| n == &mem.name))
+        .cloned()
+        .collect();
+
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let mut abstracted_ids = HashSet::new();
+    for mem in &targets {
+        abstracted_ids.insert(mem.id);
+        let addr_sig = m.add_signal(
+            format!("$abs_addr_{}", mem.name),
+            mem.addr_width,
+            false,
+            SignalKind::AnyConst,
+        );
+        let valid_sig = m.add_signal(
+            format!("$abs_valid_{}", mem.name),
+            1,
+            false,
+            SignalKind::Reg,
+        );
+        m.signal_mut(valid_sig).init = Some(ConstBits::zero(1));
+        let data_sig = m.add_signal(
+            format!("$abs_data_{}", mem.name),
+            mem.data_width,
+            false,
+            SignalKind::Reg,
+        );
+        m.signal_mut(data_sig).init = Some(ConstBits::zero(mem.data_width));
+        let other_sig = m.add_signal(
+            format!("$abs_other_{}", mem.name),
+            mem.data_width,
+            false,
+            SignalKind::AnySeq,
+        );
+
+        let e_addr = m.sig_expr(addr_sig);
+        let e_valid = m.sig_expr(valid_sig);
+        let e_data = m.sig_expr(data_sig);
+        let e_other = m.sig_expr(other_sig);
+        let one = m.c_bool(true);
+
+        // Fold all MemWrites targeting `mem.id` into FF updates for `$abs_valid` and `$abs_data`.
+        let writes: Vec<_> = m
+            .mem_writes
+            .iter()
+            .filter(|mw| mw.mem == mem.id)
+            .cloned()
+            .collect();
+        let mut next_valid = e_valid;
+        let mut next_data = e_data;
+        let mut write_clk = None;
+        for mw in &writes {
+            if write_clk.is_none() {
+                write_clk = mw.clock;
+            }
+            let addr_eq = m.eq(mw.addr, e_addr, false);
+            let hit = m.logic_and(mw.enable, addr_eq);
+            next_valid = m.mux(hit, one, next_valid);
+            next_data = m.mux(hit, mw.data, next_data);
+        }
+
+        m.ffs.push(Ff {
+            signal: valid_sig,
+            next: next_valid,
+            init: Some(ConstBits::zero(1)),
+            clock: write_clk,
+            async_reset: None,
+        });
+        m.ffs.push(Ff {
+            signal: data_sig,
+            next: next_data,
+            init: Some(ConstBits::zero(mem.data_width)),
+            clock: write_clk,
+            async_reset: None,
+        });
+
+        // Rewrite all `ExprKind::MemRead { mem: mem.id, addr }` nodes in-place.
+        for idx in 0..m.exprs.len() {
+            let read_addr = match m.exprs[idx].kind {
+                ExprKind::MemRead {
+                    mem: mid,
+                    addr,
+                } if mid == mem.id => Some(addr),
+                _ => None,
+            };
+            if let Some(r_addr) = read_addr {
+                let addr_eq = m.eq(r_addr, e_addr, false);
+                let hit = m.logic_and(addr_eq, e_valid);
+                m.exprs[idx].kind = ExprKind::Mux {
+                    cond: hit,
+                    then_val: e_data,
+                    else_val: e_other,
+                };
+            }
+        }
+    }
+
+    m.mem_writes.retain(|mw| !abstracted_ids.contains(&mw.mem));
+    targets.len()
+}
+
+/// Sound counter abstraction: replaces wide timer/prescaler flip-flops with unconstrained
+/// symbolic next-state values so protocol proofs do not unroll long timer epochs.
+pub fn abstract_counter(m: &mut Module, counter_names: &[String]) -> usize {
+    let mut count = 0usize;
+    for name in counter_names {
+        let Some(sid) = m.find_signal(name) else {
+            continue;
+        };
+        let w = m.signal(sid).width;
+        let signed = m.signal(sid).signed;
+        let free_sig = m.add_signal(format!("$abs_cnt_{name}"), w, signed, SignalKind::AnySeq);
+        let free_expr = m.sig_expr(free_sig);
+        let mut updated = false;
+        for ff in &mut m.ffs {
+            if ff.signal == sid {
+                ff.next = free_expr;
+                updated = true;
+            }
+        }
+        if updated {
+            count += 1;
+        }
+    }
+    count
+}
+
+

@@ -143,8 +143,15 @@ impl Lowerer {
         // 2. Lower continuous assignments (`assign`, net initializers, flattened port bindings).
         let empty_env = HashMap::new();
         for ca in &design.assigns {
+            let prev_src = self.module.set_current_source(Some(&ca.loc));
             let rhs = self.lower_expr(&ca.rhs, &empty_env)?;
+            if let Expr::Ref { name, .. } = &ca.lhs {
+                if let Some(&sid) = self.module.signal_by_name.get(name) {
+                    self.module.set_signal_source(sid, &ca.loc);
+                }
+            }
             self.lower_comb_lhs(&ca.lhs, rhs)?;
+            self.module.restore_current_source(prev_src);
         }
 
         // 3. Lower procedural blocks (`initial`, `always_comb`, `always_latch`, `always_ff`, `always`).
@@ -380,141 +387,71 @@ impl Lowerer {
                 }
                 Ok(())
             }
-            Expr::FieldSelect {
-                value,
-                bit_offset,
-                width,
-                ..
-            } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let lo = *bit_offset as u32;
-                        let hi = lo + *width - 1;
-                        self.record_comb_driver_bits(sig, hi, lo, "overlapping field assignments");
-                        let base = self
-                            .comb_drivers
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.c_u64(self.module.signal(sig).width, 0));
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        self.comb_drivers.insert(sig, updated);
-                        return Ok(());
-                    }
+            Expr::FieldSelect { .. } | Expr::BitSelect { .. } | Expr::RangeSelect { .. } => {
+                if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
+                    self.record_comb_driver_bits(sig, hi, lo, "overlapping continuous slice/field assignments");
+                    let base = self
+                        .comb_drivers
+                        .get(&sig)
+                        .copied()
+                        .unwrap_or_else(|| self.module.c_u64(self.module.signal(sig).width, 0));
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    self.comb_drivers.insert(sig, updated);
+                    return Ok(());
                 }
-                bail!("unsupported packed struct field LHS in continuous assignment")
-            }
-            Expr::BitSelect {
-                width,
-                value,
-                selector,
-                range_left,
-                range_right,
-                ..
-            } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        if let Some(idx) =
-                            self.try_eval_const(selector, 32, true).and_then(|c| c.to_u64())
-                        {
-                            let elem_idx =
-                                self.normalize_bit_index(idx as i64, *range_left, *range_right);
-                            let elem_w = (*width).max(1);
-                            let lo = elem_idx * elem_w;
-                            let hi = lo + elem_w - 1;
-                            self.record_comb_driver_bits(sig, hi, lo, "overlapping bit assignments");
-                            let base = self
-                                .comb_drivers
-                                .get(&sig)
-                                .copied()
-                                .unwrap_or_else(|| {
-                                    self.module.c_u64(self.module.signal(sig).width, 0)
-                                });
-                            let updated = self.module.update_slice(base, hi, lo, rhs);
-                            self.comb_drivers.insert(sig, updated);
-                            return Ok(());
-                        }
-                    }
-                }
-                if let Expr::MemSelect {
-                    value: mem_val,
-                    selector: mem_sel,
+                // Dynamic bit-select on a signal: `assign vec[idx] = rhs;`
+                if let Expr::BitSelect {
+                    width,
+                    value,
+                    selector,
+                    range_left,
+                    range_right,
                     ..
-                } = value.as_ref()
+                } = lhs
                 {
-                    if let Expr::Ref { name, .. } = mem_val.as_ref() {
-                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
-                            if let (Some(raw_addr), Some(idx)) = (
-                                self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64),
-                                self.try_eval_const(selector, 32, true).and_then(|c| c.to_u64()),
-                            ) {
-                                let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
-                                let addr_idx = (raw_addr - lo_idx).max(0) as u64;
-                                let elem_idx =
-                                    self.normalize_bit_index(idx as i64, *range_left, *range_right);
-                                let elem_w = (*width).max(1);
-                                let lo = elem_idx * elem_w;
-                                let hi = lo + elem_w - 1;
-                                let dw = self.module.memory(mem_id).data_width;
-                                let base = self
-                                    .comb_mem_elem_drivers
-                                    .get(&(mem_id, addr_idx))
-                                    .copied()
-                                    .unwrap_or_else(|| self.module.c_u64(dw, 0));
-                                let updated = self.module.update_slice(base, hi, lo, rhs);
-                                self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-                bail!("unsupported dynamic bit-select in continuous assignment LHS")
-            }
-            Expr::RangeSelect {
-                width,
-                value,
-                sel_kind,
-                left_const,
-                right_const,
-                left,
-                range_left,
-                range_right,
-                ..
-            } => {
-                let eff_left_const = left_const
-                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
-                let slice_w = (*width).max(1);
-                let bounds = match (sel_kind.as_str(), eff_left_const, right_const) {
-                    ("simple", Some(l), Some(r)) => {
-                        let hi = self.normalize_bit_index(l, *range_left, *range_right);
-                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                        Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
-                    }
-                    ("indexed_up", Some(base_idx), _) => {
-                        let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let hi = lo + slice_w - 1;
-                        Some((hi, lo))
-                    }
-                    ("indexed_down", Some(base_idx), _) => {
-                        let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let lo = hi + 1 - slice_w;
-                        Some((hi, lo))
-                    }
-                    _ => None,
-                };
-                if let Some((hi, lo)) = bounds {
                     if let Expr::Ref { name, .. } = value.as_ref() {
                         if let Some(sig) = self.module.find_signal(name) {
-                            self.record_comb_driver_bits(sig, hi, lo, "overlapping slice assignments");
-                            let base = self
+                            let empty_env = HashMap::new();
+                            let sel_e = self.lower_expr(selector, &empty_env)?;
+                            let sig_w = self.module.signal(sig).width;
+                            let elem_w = (*width).max(1);
+                            let n_elems = (sig_w / elem_w).max(1);
+                            let sel_w = self.module.width(sel_e);
+                            let mut cur = self
                                 .comb_drivers
                                 .get(&sig)
                                 .copied()
-                                .unwrap_or_else(|| self.module.c_u64(self.module.signal(sig).width, 0));
-                            let updated = self.module.update_slice(base, hi, lo, rhs);
-                            self.comb_drivers.insert(sig, updated);
+                                .unwrap_or_else(|| self.module.c_u64(sig_w, 0));
+                            let rhs_sized = self.module.resize(rhs, elem_w, false);
+                            let rl = range_left.unwrap_or((n_elems as i64).saturating_sub(1));
+                            let rr = range_right.unwrap_or(0);
+                            for idx_i in 0..n_elems {
+                                let raw_idx = if rl >= rr {
+                                    rr + idx_i as i64
+                                } else {
+                                    rr - idx_i as i64
+                                };
+                                let c_idx = self.module.c_u64(sel_w, raw_idx as u64);
+                                let hit = self.module.eq(sel_e, c_idx, false);
+                                let lo = idx_i * elem_w;
+                                let hi = lo + elem_w - 1;
+                                let updated = self.module.update_slice(cur, hi, lo, rhs_sized);
+                                cur = self.module.mux(hit, updated, cur);
+                            }
+                            self.comb_drivers.insert(sig, cur);
                             return Ok(());
                         }
                     }
+                // Unpacked memory element bit-select: `assign mem[c][idx] = rhs;`
+                if let Expr::BitSelect {
+                    width,
+                    value,
+                    selector,
+                    range_left,
+                    range_right,
+                    ..
+                } = lhs
+                {
                     if let Expr::MemSelect {
                         value: mem_val,
                         selector: mem_sel,
@@ -523,9 +460,79 @@ impl Lowerer {
                     {
                         if let Expr::Ref { name, .. } = mem_val.as_ref() {
                             if let Some(&mem_id) = self.module.mem_by_name.get(name) {
-                                if let Some(raw_addr) =
-                                    self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64)
-                                {
+                                if let (Some(raw_addr), Some(idx)) = (
+                                    self.try_eval_const(mem_sel, 32, true)
+                                        .and_then(|c| c.to_u64())
+                                        .map(|v| v as i32 as i64),
+                                    self.try_eval_const(selector, 32, true)
+                                        .and_then(|c| c.to_u64()),
+                                ) {
+                                    let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
+                                    let addr_idx = (raw_addr - lo_idx).max(0) as u64;
+                                    let elem_idx = self.normalize_bit_index(idx as i64, *range_left, *range_right);
+                                    let elem_w = (*width).max(1);
+                                    let lo = elem_idx * elem_w;
+                                    let hi = lo + elem_w - 1;
+                                    let dw = self.module.memory(mem_id).data_width;
+                                    let base = self
+                                        .comb_mem_elem_drivers
+                                        .get(&(mem_id, addr_idx))
+                                        .copied()
+                                        .unwrap_or_else(|| self.module.c_u64(dw, 0));
+                                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                                    self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+                // Unpacked memory element range-select: `assign mem[c][hi:lo] = rhs;`
+                if let Expr::RangeSelect {
+                    width,
+                    value,
+                    sel_kind,
+                    left_const,
+                    right_const,
+                    left,
+                    range_left,
+                    range_right,
+                    ..
+                } = lhs
+                {
+                    if let Expr::MemSelect {
+                        value: mem_val,
+                        selector: mem_sel,
+                        ..
+                    } = value.as_ref()
+                    {
+                        if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                            if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                                let eff_left_const = left_const
+                                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                                let slice_w = (*width).max(1);
+                                let bounds = match (sel_kind.as_str(), eff_left_const, right_const) {
+                                    ("simple", Some(l), Some(r)) => {
+                                        let hi = self.normalize_bit_index(l, *range_left, *range_right);
+                                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                                        Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
+                                    }
+                                    ("indexed_up", Some(base_idx), _) => {
+                                        let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                        Some((lo + slice_w - 1, lo))
+                                    }
+                                    ("indexed_down", Some(base_idx), _) => {
+                                        let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                        Some((hi, hi + 1 - slice_w))
+                                    }
+                                    _ => None,
+                                };
+                                if let (Some(raw_addr), Some((hi, lo))) = (
+                                    self.try_eval_const(mem_sel, 32, true)
+                                        .and_then(|c| c.to_u64())
+                                        .map(|v| v as i32 as i64),
+                                    bounds,
+                                ) {
                                     let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
                                     let addr_idx = (raw_addr - lo_idx).max(0) as u64;
                                     let dw = self.module.memory(mem_id).data_width;
@@ -542,7 +549,7 @@ impl Lowerer {
                         }
                     }
                 }
-                bail!("unsupported range select in continuous assignment LHS")
+                bail!("unsupported continuous assignment LHS: {lhs:?}")
             }
             Expr::MemSelect {
                 value, selector, ..
@@ -570,6 +577,87 @@ impl Lowerer {
                 bail!("unknown memory in continuous assignment LHS")
             }
             _ => bail!("unsupported continuous assignment LHS: {lhs:?}"),
+        }
+    }
+
+    /// Recursively resolve nested constant `FieldSelect` / `BitSelect` / `RangeSelect` LHS
+    /// expressions down to `(SignalId, hi, lo)` bit bounds on the root signal.
+    fn resolve_const_lhs_slice(&self, expr: &Expr) -> Option<(SignalId, u32, u32)> {
+        match expr {
+            Expr::Ref { name, .. } => {
+                let sig = self.module.find_signal(name)?;
+                let w = self.module.signal(sig).width;
+                Some((sig, w.saturating_sub(1), 0))
+            }
+            Expr::FieldSelect {
+                value,
+                bit_offset,
+                width,
+                ..
+            } => {
+                let (sig, _base_hi, base_lo) = self.resolve_const_lhs_slice(value)?;
+                let lo = base_lo + (*bit_offset as u32);
+                let hi = lo + (*width).max(1) - 1;
+                Some((sig, hi, lo))
+            }
+            Expr::BitSelect {
+                width,
+                value,
+                selector,
+                range_left,
+                range_right,
+                ..
+            } => {
+                let (sig, _base_hi, base_lo) = self.resolve_const_lhs_slice(value)?;
+                let idx = self
+                    .try_eval_const(selector, 32, true)
+                    .and_then(|c| c.to_u64())?;
+                let elem_idx = self.normalize_bit_index(idx as i64, *range_left, *range_right);
+                let elem_w = (*width).max(1);
+                let lo = base_lo + elem_idx * elem_w;
+                let hi = lo + elem_w - 1;
+                Some((sig, hi, lo))
+            }
+            Expr::RangeSelect {
+                width,
+                value,
+                sel_kind,
+                left_const,
+                right_const,
+                left,
+                range_left,
+                range_right,
+                ..
+            } => {
+                let (sig, _base_hi, base_lo) = self.resolve_const_lhs_slice(value)?;
+                let eff_left_const = left_const
+                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                let slice_w = (*width).max(1);
+                match (sel_kind.as_str(), eff_left_const, right_const) {
+                    ("simple", Some(l), Some(r)) => {
+                        let hi_rel = self.normalize_bit_index(l, *range_left, *range_right);
+                        let lo_rel = self.normalize_bit_index(*r, *range_left, *range_right);
+                        let (hi_rel, lo_rel) = if hi_rel >= lo_rel {
+                            (hi_rel, lo_rel)
+                        } else {
+                            (lo_rel, hi_rel)
+                        };
+                        Some((sig, base_lo + hi_rel, base_lo + lo_rel))
+                    }
+                    ("indexed_up", Some(base_idx), _) => {
+                        let lo_rel = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let hi_rel = lo_rel + slice_w - 1;
+                        Some((sig, base_lo + hi_rel, base_lo + lo_rel))
+                    }
+                    ("indexed_down", Some(base_idx), _) => {
+                        let hi_rel = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let lo_rel = hi_rel + 1 - slice_w;
+                        Some((sig, base_lo + hi_rel, base_lo + lo_rel))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -628,7 +716,7 @@ impl Lowerer {
                 }
                 Ok(())
             }
-            Stmt::Assign { lhs, rhs } | Stmt::Nba { lhs, rhs } => {
+            Stmt::Assign { lhs, rhs, .. } | Stmt::Nba { lhs, rhs, .. } => {
                 match lhs {
                     Expr::Ref {
                         name,
@@ -932,13 +1020,29 @@ impl Lowerer {
             Stmt::Timed { body, .. } => {
                 self.lower_stmt(body, guard, env, nba, mem_writes, is_clocked, clock)
             }
-            Stmt::Assign { lhs, rhs } => {
+            Stmt::Assign { loc, lhs, rhs } => {
+                let prev_src = self.module.set_current_source(Some(loc));
+                if let Expr::Ref { name, .. } = lhs {
+                    if let Some(&sid) = self.module.signal_by_name.get(name) {
+                        self.module.set_signal_source(sid, loc);
+                    }
+                }
                 let val = self.lower_expr(rhs, env)?;
-                self.apply_write(lhs, val, guard, env, mem_writes, false, clock)
+                let res = self.apply_write(lhs, val, guard, env, mem_writes, false, clock);
+                self.module.restore_current_source(prev_src);
+                res
             }
-            Stmt::Nba { lhs, rhs } => {
+            Stmt::Nba { loc, lhs, rhs } => {
+                let prev_src = self.module.set_current_source(Some(loc));
+                if let Expr::Ref { name, .. } = lhs {
+                    if let Some(&sid) = self.module.signal_by_name.get(name) {
+                        self.module.set_signal_source(sid, loc);
+                    }
+                }
                 let val = self.lower_expr(rhs, env)?;
-                self.apply_write(lhs, val, guard, nba, mem_writes, true, clock)
+                let res = self.apply_write(lhs, val, guard, nba, mem_writes, true, clock);
+                self.module.restore_current_source(prev_src);
+                res
             }
             Stmt::If {
                 check,
@@ -947,14 +1051,17 @@ impl Lowerer {
                 then,
                 else_branch,
             } => {
+                let prev_src = self.module.set_current_source(Some(loc));
                 if let Some(const_cond) = self.try_eval_i64(cond) {
-                    if const_cond != 0 {
-                        return self.lower_stmt(then, guard, env, nba, mem_writes, is_clocked, clock);
+                    let res = if const_cond != 0 {
+                        self.lower_stmt(then, guard, env, nba, mem_writes, is_clocked, clock)
                     } else if let Some(eb) = else_branch {
-                        return self.lower_stmt(eb, guard, env, nba, mem_writes, is_clocked, clock);
+                        self.lower_stmt(eb, guard, env, nba, mem_writes, is_clocked, clock)
                     } else {
-                        return Ok(());
-                    }
+                        Ok(())
+                    };
+                    self.module.set_current_source(prev_src);
+                    return res;
                 }
                 let saved_g = self.cur_guard;
                 self.cur_guard = guard;
@@ -963,6 +1070,7 @@ impl Lowerer {
                 let not_cond = self.module.logic_not(cond_b);
                 let then_guard = self.module.logic_and(guard, cond_b);
                 let else_guard = self.module.logic_and(guard, not_cond);
+                self.module.restore_current_source(prev_src);
 
                 if self.inst.branch_covers {
                     let one = self.module.c_bool(true);

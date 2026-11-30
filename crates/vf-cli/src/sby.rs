@@ -492,6 +492,11 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
                         solver,
                     },
                 )? {
+                    LiveOutcome::Proved { engine, k } => (
+                        "PASS".into(),
+                        format!("liveness unboundedly PROVED ({engine}, k={k})"),
+                        vec![],
+                    ),
                     LiveOutcome::Pass { depth } => (
                         "PASS".into(),
                         format!("no fair starving lasso up to depth {depth}"),
