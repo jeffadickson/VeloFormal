@@ -1,0 +1,27 @@
+contract PrimCrc32 for prim_crc32 {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  // Reset initializes internal crc_q to 32'hFFFFFFFF -> crc_out_o == 32'h00000000
+  invariant reset_clears_crc:
+    !rst_ni => (crc_out_o == 32'h0000_0000);
+
+  // Explicit set_crc_i loads crc_in_i directly and overrides data_valid_i
+  invariant set_crc_loads_exact:
+    (!initstate && rst_ni && prev(rst_ni && set_crc_i))
+      => (crc_out_o == prev(crc_in_i));
+
+  // Idle cycles hold CRC output unchanged
+  invariant idle_holds_crc:
+    (!initstate && rst_ni && prev(rst_ni && !set_crc_i && !data_valid_i))
+      => (crc_out_o == prev(crc_out_o));
+
+  // Exact IEEE 802.3 CRC32 golden test vector:
+  // Feeding ASCII "1234" (little-endian 32'h3433_3231) from zero state yields 32'h9BE3_E0A3.
+  invariant ieee8023_vector_1234:
+    (!initstate && rst_ni && prev(rst_ni && !set_crc_i && data_valid_i && crc_out_o == 32'h0000_0000 && data_i == 32'h3433_3231))
+      => (crc_out_o == 32'h9BE3_E0A3);
+
+  cover vector_1234_hit:
+    rst_ni && crc_out_o == 32'h9BE3_E0A3;
+}

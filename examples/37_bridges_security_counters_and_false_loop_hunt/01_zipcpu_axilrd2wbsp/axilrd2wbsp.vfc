@@ -1,0 +1,30 @@
+contract AxilRd2WbSp for axilrd2wbsp {
+  clock posedge i_clk;
+  reset !i_axi_reset_n;
+
+  // Well-formed AXI4-Lite read master & Wishbone slave assumptions
+  require init_reset: initstate => !i_axi_reset_n;
+  require quiet_in_reset: !i_axi_reset_n => (!i_axi_arvalid && !i_wb_ack && !i_wb_err);
+  require wb_slave_resp_needs_cyc: !o_wb_cyc => (!i_wb_ack && !i_wb_err);
+
+  // Reset state invariants
+  invariant reset_clears_bus:
+    !i_axi_reset_n => (!o_wb_cyc && !o_wb_stb && !o_axi_rvalid);
+
+  // Wishbone B4 pipelined protocol invariants
+  invariant wb_stb_requires_cyc:
+    o_wb_stb => o_wb_cyc;
+
+  invariant wb_full_word_sel:
+    o_wb_sel == 4'hF;
+
+  // AXI4-Lite R-channel valid & response stability under backpressure
+  invariant r_channel_stable:
+    (!initstate && prev(i_axi_reset_n) && i_axi_reset_n && prev(o_axi_rvalid && !i_axi_rready))
+      => (o_axi_rvalid && o_axi_rresp == prev(o_axi_rresp));
+
+  // Reachability witnesses
+  cover ar_handshake: i_axi_reset_n && i_axi_arvalid && o_axi_arready;
+  cover wb_read_req:  i_axi_reset_n && o_wb_cyc && o_wb_stb;
+  cover r_handshake:  i_axi_reset_n && o_axi_rvalid && i_axi_rready;
+}

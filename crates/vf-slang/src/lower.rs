@@ -470,59 +470,79 @@ impl Lowerer {
                 bail!("unsupported dynamic bit-select in continuous assignment LHS")
             }
             Expr::RangeSelect {
+                width,
                 value,
-                left_const: Some(l),
-                right_const: Some(r),
+                sel_kind,
+                left_const,
+                right_const,
+                left,
                 range_left,
                 range_right,
                 ..
             } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let hi = self.normalize_bit_index(*l, *range_left, *range_right);
+                let eff_left_const = left_const
+                    .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                let slice_w = (*width).max(1);
+                let bounds = match (sel_kind.as_str(), eff_left_const, right_const) {
+                    ("simple", Some(l), Some(r)) => {
+                        let hi = self.normalize_bit_index(l, *range_left, *range_right);
                         let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                        let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                        self.record_comb_driver_bits(sig, hi, lo, "overlapping slice assignments");
-                        let base = self
-                            .comb_drivers
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.c_u64(self.module.signal(sig).width, 0));
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        self.comb_drivers.insert(sig, updated);
-                        return Ok(());
+                        Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
                     }
-                }
-                if let Expr::MemSelect {
-                    value: mem_val,
-                    selector: mem_sel,
-                    ..
-                } = value.as_ref()
-                {
-                    if let Expr::Ref { name, .. } = mem_val.as_ref() {
-                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
-                            if let Some(raw_addr) =
-                                self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64)
-                            {
-                                let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
-                                let addr_idx = (raw_addr - lo_idx).max(0) as u64;
-                                let hi = self.normalize_bit_index(*l, *range_left, *range_right);
-                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                                let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                                let dw = self.module.memory(mem_id).data_width;
-                                let base = self
-                                    .comb_mem_elem_drivers
-                                    .get(&(mem_id, addr_idx))
-                                    .copied()
-                                    .unwrap_or_else(|| self.module.c_u64(dw, 0));
-                                let updated = self.module.update_slice(base, hi, lo, rhs);
-                                self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
-                                return Ok(());
+                    ("indexed_up", Some(base_idx), _) => {
+                        let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let hi = lo + slice_w - 1;
+                        Some((hi, lo))
+                    }
+                    ("indexed_down", Some(base_idx), _) => {
+                        let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                        let lo = hi + 1 - slice_w;
+                        Some((hi, lo))
+                    }
+                    _ => None,
+                };
+                if let Some((hi, lo)) = bounds {
+                    if let Expr::Ref { name, .. } = value.as_ref() {
+                        if let Some(sig) = self.module.find_signal(name) {
+                            self.record_comb_driver_bits(sig, hi, lo, "overlapping slice assignments");
+                            let base = self
+                                .comb_drivers
+                                .get(&sig)
+                                .copied()
+                                .unwrap_or_else(|| self.module.c_u64(self.module.signal(sig).width, 0));
+                            let updated = self.module.update_slice(base, hi, lo, rhs);
+                            self.comb_drivers.insert(sig, updated);
+                            return Ok(());
+                        }
+                    }
+                    if let Expr::MemSelect {
+                        value: mem_val,
+                        selector: mem_sel,
+                        ..
+                    } = value.as_ref()
+                    {
+                        if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                            if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                                if let Some(raw_addr) =
+                                    self.try_eval_const(mem_sel, 32, true).and_then(|c| c.to_u64()).map(|v| v as i32 as i64)
+                                {
+                                    let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0) as i64;
+                                    let addr_idx = (raw_addr - lo_idx).max(0) as u64;
+                                    let dw = self.module.memory(mem_id).data_width;
+                                    let base = self
+                                        .comb_mem_elem_drivers
+                                        .get(&(mem_id, addr_idx))
+                                        .copied()
+                                        .unwrap_or_else(|| self.module.c_u64(dw, 0));
+                                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                                    self.comb_mem_elem_drivers.insert((mem_id, addr_idx), updated);
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                 }
-                bail!("unsupported range-select in continuous assignment LHS")
+                bail!("unsupported range select in continuous assignment LHS")
             }
             Expr::MemSelect {
                 value, selector, ..
@@ -968,6 +988,7 @@ impl Lowerer {
                     self.add_named_property(PropertyKind::Assert, tag, cond_b, guard, loc);
                 }
 
+                let base_locals = self.local_exprs.clone();
                 let mut then_env = env.clone();
                 let mut then_nba = nba.clone();
                 self.cur_guard = then_guard;
@@ -980,6 +1001,7 @@ impl Lowerer {
                     is_clocked,
                     clock,
                 )?;
+                let then_locals = std::mem::replace(&mut self.local_exprs, base_locals.clone());
 
                 let mut else_env = env.clone();
                 let mut else_nba = nba.clone();
@@ -995,10 +1017,16 @@ impl Lowerer {
                         clock,
                     )?;
                 }
+                let else_locals = std::mem::replace(&mut self.local_exprs, base_locals);
                 self.cur_guard = saved_g;
 
                 self.merge_maps(cond_b, env, &then_env, &else_env);
                 self.merge_maps(cond_b, nba, &then_nba, &else_nba);
+                if !then_locals.is_empty() || !else_locals.is_empty() {
+                    let mut merged_locals = std::mem::take(&mut self.local_exprs);
+                    self.merge_local_maps(cond_b, &mut merged_locals, &then_locals, &else_locals);
+                    self.local_exprs = merged_locals;
+                }
                 Ok(())
             }
             Stmt::Case {
@@ -1016,11 +1044,13 @@ impl Lowerer {
 
                 let base_env = env.clone();
                 let base_nba = nba.clone();
+                let base_locals = self.local_exprs.clone();
 
                 let mut branch_results: Vec<(
                     ExprId,
                     HashMap<SignalId, ExprId>,
                     HashMap<SignalId, ExprId>,
+                    HashMap<String, ExprId>,
                 )> = Vec::new();
                 let mut unmatched = guard;
                 let mut any_match = self.module.c_bool(false);
@@ -1048,6 +1078,7 @@ impl Lowerer {
 
                     let mut b_env = base_env.clone();
                     let mut b_nba = base_nba.clone();
+                    self.local_exprs = base_locals.clone();
                     self.cur_guard = branch_guard;
                     self.lower_stmt(
                         &item.body,
@@ -1058,7 +1089,8 @@ impl Lowerer {
                         is_clocked,
                         clock,
                     )?;
-                    branch_results.push((item_match, b_env, b_nba));
+                    let b_locals = std::mem::take(&mut self.local_exprs);
+                    branch_results.push((item_match, b_env, b_nba, b_locals));
                 }
 
                 if self.inst.unique_priority_checks {
@@ -1075,12 +1107,14 @@ impl Lowerer {
 
                 let mut cur_env = base_env.clone();
                 let mut cur_nba = base_nba.clone();
+                let mut cur_locals = base_locals.clone();
                 if let Some(def) = default {
                     if self.inst.branch_covers {
                         let one = self.module.c_bool(true);
                         let tag = format!("branch_case_default@{loc}");
                         self.add_named_property(PropertyKind::Cover, tag, unmatched, one, loc);
                     }
+                    self.local_exprs = base_locals;
                     self.cur_guard = unmatched;
                     self.lower_stmt(
                         def,
@@ -1091,6 +1125,7 @@ impl Lowerer {
                         is_clocked,
                         clock,
                     )?;
+                    cur_locals = std::mem::take(&mut self.local_exprs);
                 } else if !branch_results.is_empty()
                     && (case_kind == "normal" || case_kind == "case")
                 {
@@ -1108,23 +1143,29 @@ impl Lowerer {
                             }
                         }
                         if covered.len() == (1usize << sel_w) {
-                            let (_, last_env, last_nba) = branch_results.pop().unwrap();
+                            let (_, last_env, last_nba, last_locals) = branch_results.pop().unwrap();
                             cur_env = last_env;
                             cur_nba = last_nba;
+                            cur_locals = last_locals;
                         }
                     }
                 }
                 self.cur_guard = saved_g;
 
-                for (cond, b_env, b_nba) in branch_results.into_iter().rev() {
+                for (cond, b_env, b_nba, b_locals) in branch_results.into_iter().rev() {
                     let prev_env = cur_env.clone();
                     let prev_nba = cur_nba.clone();
                     self.merge_maps(cond, &mut cur_env, &b_env, &prev_env);
                     self.merge_maps(cond, &mut cur_nba, &b_nba, &prev_nba);
+                    if !b_locals.is_empty() || !cur_locals.is_empty() {
+                        let prev_locals = cur_locals.clone();
+                        self.merge_local_maps(cond, &mut cur_locals, &b_locals, &prev_locals);
+                    }
                 }
 
                 *env = cur_env;
                 *nba = cur_nba;
+                self.local_exprs = cur_locals;
                 Ok(())
             }
             Stmt::ForLoop {
@@ -1889,6 +1930,44 @@ impl Lowerer {
                 .unwrap_or_else(|| self.module.sig_expr(sig));
             let merged = self.module.mux(cond, t, e);
             target.insert(sig, merged);
+        }
+    }
+
+    fn merge_local_maps(
+        &mut self,
+        cond: ExprId,
+        target: &mut HashMap<String, ExprId>,
+        then_map: &HashMap<String, ExprId>,
+        else_map: &HashMap<String, ExprId>,
+    ) {
+        let mut keys: Vec<String> = then_map.keys().chain(else_map.keys()).cloned().collect();
+        keys.sort();
+        keys.dedup();
+
+        for name in keys {
+            match (then_map.get(&name).copied(), else_map.get(&name).copied()) {
+                (Some(t), Some(e)) => {
+                    let merged = self.module.mux(cond, t, e);
+                    target.insert(name, merged);
+                }
+                (Some(t), None) => {
+                    if let Some(&e) = target.get(&name) {
+                        let merged = self.module.mux(cond, t, e);
+                        target.insert(name, merged);
+                    } else {
+                        target.insert(name, t);
+                    }
+                }
+                (None, Some(e)) => {
+                    if let Some(&t) = target.get(&name) {
+                        let merged = self.module.mux(cond, t, e);
+                        target.insert(name, merged);
+                    } else {
+                        target.insert(name, e);
+                    }
+                }
+                (None, None) => {}
+            }
         }
     }
 

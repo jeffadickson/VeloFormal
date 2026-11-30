@@ -1,0 +1,24 @@
+contract AxisBroadcast for axisbroadcast {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+  require quiet_in_reset: !S_AXI_ARESETN => !S_AXIS_TVALID;
+
+  // Reset clears outgoing valid flags
+  invariant reset_clears_m_valid:
+    !S_AXI_ARESETN => (M_AXIS_TVALID == 2'b00);
+
+  // AXI-Stream backpressure stability on broadcast channel 0
+  invariant ch0_stable_under_backpressure:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID[0] && !M_AXIS_TREADY[0]))
+      => (M_AXIS_TVALID[0] && M_AXIS_TDATA[7:0] == prev(M_AXIS_TDATA[7:0]));
+
+  // AXI-Stream backpressure stability on broadcast channel 1
+  invariant ch1_stable_under_backpressure:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID[1] && !M_AXIS_TREADY[1]))
+      => (M_AXIS_TVALID[1] && M_AXIS_TDATA[15:8] == prev(M_AXIS_TDATA[15:8]));
+
+  cover both_channels_valid:
+    S_AXI_ARESETN && M_AXIS_TVALID[0] && M_AXIS_TVALID[1];
+}

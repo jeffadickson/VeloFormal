@@ -426,6 +426,107 @@ impl Module {
 
     pub fn intern(&mut self, width: u32, kind: ExprKind) -> ExprId {
         assert!(width >= 1, "expression width must be >= 1");
+        // Constant & absorbing-element folding: prevents dead parameterized branches
+        // (e.g., `(0 && i_wr) ? 0 : r_empty`) from creating false combinational loops.
+        match &kind {
+            ExprKind::Not(a) => {
+                if let ExprKind::Const(c) = &self.exprs[a.0].kind {
+                    let inv: String = c
+                        .bits
+                        .bytes()
+                        .map(|b| if b == b'0' { '1' } else { '0' })
+                        .collect();
+                    return self.c_bits(ConstBits::new(width, inv));
+                }
+            }
+            ExprKind::RedOr(a) => {
+                if let ExprKind::Const(c) = &self.exprs[a.0].kind {
+                    return self.c_bool(!c.is_zero());
+                }
+            }
+            ExprKind::RedAnd(a) => {
+                if let ExprKind::Const(c) = &self.exprs[a.0].kind {
+                    return self.c_bool(c.is_all_ones());
+                }
+            }
+            ExprKind::And(a, b) => {
+                if a == b {
+                    return *a;
+                }
+                if let ExprKind::Const(c) = &self.exprs[a.0].kind {
+                    if c.is_zero() {
+                        return *a;
+                    }
+                    if c.is_all_ones() {
+                        return *b;
+                    }
+                }
+                if let ExprKind::Const(c) = &self.exprs[b.0].kind {
+                    if c.is_zero() {
+                        return *b;
+                    }
+                    if c.is_all_ones() {
+                        return *a;
+                    }
+                }
+            }
+            ExprKind::Or(a, b) => {
+                if a == b {
+                    return *a;
+                }
+                if let ExprKind::Const(c) = &self.exprs[a.0].kind {
+                    if c.is_all_ones() {
+                        return *a;
+                    }
+                    if c.is_zero() {
+                        return *b;
+                    }
+                }
+                if let ExprKind::Const(c) = &self.exprs[b.0].kind {
+                    if c.is_all_ones() {
+                        return *b;
+                    }
+                    if c.is_zero() {
+                        return *a;
+                    }
+                }
+            }
+            ExprKind::Eq(a, b) => {
+                if a == b {
+                    return self.c_bool(true);
+                }
+                if let (ExprKind::Const(ca), ExprKind::Const(cb)) =
+                    (&self.exprs[a.0].kind, &self.exprs[b.0].kind)
+                {
+                    return self.c_bool(ca.bits == cb.bits);
+                }
+            }
+            ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                if then_val == else_val {
+                    return *then_val;
+                }
+                if let ExprKind::Const(c) = &self.exprs[cond.0].kind {
+                    return if c.is_zero() { *else_val } else { *then_val };
+                }
+            }
+            ExprKind::Zext { expr, width: w } => {
+                if let ExprKind::Const(c) = &self.exprs[expr.0].kind {
+                    let resized = c.resize_zext(*w);
+                    return self.c_bits(resized);
+                }
+            }
+            ExprKind::Sext { expr, width: w } => {
+                if let ExprKind::Const(c) = &self.exprs[expr.0].kind {
+                    let resized = c.resize_sext(*w);
+                    return self.c_bits(resized);
+                }
+            }
+            _ => {}
+        }
         if let Some(&id) = self.expr_intern.get(&(width, kind.clone())) {
             return id;
         }
@@ -461,14 +562,7 @@ impl Module {
         if w == target_width {
             expr
         } else if target_width < w {
-            self.intern(
-                target_width,
-                ExprKind::Slice {
-                    expr,
-                    hi: target_width - 1,
-                    lo: 0,
-                },
-            )
+            self.slice(expr, target_width - 1, 0)
         } else if signed {
             self.intern(
                 target_width,

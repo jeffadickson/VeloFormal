@@ -1,0 +1,51 @@
+contract PrimCount for prim_count {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Fault-free redundant counter pair must never assert integrity error
+  invariant no_integrity_error:
+    rst_ni => !err_o;
+
+  // Reset state
+  invariant reset_clears_cnt:
+    !rst_ni => (cnt_o == 8'h00);
+
+  // Synchronous clear has highest priority when committed
+  invariant clr_resets_cnt:
+    (!initstate && rst_ni && prev(rst_ni && commit_i && clr_i))
+      => (cnt_o == 8'h00);
+
+  // Synchronous set has second priority when committed
+  invariant set_loads_cnt:
+    (!initstate && rst_ni && prev(rst_ni && commit_i && set_i && !clr_i))
+      => (cnt_o == prev(set_cnt_i));
+
+  // Simultaneous increment and decrement leaves counter unchanged
+  invariant incr_decr_holds_cnt:
+    (!initstate && rst_ni && prev(rst_ni && !clr_i && !set_i && incr_en_i && decr_en_i))
+      => (cnt_o == prev(cnt_o));
+
+  // Uncommitted cycle leaves counter unchanged
+  invariant uncommitted_holds_cnt:
+    (!initstate && rst_ni && prev(rst_ni && !commit_i))
+      => (cnt_o == prev(cnt_o));
+
+  // Committed state matches cnt_after_commit_o
+  invariant commit_matches_next:
+    (!initstate && rst_ni && prev(rst_ni && commit_i))
+      => (cnt_o == prev(cnt_after_commit_o));
+
+  // Saturating increment at max value stays saturated
+  invariant saturate_high_holds:
+    (!initstate && rst_ni && prev(rst_ni && commit_i && !clr_i && !set_i && incr_en_i && !decr_en_i && cnt_o == 8'hFF))
+      => (cnt_o == 8'hFF);
+
+  // Saturating decrement at zero stays saturated
+  invariant saturate_low_holds:
+    (!initstate && rst_ni && prev(rst_ni && commit_i && !clr_i && !set_i && !incr_en_i && decr_en_i && cnt_o == 8'h00))
+      => (cnt_o == 8'h00);
+
+  cover reaches_saturated: rst_ni && cnt_o == 8'hFF;
+}
