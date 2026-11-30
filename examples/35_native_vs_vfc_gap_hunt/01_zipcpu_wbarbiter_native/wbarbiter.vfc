@@ -1,0 +1,20 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native ZipCPU/wb2axip `wbarbiter.v` + `fwb_master.v` + `fwb_slave.v`
+contract ZipCpuWbArbiterVfc for wbarbiter {
+    clock posedge i_clk;
+    reset i_reset;
+
+    require wb_a_stb_implies_cyc: i_a_stb => i_a_cyc;
+    require wb_b_stb_implies_cyc: i_b_stb => i_b_cyc;
+    require wb_slave_ack_requires_cyc: i_ack => o_cyc;
+
+    invariant mutex_ack:               !(o_a_ack && o_b_ack);
+    invariant mutex_err:               !(o_a_err && o_b_err);
+    invariant slave_stall_propagates:  i_stall => (o_a_stall && o_b_stall);
+    invariant no_spurious_cyc:         (!i_a_cyc && !i_b_cyc) => !o_cyc;
+    invariant wb_out_stb_implies_cyc:  o_stb => o_cyc;
+    invariant ack_a_requires_cyc:      o_a_ack => i_a_cyc;
+    invariant ack_b_requires_cyc:      o_b_ack => i_b_cyc;
+
+    cover witness_grant_a: o_a_ack && !o_b_ack;
+    cover witness_grant_b: o_b_ack && !o_a_ack;
+}

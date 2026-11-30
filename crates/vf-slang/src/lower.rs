@@ -1748,13 +1748,11 @@ impl Lowerer {
                 Ok(self.module.logic_and(a, b))
             }
             AssertionExpr::SeqConcat { elements } => {
-                // Sequence match indicator for antecedent `a ##1 b |-> c`
+                // Sequence match indicator for antecedent `a ##1 b |-> c` and leading `##1 a |-> b`
                 let mut matched = self.module.c_bool(true);
-                for (i, el) in elements.iter().enumerate() {
-                    if i > 0 {
-                        for _ in 0..el.delay_min {
-                            matched = self.make_sva_delay_reg(matched);
-                        }
+                for el in elements.iter() {
+                    for _ in 0..el.delay_min {
+                        matched = self.make_sva_delay_reg(matched);
                     }
                     let c = self.lower_assertion_bool(&el.expr, env)?;
                     matched = self.module.logic_and(matched, c);

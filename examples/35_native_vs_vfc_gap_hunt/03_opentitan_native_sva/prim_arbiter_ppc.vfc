@@ -1,0 +1,26 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native OpenTitan Concurrent SVA (`prim_arbiter_ppc.sv`)
+// Expresses the exact same safety + RoundRobin_A fairness properties as OpenTitan's native SVA.
+contract OpenTitanArbiterPpcVfc for prim_arbiter_ppc {
+    clock posedge clk_i;
+    reset !rst_ni;
+
+    // 1. Mutual exclusion, grant-subset, valid, work-conserving, and idx encoding
+    invariant mutex_at_most_onehot: (gnt_o & (gnt_o - 8'd1)) == 8'd0;
+    invariant grant_subset_of_req:  (gnt_o & ~req_i) == 8'd0;
+    invariant valid_iff_any_req:    valid_o == (req_i != 8'd0);
+    invariant work_conserving:      (gnt_o != 8'd0) == (valid_o && ready_i);
+    invariant idx_matches_gnt:      (gnt_o != 8'd0) => (gnt_o == (8'd1 << idx_o));
+
+    // 2. RoundRobin_A parity: when a higher-index requester is pending after a grant,
+    //    the next granted index is strictly greater than prev(idx_o).
+    let higher_mask = ~((8'd1 << (zext(prev(idx_o), 4) + 4'd1)) - 8'd1);
+    invariant round_robin_fairness:
+        (!initstate && prev(rst_ni) && rst_ni && valid_o && ready_i
+         && prev(ready_i) && prev(valid_o)
+         && (prev(idx_o) != 3'd7)
+         && ((req_i & higher_mask) != 8'd0))
+        => (idx_o > prev(idx_o));
+
+    cover witness_port0_wins: gnt_o == 8'b0000_0001;
+    cover witness_port7_wins: gnt_o == 8'b1000_0000;
+}
