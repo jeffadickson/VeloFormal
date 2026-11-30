@@ -577,6 +577,8 @@ impl Parser {
                     updates: Vec::new(),
                     requires: Vec::new(),
                     invariants: Vec::new(),
+                    lemmas: Vec::new(),
+                    lets: Vec::new(),
                     operations: Vec::new(),
                     fairs: Vec::new(),
                     eventuallys: Vec::new(),
@@ -1168,8 +1170,10 @@ impl Parser {
         loop {
             let op = if self.eat(&Tok::Shl) {
                 BinOp::Shl
-            } else if self.eat(&Tok::Shr) || self.eat(&Tok::Ashr) {
+            } else if self.eat(&Tok::Shr) {
                 BinOp::Shr
+            } else if self.eat(&Tok::Ashr) {
+                BinOp::AShr
             } else {
                 break;
             };
@@ -1343,6 +1347,11 @@ impl Parser {
                     }
                     self.expect(&Tok::RParen)?;
                     Ok(lower_call(name, args, t.span, &self.helpers))
+                } else if name == "initstate" {
+                    Ok(Expr {
+                        kind: ExprKind::InitState,
+                        span: t.span,
+                    })
                 } else {
                     Ok(Expr {
                         kind: ExprKind::Ident(name),

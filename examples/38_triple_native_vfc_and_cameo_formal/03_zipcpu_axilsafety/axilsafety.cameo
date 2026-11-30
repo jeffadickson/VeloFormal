@@ -1,0 +1,38 @@
+// Cameo.Formal specification for ZipCPU `axilsafety` AXI4-Lite Bus Firewall
+@contract(module = "axilsafety", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxilSafety() {
+    @require
+    let init_reset = initstate => !S_AXI_ARESETN
+
+    @require
+    let quiet_in_reset = !S_AXI_ARESETN => (!S_AXI_AWVALID && !S_AXI_WVALID && !S_AXI_ARVALID)
+
+    // Reset clears all AXI4-Lite valid outputs
+    @invariant
+    let reset_clears_outputs =
+        !S_AXI_ARESETN => (!S_AXI_BVALID && !S_AXI_RVALID && !M_AXI_AWVALID && !M_AXI_WVALID && !M_AXI_ARVALID)
+
+    // AXI4-Lite slave B-channel stability under backpressure
+    @invariant
+    let s_b_channel_stable =
+        (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY))
+            => (S_AXI_BVALID && (S_AXI_BRESP == prev(S_AXI_BRESP)))
+
+    // AXI4-Lite slave R-channel stability under backpressure
+    @invariant
+    let s_r_channel_stable =
+        (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY))
+            => (S_AXI_RVALID && (S_AXI_RDATA == prev(S_AXI_RDATA)) && (S_AXI_RRESP == prev(S_AXI_RRESP)))
+
+    // Downstream master-side AW stability under backpressure
+    @invariant
+    let m_aw_stable =
+        (!initstate && S_AXI_ARESETN && M_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXI_ARESETN && M_AXI_AWVALID && !M_AXI_AWREADY))
+            => (M_AXI_AWVALID && (M_AXI_AWADDR == prev(M_AXI_AWADDR)))
+
+    @cover
+    let b_response = S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY
+
+    @cover
+    let r_response = S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY
+}

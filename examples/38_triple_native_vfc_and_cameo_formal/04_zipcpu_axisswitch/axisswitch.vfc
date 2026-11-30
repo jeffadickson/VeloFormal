@@ -1,0 +1,29 @@
+contract AxisSwitch for axisswitch {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+  require quiet_in_reset: !S_AXI_ARESETN => (!S_AXI_AWVALID && !S_AXI_WVALID && !S_AXI_ARVALID && S_AXIS_TVALID == 4'b0000);
+
+  // Reset clears AXI4-Lite and AXI-Stream valid outputs
+  invariant reset_clears_valids:
+    !S_AXI_ARESETN => (!S_AXI_BVALID && !S_AXI_RVALID && !M_AXIS_TVALID);
+
+  // AXI-Stream output stability under backpressure
+  invariant m_axis_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY))
+      => (M_AXIS_TVALID && M_AXIS_TDATA == prev(M_AXIS_TDATA) && M_AXIS_TLAST == prev(M_AXIS_TLAST));
+
+  // AXI4-Lite control B-channel stability under backpressure
+  invariant axil_b_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY))
+      => (S_AXI_BVALID && S_AXI_BRESP == prev(S_AXI_BRESP));
+
+  // AXI4-Lite control R-channel stability under backpressure
+  invariant axil_r_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY))
+      => (S_AXI_RVALID && S_AXI_RDATA == prev(S_AXI_RDATA) && S_AXI_RRESP == prev(S_AXI_RRESP));
+
+  cover stream_transfer: S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY;
+  cover axil_write:      S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY;
+}

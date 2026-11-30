@@ -442,6 +442,7 @@ impl Lowerer {
                             return Ok(());
                         }
                     }
+                }
                 // Unpacked memory element bit-select: `assign mem[c][idx] = rhs;`
                 if let Expr::BitSelect {
                     width,
@@ -1060,7 +1061,7 @@ impl Lowerer {
                     } else {
                         Ok(())
                     };
-                    self.module.set_current_source(prev_src);
+                    self.module.restore_current_source(prev_src);
                     return res;
                 }
                 let saved_g = self.cur_guard;

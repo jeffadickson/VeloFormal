@@ -190,8 +190,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 let width: u32 = num
                     .parse()
                     .map_err(|_| anyhow::anyhow!("invalid bitvector width '{num}' at {span}"))?;
-                if width == 0 || width > 256 {
-                    bail!("bitvector literal width {width} out of range 1..=256 at {span}");
+                if width == 0 || width > 4096 {
+                    bail!("bitvector literal width {width} out of range 1..=4096 at {span}");
                 }
                 advance(&mut i, &mut line, &mut col); // consume `'`
                 let mut signed = false;

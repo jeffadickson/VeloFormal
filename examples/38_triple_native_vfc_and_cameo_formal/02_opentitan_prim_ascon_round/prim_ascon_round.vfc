@@ -1,0 +1,21 @@
+contract PrimAsconRound for prim_ascon_round {
+  // Exact 320-bit NIST Ascon-128 round-0 golden vector:
+  // state_i == 0, rcon_i == 8'hF0 -> exact 5x64-bit output lanes
+  invariant ascon_round0_lane0:
+    (state_i == 320'h0 && rcon_i == 8'hF0) => (state_o[63:0] == 64'h001e_0f00_0000_00f0);
+
+  invariant ascon_round0_lane1:
+    (state_i == 320'h0 && rcon_i == 8'hF0) => (state_o[127:64] == 64'h0000_0001_e000_0770);
+
+  invariant ascon_round0_lane2:
+    (state_i == 320'h0 && rcon_i == 8'hF0) => (state_o[191:128] == 64'h3fff_ffff_ffff_ff74);
+
+  invariant ascon_round0_lane3:
+    (state_i == 320'h0 && rcon_i == 8'hF0) => (state_o[255:192] == 64'h3c78_0000_0000_00f0);
+
+  invariant ascon_round0_lane4:
+    (state_i == 320'h0 && rcon_i == 8'hF0) => (state_o[319:256] == 64'h0000_0000_0000_0000);
+
+  cover round0_hit:
+    state_i == 320'h0 && rcon_i == 8'hF0 && state_o[63:0] == 64'h001e_0f00_0000_00f0;
+}

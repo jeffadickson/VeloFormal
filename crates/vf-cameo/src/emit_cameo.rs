@@ -6,6 +6,7 @@ use vf_dsl::ast::{
 fn fmt_expr(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Bool(b) => b.to_string(),
+        ExprKind::InitState => "initstate".to_string(),
         ExprKind::Int(v) => v.to_string(),
         ExprKind::SizedLit {
             width,
@@ -43,6 +44,7 @@ fn fmt_expr(e: &Expr) -> String {
                 BinOp::Ge => ">=",
                 BinOp::Shl => "<<",
                 BinOp::Shr => ">>",
+                BinOp::AShr => ">>>",
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
@@ -75,6 +77,10 @@ fn fmt_expr(e: &Expr) -> String {
         ExprKind::Concat(parts) => {
             let p: Vec<String> = parts.iter().map(fmt_expr).collect();
             format!("concat({})", p.join(", "))
+        }
+        ExprKind::Replicate { count, expr } => {
+            let parts = vec![fmt_expr(expr); (*count).max(1) as usize];
+            format!("concat({})", parts.join(", "))
         }
     }
 }
@@ -196,6 +202,7 @@ pub fn emit_cameo(c: &Contract) -> String {
                 EnsureTiming::After(n) => format!("after = {n}"),
                 EnsureTiming::Within(lo, hi) => format!("within = \"{lo}..{hi}\""),
                 EnsureTiming::Until(e) => format!("until = \"{}\"", fmt_expr(e)),
+                EnsureTiming::On(e) => format!("on = \"{}\"", fmt_expr(e)),
                 EnsureTiming::Eventually => "eventually = true".to_string(),
             };
             let _ = writeln!(out, "        @ensure({timing})");

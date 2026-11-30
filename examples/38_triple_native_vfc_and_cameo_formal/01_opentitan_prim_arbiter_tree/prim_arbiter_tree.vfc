@@ -1,0 +1,26 @@
+contract PrimArbiterTree for prim_arbiter_tree {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Mutual exclusion: at most one requester is granted per cycle (N=4)
+  invariant grant_onehot0:
+    (gnt_o == 4'b0000) || (gnt_o == 4'b0001) || (gnt_o == 4'b0010) ||
+    (gnt_o == 4'b0100) || (gnt_o == 4'b1000);
+
+  // Grants only occur for active requests when sink is ready
+  invariant grant_requires_req_and_ready:
+    (gnt_o & ~req_i) == 4'b0000 && (!ready_i => gnt_o == 4'b0000);
+
+  // Work-conserving: any request produces valid_o, and with ready_i produces a grant
+  invariant work_conserving:
+    (req_i != 4'b0000) => (valid_o && (ready_i => gnt_o != 4'b0000));
+
+  // No spurious valid when no request is active
+  invariant no_spurious_valid:
+    (req_i == 4'b0000) => !valid_o;
+
+  cover grant_ch0: rst_ni && gnt_o == 4'b0001;
+  cover grant_ch3: rst_ni && gnt_o == 4'b1000;
+}
