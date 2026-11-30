@@ -562,6 +562,21 @@ impl Lowerer {
                 }
                 Ok(())
             }
+            Stmt::If {
+                cond,
+                then,
+                else_branch,
+                ..
+            } => {
+                if let Some(cv) = self.try_eval_const(cond, 32, false) {
+                    if !cv.is_zero() {
+                        self.lower_initial(then)?;
+                    } else if let Some(eb) = else_branch {
+                        self.lower_initial(eb)?;
+                    }
+                }
+                Ok(())
+            }
             Stmt::ForLoop {
                 loop_var,
                 init,
