@@ -163,6 +163,8 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
         processes: Vec::new(),
         funcs: HashMap::new(),
         params: HashMap::new(),
+        string_params: HashMap::new(),
+        struct_fields: HashMap::new(),
     };
 
     // Pass 1: collect all signals, memories, parameters, and functions across hierarchy
@@ -210,6 +212,8 @@ struct UhdmToAst<'a> {
     processes: Vec<ProcessDecl>,
     funcs: HashMap<String, FuncMeta>,
     params: HashMap<String, (u32, bool, String)>,
+    string_params: HashMap<String, String>,
+    struct_fields: HashMap<String, HashMap<String, (u32, u32)>>,
 }
 
 impl<'a> UhdmToAst<'a> {
@@ -388,6 +392,76 @@ impl<'a> UhdmToAst<'a> {
             .collect()
     }
 
+    fn record_struct_fields(&mut self, full_name: &str, decl_id: UhdmNodeId) {
+        let mut cur = decl_id;
+        if let Some(ag) = self.db.node(cur).get_ref_field("Actual_group") {
+            cur = ag;
+        }
+        let Some(ts_id) = self.db.node(cur).get_ref_field("Typespec") else {
+            return;
+        };
+        let ts = self.db.node(ts_id);
+        if ts.object_type() != UhdmObjectType::StructTypespec {
+            return;
+        }
+        let members = ts.get_list_field("Members");
+        let mut widths: Vec<(String, u32)> = Vec::new();
+        let mut total = 0u32;
+        for &mid in members {
+            let mn = self.db.node(mid);
+            let mname = mn.get_string_field("VpiName").unwrap_or("").to_string();
+            let mw = mn
+                .get_ref_field("Typespec")
+                .map(|mts| self.typespec_width_signed_range(mts).0)
+                .unwrap_or(1)
+                .max(1);
+            total += mw;
+            widths.push((mname, mw));
+        }
+        let mut fmap = HashMap::new();
+        let mut hi = total;
+        for (mname, mw) in widths {
+            let lo = hi - mw;
+            if !mname.is_empty() {
+                fmap.insert(mname, (hi - 1, lo));
+            }
+            hi = lo;
+        }
+        if !fmap.is_empty() {
+            self.struct_fields.insert(full_name.to_string(), fmap);
+        }
+    }
+
+    fn resolve_string_expr(&self, id: UhdmNodeId, prefix: &str) -> Option<String> {
+        let n = self.db.node(id);
+        match n.object_type() {
+            UhdmObjectType::Constant => n
+                .get_string_field("VpiValue")
+                .and_then(|v| v.strip_prefix("STRING:"))
+                .map(|s| s.to_string()),
+            UhdmObjectType::Parameter | UhdmObjectType::RefObj => {
+                let raw = n.get_string_field("VpiName")?;
+                let candidate = format!("{prefix}{raw}");
+                if let Some(s) = self.string_params.get(&candidate) {
+                    return Some(s.clone());
+                }
+                let mut cur = prefix.trim_end_matches('.');
+                while !cur.is_empty() {
+                    if let Some(dot) = cur.rfind('.') {
+                        cur = &cur[..dot];
+                        if let Some(s) = self.string_params.get(&format!("{cur}.{raw}")) {
+                            return Some(s.clone());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.string_params.get(raw).cloned()
+            }
+            _ => None,
+        }
+    }
+
     fn register_signal(
         &mut self,
         full_name: String,
@@ -468,8 +542,12 @@ impl<'a> UhdmToAst<'a> {
             if let Some(pname) = pn.get_string_field("VpiName") {
                 let full = format!("{prefix}{pname}");
                 if let Some(vstr) = pn.get_string_field("VpiValue") {
-                    let (w, s, bits) = parse_vpi_value_bits(vstr, pn.get_int_field("VpiSize").unwrap_or(32) as u32, pn.get_bool_field("VpiSigned"));
-                    self.params.insert(full, (w, s, bits));
+                    if let Some(sval) = vstr.strip_prefix("STRING:") {
+                        self.string_params.insert(full, sval.to_string());
+                    } else {
+                        let (w, s, bits) = parse_vpi_value_bits(vstr, pn.get_int_field("VpiSize").unwrap_or(32) as u32, pn.get_bool_field("VpiSigned"));
+                        self.params.insert(full, (w, s, bits));
+                    }
                 }
             }
         }
@@ -478,9 +556,14 @@ impl<'a> UhdmToAst<'a> {
             if let (Some(lhs), Some(rhs)) = (pan.get_ref_field("Lhs"), pan.get_ref_field("Rhs")) {
                 if let Some(pname) = self.db.node(lhs).get_string_field("VpiName") {
                     if let Some(vstr) = self.db.node(rhs).get_string_field("VpiValue") {
-                        let rn = self.db.node(rhs);
-                        let (w, s, bits) = parse_vpi_value_bits(vstr, rn.get_int_field("VpiSize").unwrap_or(32) as u32, rn.get_bool_field("VpiSigned"));
-                        self.params.insert(format!("{prefix}{pname}"), (w, s, bits));
+                        let full = format!("{prefix}{pname}");
+                        if let Some(sval) = vstr.strip_prefix("STRING:") {
+                            self.string_params.insert(full, sval.to_string());
+                        } else {
+                            let rn = self.db.node(rhs);
+                            let (w, s, bits) = parse_vpi_value_bits(vstr, rn.get_int_field("VpiSize").unwrap_or(32) as u32, rn.get_bool_field("VpiSigned"));
+                            self.params.insert(full, (w, s, bits));
+                        }
                     }
                 }
             }
@@ -510,8 +593,14 @@ impl<'a> UhdmToAst<'a> {
                     .map(|lc| self.decl_width_signed_range(lc))
                     .unwrap_or_else(|| self.decl_width_signed_range(port_id));
                 let attrs = self.extract_attrs(port_id);
+                let full = format!("{prefix}{name}");
+                if let Some(lc) = pn.get_ref_field("Low_conn") {
+                    self.record_struct_fields(&full, lc);
+                } else {
+                    self.record_struct_fields(&full, port_id);
+                }
                 self.register_signal(
-                    format!("{prefix}{name}"),
+                    full,
                     w,
                     s,
                     dir.to_string(),
@@ -540,8 +629,10 @@ impl<'a> UhdmToAst<'a> {
                 };
                 let (w, s, rl, rr) = self.decl_width_signed_range(io_id);
                 let attrs = self.extract_attrs(io_id);
+                let full = format!("{prefix}{name}");
+                self.record_struct_fields(&full, io_id);
                 self.register_signal(
-                    format!("{prefix}{name}"),
+                    full,
                     w,
                     s,
                     dir.to_string(),
@@ -560,8 +651,10 @@ impl<'a> UhdmToAst<'a> {
             if let Some(name) = nn.get_string_field("VpiName") {
                 let (w, s, rl, rr) = self.decl_width_signed_range(nid);
                 let attrs = self.extract_attrs(nid);
+                let full = format!("{prefix}{name}");
+                self.record_struct_fields(&full, nid);
                 self.register_signal(
-                    format!("{prefix}{name}"),
+                    full,
                     w,
                     s,
                     "internal".to_string(),
@@ -602,6 +695,7 @@ impl<'a> UhdmToAst<'a> {
                 let (w, s, rl, rr) = self.decl_width_signed_range(vid);
                 let attrs = self.extract_attrs(vid);
                 let init = vn.get_ref_field("Expr").map(|e| self.lower_expr(e, prefix));
+                self.record_struct_fields(&full, vid);
                 self.register_signal(
                     full,
                     w,
@@ -1327,6 +1421,23 @@ impl<'a> UhdmToAst<'a> {
                         width: mm.data_width,
                         signed: mm.signed,
                     }
+                } else if let Some(ag) = n.get_ref_field("Actual_group") {
+                    let (w, signed, _, _) = self.decl_width_signed_range(ag);
+                    Expr::Ref {
+                        name,
+                        width: w.max(1),
+                        signed,
+                    }
+                } else if let Some(fm) = self
+                    .funcs
+                    .get(&format!("{prefix}{raw}"))
+                    .or_else(|| self.funcs.get(raw))
+                {
+                    Expr::Ref {
+                        name,
+                        width: fm.width.max(1),
+                        signed: fm.signed,
+                    }
                 } else {
                     let (w, signed, _, _) = self.decl_width_signed_range(id);
                     Expr::Ref {
@@ -1342,6 +1453,38 @@ impl<'a> UhdmToAst<'a> {
                     .iter()
                     .filter_map(|&e| self.db.node(e).get_string_field("VpiName").map(|s| s.to_string()))
                     .collect();
+                // Packed struct member select: `p.valid` -> `RangeSelect(p, hi, lo)`
+                if joined.len() == 2 {
+                    let base = self.resolve_signal_name(&joined[0], prefix);
+                    if let Some(&(hi, lo)) = self
+                        .struct_fields
+                        .get(&base)
+                        .and_then(|fm| fm.get(&joined[1]))
+                    {
+                        let meta = self.sig_meta.get(&base).cloned().unwrap_or(SigMeta {
+                            width: hi + 1,
+                            signed: false,
+                            range_left: Some(hi as i64),
+                            range_right: Some(0),
+                        });
+                        return Expr::RangeSelect {
+                            width: hi - lo + 1,
+                            signed: false,
+                            value: Box::new(Expr::Ref {
+                                name: base,
+                                width: meta.width,
+                                signed: meta.signed,
+                            }),
+                            sel_kind: "simple".to_string(),
+                            left_const: Some(hi as i64),
+                            right_const: Some(lo as i64),
+                            left: None,
+                            right: None,
+                            range_left: Some((meta.width as i64) - 1),
+                            range_right: Some(0),
+                        };
+                    }
+                }
                 let raw = if joined.is_empty() {
                     n.get_string_field("VpiName").unwrap_or("").to_string()
                 } else {
@@ -1780,6 +1923,22 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             _ if op_ids.len() == 2 => {
+                if matches!(op, VPI_EQ_OP | VPI_NEQ_OP) {
+                    if let (Some(ls), Some(rs)) = (
+                        self.resolve_string_expr(op_ids[0], prefix),
+                        self.resolve_string_expr(op_ids[1], prefix),
+                    ) {
+                        let eq = ls == rs;
+                        let bit = if (op == VPI_EQ_OP) == eq { "1" } else { "0" };
+                        return Expr::Const {
+                            width: 1,
+                            signed: false,
+                            bits: bit.to_string(),
+                            mask_z: None,
+                            mask_xz: None,
+                        };
+                    }
+                }
                 let mut left = self.lower_expr(op_ids[0], prefix);
                 let mut right = self.lower_expr(op_ids[1], prefix);
                 let max_w = left.width().max(right.width());
