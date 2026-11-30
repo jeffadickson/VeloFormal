@@ -140,6 +140,12 @@ enum Commands {
         /// Write VCD counterexample waveform if an assertion fails
         #[arg(long)]
         vcd: Option<PathBuf>,
+        /// Assume reset active on initial cycle(s) (e.g. `rst=1` or `rst_ni=0`)
+        #[arg(long)]
+        reset: Option<String>,
+        /// Number of initial cycles to hold `--reset` active
+        #[arg(long, default_value_t = 1)]
+        reset_cycles: usize,
     },
     /// Prove assertions unboundedly using k-induction, IC3/PDR, or parallel portfolio + case-splitting
     Prove {
@@ -172,6 +178,12 @@ enum Commands {
         /// Write VCD counterexample waveform if an assertion fails
         #[arg(long)]
         vcd: Option<PathBuf>,
+        /// Assume reset active on initial cycle(s) (e.g. `rst=1` or `rst_ni=0`)
+        #[arg(long)]
+        reset: Option<String>,
+        /// Number of initial cycles to hold `--reset` active
+        #[arg(long, default_value_t = 1)]
+        reset_cycles: usize,
     },
     /// Check liveness & fairness properties (`s_eventually`) via bounded lasso detection
     Live {
@@ -789,6 +801,82 @@ fn main() -> ExitCode {
     }
 }
 
+fn apply_initial_reset_assumption(
+    module: &mut vf_ir::Module,
+    reset_spec: &str,
+    reset_cycles: usize,
+) -> Result<()> {
+    let (sig_name, val_str) = reset_spec.split_once('=').ok_or_else(|| {
+        anyhow::anyhow!("invalid --reset '{reset_spec}': expected `<signal>=<0|1>` (e.g. `rst_ni=0`)")
+    })?;
+    let active_val: u64 = val_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!("invalid --reset value '{val_str}': expected 0 or 1")
+    })?;
+    let sig = module.find_signal(sig_name.trim()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--reset signal '{}' not found in module '{}'",
+            sig_name.trim(),
+            module.name
+        )
+    })?;
+    let w = module.signal(sig).width;
+    let sig_e = module.sig_expr(sig);
+    let active_c = module.c_u64(w, active_val);
+    let rst_is_active = module.eq(sig_e, active_c, false);
+
+    let cycles = reset_cycles.max(1);
+    let guard = if cycles == 1 {
+        let init_sig = module.add_signal(
+            "$vf_cli_reset_init".to_string(),
+            1,
+            false,
+            vf_ir::SignalKind::Reg,
+        );
+        module.signal_mut(init_sig).init = Some(vf_ir::ConstBits::from_u64(1, 1));
+        let zero = module.c_bool(false);
+        module.ffs.push(vf_ir::Ff {
+            signal: init_sig,
+            next: zero,
+            init: Some(vf_ir::ConstBits::from_u64(1, 1)),
+            clock: None,
+            async_reset: None,
+        });
+        module.sig_expr(init_sig)
+    } else {
+        let cw = (64 - (cycles as u64).leading_zeros()).max(2);
+        let cnt_sig = module.add_signal(
+            "$vf_cli_reset_cnt".to_string(),
+            cw,
+            false,
+            vf_ir::SignalKind::Reg,
+        );
+        module.signal_mut(cnt_sig).init = Some(vf_ir::ConstBits::zero(cw));
+        let cnt_e = module.sig_expr(cnt_sig);
+        let limit = module.c_u64(cw, cycles as u64);
+        let one = module.c_u64(cw, 1);
+        let in_reset = module.intern(1, vf_ir::ExprKind::Ult(cnt_e, limit));
+        let inc = module.intern(cw, vf_ir::ExprKind::Add(cnt_e, one));
+        let next_cnt = module.mux(in_reset, inc, cnt_e);
+        module.ffs.push(vf_ir::Ff {
+            signal: cnt_sig,
+            next: next_cnt,
+            init: Some(vf_ir::ConstBits::zero(cw)),
+            clock: None,
+            async_reset: None,
+        });
+        in_reset
+    };
+
+    module.properties.push(vf_ir::Property {
+        kind: vf_ir::PropertyKind::Assume,
+        name: format!("$vf_cli_reset_{}", sig_name.trim()),
+        cond: rst_is_active,
+        en: guard,
+        source: None,
+    });
+    Ok(())
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
@@ -799,8 +887,13 @@ fn run() -> Result<ExitCode> {
             append,
             solver,
             vcd: vcd_path,
+            reset,
+            reset_cycles,
         } => {
-            let module = src.compile_and_prepare()?;
+            let mut module = src.compile_and_prepare()?;
+            if let Some(ref rs) = reset {
+                apply_initial_reset_assumption(&mut module, rs, reset_cycles)?;
+            }
             let outcome = run_bmc(
                 &module,
                 &BmcConfig {
@@ -850,8 +943,13 @@ fn run() -> Result<ExitCode> {
             cache_dir,
             solver,
             vcd: vcd_path,
+            reset,
+            reset_cycles,
         } => {
             let mut module = src.compile_and_prepare()?;
+            if let Some(ref rs) = reset {
+                apply_initial_reset_assumption(&mut module, rs, reset_cycles)?;
+            }
             for inst in &blackbox {
                 let n = blackbox_instance(&mut module, inst, true);
                 eprintln!("blackboxed `{inst}` ({n} internal drivers abstracted)");

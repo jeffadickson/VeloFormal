@@ -1,0 +1,22 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native ZipCPU/wb2axip `axilempty.v` + `faxil_slave.v`
+// Proves AXI4-Lite empty/DECERR slave compliance: reset clears valids, BRESP/RRESP == DECERR (2'b11),
+// RDATA == 0, and BVALID/RVALID stability under backpressure.
+contract ZipCpuAxilEmptyVfc for axilempty {
+    clock posedge S_AXI_ACLK;
+    reset !S_AXI_ARESETN;
+
+    invariant reset_clears_valids:
+        (!initstate && !prev(S_AXI_ARESETN)) => (!S_AXI_BVALID && !S_AXI_RVALID);
+    invariant bresp_decerr: S_AXI_BRESP == 2'b11;
+    invariant rresp_decerr: S_AXI_RRESP == 2'b11;
+    invariant rdata_zero:   S_AXI_RDATA == 32'd0;
+    invariant bvalid_stable:
+        (!initstate && prev(S_AXI_ARESETN) && prev(S_AXI_BVALID) && !prev(S_AXI_BREADY))
+        => S_AXI_BVALID;
+    invariant rvalid_stable:
+        (!initstate && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => S_AXI_RVALID;
+
+    cover witness_b_handshake: S_AXI_BVALID && S_AXI_BREADY;
+    cover witness_r_handshake: S_AXI_RVALID && S_AXI_RREADY;
+}

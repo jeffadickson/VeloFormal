@@ -1,0 +1,35 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native ZipCPU/wb2axip `axil2apb.v` + `faxil_slave.v` + `fapb_master.v`
+// Proves both AXI4-Lite slave compliance (BVALID/RVALID/RDATA stability, reset clear) AND
+// AMBA APB master compliance (PENABLE => PSEL, PSEL/PENABLE/PADDR/PWRITE/PWDATA stability while !PREADY).
+contract ZipCpuAxil2ApbVfc for axil2apb {
+    clock posedge S_AXI_ACLK;
+    reset !S_AXI_ARESETN;
+
+    // 1. Active-low reset clears AXI response valids and APB PSEL/PENABLE
+    invariant reset_clears_all:
+        (!initstate && !prev(S_AXI_ARESETN))
+        => (!S_AXI_BVALID && !S_AXI_RVALID && !M_APB_PSEL && !M_APB_PENABLE);
+
+    // 2. AMBA APB protocol: PENABLE can NEVER be asserted without PSEL
+    invariant apb_penable_implies_psel: M_APB_PENABLE => M_APB_PSEL;
+
+    // 3. AMBA APB ACCESS phase stability: while PSEL && PENABLE && !PREADY, all APB signals stay stable
+    invariant apb_access_stable_under_wait:
+        (!initstate && prev(S_AXI_ARESETN) && prev(M_APB_PSEL) && prev(M_APB_PENABLE) && !prev(M_APB_PREADY))
+        => (M_APB_PSEL && M_APB_PENABLE
+            && M_APB_PADDR == prev(M_APB_PADDR)
+            && M_APB_PWRITE == prev(M_APB_PWRITE)
+            && M_APB_PWDATA == prev(M_APB_PWDATA));
+
+    // 4. AXI4-Lite response channel stability under backpressure
+    invariant axil_bvalid_stable:
+        (!initstate && prev(S_AXI_ARESETN) && prev(S_AXI_BVALID) && !prev(S_AXI_BREADY))
+        => (S_AXI_BVALID && S_AXI_BRESP == prev(S_AXI_BRESP));
+
+    invariant axil_rvalid_stable:
+        (!initstate && prev(S_AXI_ARESETN) && prev(S_AXI_RVALID) && !prev(S_AXI_RREADY))
+        => (S_AXI_RVALID && S_AXI_RDATA == prev(S_AXI_RDATA) && S_AXI_RRESP == prev(S_AXI_RRESP));
+
+    cover witness_apb_write: M_APB_PSEL && M_APB_PENABLE && M_APB_PWRITE && M_APB_PREADY;
+    cover witness_apb_read:  M_APB_PSEL && M_APB_PENABLE && !M_APB_PWRITE && M_APB_PREADY;
+}

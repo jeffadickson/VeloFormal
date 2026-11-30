@@ -1,0 +1,25 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native OpenTitan Concurrent SVA (`prim_onehot_check.sv`)
+// Default OneHotWidth=32, AddrCheck=1, EnableCheck=1
+contract OpenTitanOnehotCheckVfc for prim_onehot_check {
+    clock posedge clk_i;
+    reset !rst_ni;
+
+    let is_zero   = (oh_i == 32'd0);
+    let is_onehot = (oh_i != 32'd0) && ((oh_i & (oh_i - 32'd1)) == 32'd0);
+    let is_multi  = (oh_i != 32'd0) && ((oh_i & (oh_i - 32'd1)) != 32'd0);
+
+    // 1. Multi-bit input ALWAYS raises err_o
+    invariant multi_bit_raises_err: is_multi => err_o;
+
+    // 2. All-zero with en_i==0 never raises err_o
+    invariant zero_disabled_no_err: (is_zero && !en_i) => !err_o;
+
+    // 3. All-zero with en_i==1 raises err_o
+    invariant zero_enabled_raises_err: (is_zero && en_i) => err_o;
+
+    // 4. Valid one-hot matching addr_i with en_i==1 produces no error
+    invariant valid_onehot_addr_clean: (is_onehot && en_i && (oh_i == (32'd1 << addr_i))) => !err_o;
+
+    cover witness_clean: is_onehot && en_i && !err_o;
+    cover witness_fault: is_multi && err_o;
+}

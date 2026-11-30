@@ -1,0 +1,22 @@
+// VeloFormal .vfc v1.1 Contract — Paired with Native OpenTitan Concurrent SVA (`prim_fifo_sync.sv`)
+contract OpenTitanFifoSyncVfc for prim_fifo_sync {
+    clock posedge clk_i;
+    reset !rst_ni;
+
+    require init_reset: initstate => !rst_ni;
+
+    // 1. Depth never exceeds default Depth=4
+    invariant depth_in_bounds: depth_o <= 3'd4;
+
+    // 2. When empty (depth == 0) and not pass-through writing, rvalid_o is 0
+    invariant empty_no_spurious_rvalid: (!wvalid_i && depth_o == 3'd0) => !rvalid_o;
+
+    // 3. When full (depth == 4), wready_o is 0
+    invariant full_blocks_write: (depth_o == 3'd4) => !wready_o;
+
+    // 4. Synchronous clr_i empties the FIFO on next cycle
+    invariant clr_empties_fifo: (!initstate && prev(rst_ni) && prev(clr_i)) => (depth_o == 3'd0);
+
+    cover witness_full:  depth_o == 3'd4;
+    cover witness_empty: !initstate && depth_o == 3'd0;
+}
