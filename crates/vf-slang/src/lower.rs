@@ -482,6 +482,21 @@ impl Lowerer {
                 }
                 Ok(())
             }
+            Stmt::If {
+                cond,
+                then,
+                else_branch,
+                ..
+            } => {
+                if let Some(v) = self.try_eval_i64(cond) {
+                    if v != 0 {
+                        self.lower_initial(then)?;
+                    } else if let Some(eb) = else_branch {
+                        self.lower_initial(eb)?;
+                    }
+                }
+                Ok(())
+            }
             Stmt::ForLoop {
                 loop_var,
                 init,
@@ -1956,24 +1971,118 @@ impl Lowerer {
             }
             Expr::RangeSelect {
                 value,
-                left_const: Some(l),
-                right_const: Some(r),
+                sel_kind,
+                left_const,
+                right_const,
+                left,
                 range_left,
                 range_right,
                 ..
             } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let base = target
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.sig_expr(sig));
+                let bounds: Option<(u32, u32)> = match (sel_kind.as_str(), left_const, right_const) {
+                    ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(*l, *range_left, *range_right);
                         let lo = self.normalize_bit_index(*r, *range_left, *range_right);
-                        let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        target.insert(sig, updated);
-                        return Ok(());
+                        Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
+                    }
+                    ("indexed_up", Some(base_idx), Some(w)) => {
+                        let lo = self.normalize_bit_index(*base_idx, *range_left, *range_right);
+                        let hi = lo + (*w as u32).saturating_sub(1);
+                        Some((hi, lo))
+                    }
+                    ("indexed_down", Some(base_idx), Some(w)) => {
+                        let hi = self.normalize_bit_index(*base_idx, *range_left, *range_right);
+                        let lo = hi.saturating_add(1).saturating_sub(*w as u32);
+                        Some((hi, lo))
+                    }
+                    ("indexed_up", None, Some(w)) => {
+                        left.as_deref().and_then(|le| self.try_eval_i64(le)).map(|base_idx| {
+                            let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                            let hi = lo + (*w as u32).saturating_sub(1);
+                            (hi, lo)
+                        })
+                    }
+                    ("indexed_down", None, Some(w)) => {
+                        left.as_deref().and_then(|le| self.try_eval_i64(le)).map(|base_idx| {
+                            let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
+                            let lo = hi.saturating_add(1).saturating_sub(*w as u32);
+                            (hi, lo)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((hi, lo)) = bounds {
+                    match value.as_ref() {
+                        Expr::Ref { name, .. } => {
+                            if let Some(sig) = self.module.find_signal(name) {
+                                let base = target
+                                    .get(&sig)
+                                    .copied()
+                                    .unwrap_or_else(|| self.module.sig_expr(sig));
+                                let updated = self.module.update_slice(base, hi, lo, rhs);
+                                target.insert(sig, updated);
+                                return Ok(());
+                            }
+                        }
+                        Expr::MemSelect {
+                            value: mem_val,
+                            selector,
+                            ..
+                        } => {
+                            if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                                if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                                    let mem = self.module.memory(mem_id);
+                                    let aw = mem.addr_width;
+                                    let dw = mem.data_width;
+                                    let depth = mem.depth;
+                                    let mem_name = mem.name.clone();
+                                    let addr_raw = self.lower_expr(selector, target)?;
+                                    if self.inst.oob_memory_checks {
+                                        let rw = self.module.width(addr_raw).max(aw + 1);
+                                        let addr_ext = self.module.resize(addr_raw, rw, false);
+                                        let depth_c = self.module.c_u64(rw, depth as u64);
+                                        let in_bounds =
+                                            self.module.intern(1, ExprKind::Ult(addr_ext, depth_c));
+                                        let idx = self.prop_counter;
+                                        self.prop_counter += 1;
+                                        self.add_named_property(
+                                            PropertyKind::Assert,
+                                            format!("autocheck_oob_mem_write_{mem_name}_{idx}"),
+                                            in_bounds,
+                                            guard,
+                                            "",
+                                        );
+                                    }
+                                    let addr = self.module.resize(addr_raw, aw, false);
+                                    if let Some(prev) = mem_writes
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|mw| mw.mem == mem_id && mw.addr == addr)
+                                    {
+                                        let spliced =
+                                            self.module.update_slice(prev.data, hi, lo, rhs);
+                                        prev.data = self.module.mux(guard, spliced, prev.data);
+                                        prev.enable = self.module.logic_or(prev.enable, guard);
+                                    } else {
+                                        let old_word = self
+                                            .module
+                                            .intern(dw, ExprKind::MemRead { mem: mem_id, addr });
+                                        let spliced =
+                                            self.module.update_slice(old_word, hi, lo, rhs);
+                                        let data = self.module.mux(guard, spliced, old_word);
+                                        mem_writes.push(MemWrite {
+                                            mem: mem_id,
+                                            addr,
+                                            data,
+                                            enable: guard,
+                                            clock,
+                                        });
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 bail!("unsupported range-select assignment LHS")

@@ -298,3 +298,142 @@ endmodule
     );
 }
 
+#[test]
+fn test_initial_block_if_statement_lowers_init_value() {
+    let sv = write_temp_sv(
+        "init_if.sv",
+        r#"
+module init_if #(parameter bit OPT_INITIAL = 1'b1) (
+    input  logic i_clk,
+    input  logic i_reset,
+    output logic valid_o
+);
+    logic f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge i_clk) f_past_valid <= 1'b1;
+
+    initial if (OPT_INITIAL) valid_o = 1'b0;
+    always @(posedge i_clk) begin
+        if (i_reset) valid_o <= 1'b0;
+        else valid_o <= 1'b1;
+    end
+
+    always @(posedge i_clk) begin
+        if (!f_past_valid)
+            assert(!valid_o);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_byte_enable_mem_partial_slice_write_proves() {
+    let sv = write_temp_sv(
+        "byte_en_mem.sv",
+        r#"
+module byte_en_mem (
+    input  logic        i_clk,
+    input  logic        i_reset,
+    input  logic        we,
+    input  logic [3:0]  addr,
+    input  logic [3:0]  wstrb,
+    input  logic [31:0] wdata
+);
+    reg [31:0] mem [0:15];
+    (* anyconst *) reg [3:0] f_addr;
+    reg [31:0] f_data;
+    reg f_past_valid;
+    integer ik;
+
+    initial f_past_valid = 1'b0;
+    always @(posedge i_clk) f_past_valid <= 1'b1;
+
+    always @(*) begin
+        if (!f_past_valid)
+            assume(i_reset);
+        if (i_reset)
+            assume(mem[f_addr] == f_data);
+    end
+
+    initial f_data = 32'd0;
+    always @(posedge i_clk) begin
+        if (!i_reset && we) begin
+            for (ik = 0; ik < 4; ik = ik + 1) begin
+                if (wstrb[ik])
+                    mem[addr][8*ik +: 8] <= wdata[8*ik +: 8];
+            end
+        end
+    end
+
+    always @(posedge i_clk) begin
+        if (!i_reset && we && addr == f_addr) begin
+            for (ik = 0; ik < 4; ik = ik + 1) begin
+                if (wstrb[ik])
+                    f_data[8*ik +: 8] <= wdata[8*ik +: 8];
+            end
+        end
+    end
+
+    always @(*) begin
+        assert(mem[f_addr] == f_data);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_inspect_detects_i_reset_active_high() {
+    let sv = write_temp_sv(
+        "i_reset_detect.sv",
+        r#"
+module i_reset_detect (
+    input  logic i_clk,
+    input  logic i_reset,
+    input  logic d,
+    output logic q
+);
+    always_ff @(posedge i_clk) begin
+        if (i_reset) q <= 1'b0;
+        else q <= d;
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["inspect", sv.to_str().unwrap(), "--format", "json"])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "inspect failed: stdout={stdout} stderr={stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(v["reset"]["name"], "i_reset");
+    assert_eq!(v["reset"]["active_low"], false);
+}
+
+
