@@ -81,7 +81,7 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
         } else {
             src
         };
-        let buf = sm.assign_text(text);
+        let buf = sm.assign_text_with_name(f.to_string_lossy().into_owned(), text);
         buffers.push(buf);
     }
 
@@ -648,6 +648,14 @@ impl<'a> UhdmToAst<'a> {
             }
         }
 
+        // Block-local variables inside processes (e.g., `always @* begin : qr reg [31:0] a0; ...`)
+        for &proc_id in node.get_list_field("Process") {
+            let pn = self.db.node(proc_id);
+            if let Some(stmt_id) = pn.get_ref_field("Stmt") {
+                self.collect_decls_stmt(stmt_id, prefix);
+            }
+        }
+
         // Recurse into generate scopes
         for &gid in node.get_list_field("Gen_scopes") {
             let gname = self
@@ -693,6 +701,65 @@ impl<'a> UhdmToAst<'a> {
 
     fn collect_decls_module(&mut self, mod_id: UhdmNodeId, prefix: &str, is_top: bool) {
         self.collect_decls_scope(mod_id, prefix, is_top);
+    }
+
+    fn collect_decls_stmt(&mut self, stmt_id: UhdmNodeId, prefix: &str) {
+        let n = self.db.node(stmt_id);
+        match n.object_type() {
+            UhdmObjectType::Begin | UhdmObjectType::NamedBegin => {
+                let bprefix = match n.get_string_field("VpiName").filter(|s| !s.is_empty()) {
+                    Some(bname) => format!("{prefix}{bname}."),
+                    None => prefix.to_string(),
+                };
+                for &vid in n.get_list_field("Variables") {
+                    let vn = self.db.node(vid);
+                    if let Some(name) = vn.get_string_field("VpiName") {
+                        let (w, s, rl, rr) = self.decl_width_signed_range(vid);
+                        let attrs = self.extract_attrs(vid);
+                        self.register_signal(
+                            format!("{bprefix}{name}"),
+                            w,
+                            s,
+                            "internal".to_string(),
+                            None,
+                            attrs,
+                            false,
+                            rl,
+                            rr,
+                        );
+                    }
+                }
+                for &s in n.get_list_field("Stmts") {
+                    self.collect_decls_stmt(s, &bprefix);
+                }
+            }
+            UhdmObjectType::EventControl | UhdmObjectType::DelayControl => {
+                if let Some(s) = n.get_ref_field("Stmt") {
+                    self.collect_decls_stmt(s, prefix);
+                }
+            }
+            UhdmObjectType::IfStmt | UhdmObjectType::IfElse => {
+                if let Some(s) = n.get_ref_field("VpiStmt").or_else(|| n.get_ref_field("Stmt")) {
+                    self.collect_decls_stmt(s, prefix);
+                }
+                if let Some(s) = n.get_ref_field("VpiElseStmt").or_else(|| n.get_ref_field("Else_stmt")) {
+                    self.collect_decls_stmt(s, prefix);
+                }
+            }
+            UhdmObjectType::CaseStmt => {
+                for &ci_id in n.get_list_field("Case_items") {
+                    if let Some(s) = self.db.node(ci_id).get_ref_field("Stmt").or_else(|| self.db.node(ci_id).get_ref_field("VpiStmt")) {
+                        self.collect_decls_stmt(s, prefix);
+                    }
+                }
+            }
+            UhdmObjectType::ForStmt | UhdmObjectType::Repeat | UhdmObjectType::WhileStmt => {
+                if let Some(s) = n.get_ref_field("VpiStmt").or_else(|| n.get_ref_field("Stmt")) {
+                    self.collect_decls_stmt(s, prefix);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn extract_array_var_meta(&self, vid: UhdmNodeId) -> (u32, bool, u32, i32) {
@@ -915,10 +982,14 @@ impl<'a> UhdmToAst<'a> {
                     .get_string_field("VpiName")
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
+                let bprefix = match &label {
+                    Some(bname) => format!("{prefix}{bname}."),
+                    None => prefix.to_string(),
+                };
                 let items = n
                     .get_list_field("Stmts")
                     .iter()
-                    .map(|&s| self.lower_stmt(s, prefix))
+                    .map(|&s| self.lower_stmt(s, &bprefix))
                     .collect();
                 Stmt::Block { label, items }
             }
@@ -958,6 +1029,11 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             UhdmObjectType::IfStmt | UhdmObjectType::IfElse => {
+                let check = match n.get_int_field("VpiQualifier").unwrap_or(0) as i32 {
+                    VPI_UNIQUE_QUALIFIER => "Unique",
+                    VPI_PRIORITY_QUALIFIER => "Priority",
+                    _ => "",
+                };
                 let cond = n
                     .get_ref_field("VpiCondition")
                     .map(|c| self.lower_expr(c, prefix))
@@ -978,7 +1054,7 @@ impl<'a> UhdmToAst<'a> {
                     .or_else(|| n.get_ref_field("Else_stmt"))
                     .map(|s| Box::new(self.lower_stmt(s, prefix)));
                 Stmt::If {
-                    check: String::new(),
+                    check: check.to_string(),
                     loc,
                     cond,
                     then: Box::new(then),
@@ -986,6 +1062,11 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             UhdmObjectType::CaseStmt => {
+                let check = match n.get_int_field("VpiQualifier").unwrap_or(0) as i32 {
+                    VPI_UNIQUE_QUALIFIER => "Unique",
+                    VPI_PRIORITY_QUALIFIER => "Priority",
+                    _ => "",
+                };
                 let case_kind = match n.get_int_field("VpiCaseType").unwrap_or(VPI_CASE_EXACT as i64) as i32 {
                     VPI_CASE_X => "casex",
                     VPI_CASE_Z => "casez",
@@ -1022,7 +1103,7 @@ impl<'a> UhdmToAst<'a> {
                     }
                 }
                 Stmt::Case {
-                    check: String::new(),
+                    check: check.to_string(),
                     loc,
                     case_kind: case_kind.to_string(),
                     expr,
@@ -1176,13 +1257,14 @@ impl<'a> UhdmToAst<'a> {
                 let vstr = n.get_string_field("VpiValue").unwrap_or("INT:0");
                 let sz = n.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
                 let signed = n.get_bool_field("VpiSigned");
-                let (width, is_signed, bits) = parse_vpi_value_bits(vstr, sz, signed);
+                let (width, is_signed, bits, mask_z, mask_xz) =
+                    parse_vpi_value_bits_masked(vstr, sz, signed);
                 Expr::Const {
                     width,
                     signed: is_signed,
                     bits,
-                    mask_z: None,
-                    mask_xz: None,
+                    mask_z,
+                    mask_xz,
                 }
             }
             UhdmObjectType::Parameter => {
@@ -1858,27 +1940,129 @@ fn parse_vpi_value_i64(v: &str) -> Option<i64> {
 }
 
 fn parse_vpi_value_bits(v: &str, size_hint: u32, signed: bool) -> (u32, bool, String) {
+    let (w, s, bits, _, _) = parse_vpi_value_bits_masked(v, size_hint, signed);
+    (w, s, bits)
+}
+
+fn pad_or_trim_bits(raw: String, w: u32, pad_ch: char) -> String {
+    let len = raw.len() as u32;
+    if len < w {
+        format!("{}{raw}", pad_ch.to_string().repeat((w - len) as usize))
+    } else if len > w {
+        raw[(len - w) as usize..].to_string()
+    } else {
+        raw
+    }
+}
+
+fn parse_vpi_value_bits_masked(
+    v: &str,
+    size_hint: u32,
+    signed: bool,
+) -> (u32, bool, String, Option<String>, Option<String>) {
     let (tag, body) = v.split_once(':').unwrap_or(("INT", v));
     let body = body.trim().replace('_', "");
     let w = size_hint.max(1);
-    let raw_bits: String = match tag {
-        "BIN" => body
-            .chars()
-            .map(|c| if c == '1' { '1' } else { '0' })
-            .collect(),
-        "HEX" => {
-            let mut s = String::with_capacity(body.len() * 4);
+    match tag {
+        "BIN" => {
+            let mut bits = String::with_capacity(body.len());
+            let mut mz = String::with_capacity(body.len());
+            let mut mxz = String::with_capacity(body.len());
+            let mut has_z = false;
+            let mut has_xz = false;
             for ch in body.chars() {
-                let nibble = ch.to_digit(16).unwrap_or(0);
-                for b in (0..4).rev() {
-                    s.push(if ((nibble >> b) & 1) != 0 { '1' } else { '0' });
+                match ch {
+                    '1' => {
+                        bits.push('1');
+                        mz.push('1');
+                        mxz.push('1');
+                    }
+                    '0' => {
+                        bits.push('0');
+                        mz.push('1');
+                        mxz.push('1');
+                    }
+                    'z' | 'Z' | '?' => {
+                        bits.push('0');
+                        mz.push('0');
+                        mxz.push('0');
+                        has_z = true;
+                        has_xz = true;
+                    }
+                    'x' | 'X' => {
+                        bits.push('0');
+                        mz.push('1');
+                        mxz.push('0');
+                        has_xz = true;
+                    }
+                    _ => {
+                        bits.push('0');
+                        mz.push('1');
+                        mxz.push('1');
+                    }
                 }
             }
-            s
+            let msb_z = body.chars().next().is_some_and(|c| matches!(c, 'z' | 'Z' | '?'));
+            let msb_x = body.chars().next().is_some_and(|c| matches!(c, 'x' | 'X'));
+            let padded_bits = pad_or_trim_bits(bits, w, '0');
+            let mask_z = if has_z {
+                Some(pad_or_trim_bits(mz, w, if msb_z { '0' } else { '1' }))
+            } else {
+                None
+            };
+            let mask_xz = if has_xz {
+                Some(pad_or_trim_bits(mxz, w, if msb_z || msb_x { '0' } else { '1' }))
+            } else {
+                None
+            };
+            (w, signed, padded_bits, mask_z, mask_xz)
+        }
+        "HEX" => {
+            let mut bits = String::with_capacity(body.len() * 4);
+            let mut mz = String::with_capacity(body.len() * 4);
+            let mut mxz = String::with_capacity(body.len() * 4);
+            let mut has_z = false;
+            let mut has_xz = false;
+            for ch in body.chars() {
+                if matches!(ch, 'z' | 'Z' | '?') {
+                    bits.push_str("0000");
+                    mz.push_str("0000");
+                    mxz.push_str("0000");
+                    has_z = true;
+                    has_xz = true;
+                } else if matches!(ch, 'x' | 'X') {
+                    bits.push_str("0000");
+                    mz.push_str("1111");
+                    mxz.push_str("0000");
+                    has_xz = true;
+                } else {
+                    let nibble = ch.to_digit(16).unwrap_or(0);
+                    for b in (0..4).rev() {
+                        bits.push(if ((nibble >> b) & 1) != 0 { '1' } else { '0' });
+                    }
+                    mz.push_str("1111");
+                    mxz.push_str("1111");
+                }
+            }
+            let msb_z = body.chars().next().is_some_and(|c| matches!(c, 'z' | 'Z' | '?'));
+            let msb_x = body.chars().next().is_some_and(|c| matches!(c, 'x' | 'X'));
+            let padded_bits = pad_or_trim_bits(bits, w, '0');
+            let mask_z = if has_z {
+                Some(pad_or_trim_bits(mz, w, if msb_z { '0' } else { '1' }))
+            } else {
+                None
+            };
+            let mask_xz = if has_xz {
+                Some(pad_or_trim_bits(mxz, w, if msb_z || msb_x { '0' } else { '1' }))
+            } else {
+                None
+            };
+            (w, signed, padded_bits, mask_z, mask_xz)
         }
         "UINT" => {
             let u = body.parse::<u128>().unwrap_or(0);
-            format!("{u:0width$b}", width = w as usize)
+            let s = format!("{u:0width$b}", width = w as usize);
+            (w, signed, pad_or_trim_bits(s, w, '0'), None, None)
         }
         _ => {
             // INT / DEC (may be negative)
@@ -1893,19 +2077,9 @@ fn parse_vpi_value_bits(v: &str, size_hint: u32, signed: bool) -> (u32, bool, St
                         s.push(sign_bit);
                     }
                 }
-                return (w, signed, s);
+                return (w, signed, s, None, None);
             }
-            "0".repeat(w as usize)
+            (w, signed, "0".repeat(w as usize), None, None)
         }
-    };
-
-    let len = raw_bits.len() as u32;
-    let padded = if len < w {
-        format!("{}{raw_bits}", "0".repeat((w - len) as usize))
-    } else if len > w {
-        raw_bits[(len - w) as usize..].to_string()
-    } else {
-        raw_bits
-    };
-    (w, signed, padded)
+    }
 }

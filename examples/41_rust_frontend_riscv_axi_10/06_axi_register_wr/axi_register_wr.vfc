@@ -1,3 +1,4 @@
+// VeloFormal .vfc v1.1 contract for axi_register_wr
 contract AxiRegisterWr for axi_register_wr {
   clock posedge clk;
   reset rst;

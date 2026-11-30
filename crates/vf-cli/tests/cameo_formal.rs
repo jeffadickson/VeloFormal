@@ -132,3 +132,75 @@ fn cameo_formal_divider_with_pure_helper_functions() {
     assert!(stdout.contains("PROVED"), "{stdout}");
     assert!(stdout.contains("REACHED"), "{stdout}");
 }
+
+#[test]
+fn cameo_formal_roundtrip_all_example_vfc_contracts() {
+    fn collect_vfc(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    collect_vfc(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("vfc") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect_vfc(&repo_root().join("examples"), &mut files);
+    files.sort();
+    assert!(
+        files.len() >= 100,
+        "expected >= 100 example .vfc files, found {}",
+        files.len()
+    );
+
+    let mut failures = Vec::new();
+    for path in &files {
+        let src = std::fs::read_to_string(path).expect("read vfc");
+        let parsed = match vf_dsl::parse_contract(&src) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{}: parse .vfc failed: {e}", path.display()));
+                continue;
+            }
+        };
+        let cameo_src = vf_cameo::emit_cameo(&parsed);
+        match vf_cameo::parse_spec_str(&cameo_src, Some("roundtrip.cameo")) {
+            Ok(rt) => {
+                if rt.name != parsed.name
+                    || rt.target_module != parsed.target_module
+                    || rt.invariants.len() != parsed.invariants.len()
+                    || rt.requires.len() != parsed.requires.len()
+                    || rt.covers.len() != parsed.covers.len()
+                    || rt.operations.len() != parsed.operations.len()
+                    || rt.lemmas.len() != parsed.lemmas.len()
+                    || rt.lets.len() != parsed.lets.len()
+                    || rt.fairs.len() != parsed.fairs.len()
+                    || rt.eventuallys.len() != parsed.eventuallys.len()
+                    || rt.xfrees.len() != parsed.xfrees.len()
+                    || rt.secures.len() != parsed.secures.len()
+                {
+                    failures.push(format!(
+                        "{}: Cameo.Formal round-trip item count mismatch",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                failures.push(format!(
+                    "{}: parse emitted .cameo failed: {e}\n--- emitted ---\n{cameo_src}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Cameo.Formal round-trip failed on {}/{} .vfc files:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n\n")
+    );
+}

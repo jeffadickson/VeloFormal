@@ -1,3 +1,4 @@
+// VeloFormal .vfc v1.1 contract for axil2axis
 contract Axil2Axis for axil2axis {
   clock posedge S_AXI_ACLK;
   reset !S_AXI_ARESETN;

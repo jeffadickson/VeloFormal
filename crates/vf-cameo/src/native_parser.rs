@@ -19,6 +19,7 @@ enum Tok {
     Comma,
     Colon,
     Semi,
+    Dot,
     DotDot,
     Question,
     Arrow,      // =>
@@ -303,6 +304,7 @@ fn lex(src: &str) -> Result<Vec<Token>> {
             b'*' => Tok::Star,
             b'/' => Tok::Slash,
             b'%' => Tok::Percent,
+            b'.' => Tok::Dot,
             b'=' => Tok::Eq,
             other => bail!("unexpected character '{}' in .cameo at {span}", other as char),
         };
@@ -461,12 +463,16 @@ impl Parser {
                 }
                 self.expect(&Tok::RParen)?;
             }
+            let is_standalone = name == "xfree" || name == "secure";
             attrs.push(Attr {
                 name,
                 positional,
                 named,
                 span: at.span,
             });
+            if is_standalone {
+                break;
+            }
         }
         Ok(attrs)
     }
@@ -721,7 +727,18 @@ impl Parser {
                     self.expect(&Tok::RBrace)?;
                     c.updates.push(UpdateBlock { stmts, span: uspan });
                 }
-                "require" | "invariant" | "fair" | "eventually" | "cover" => {
+                "let" => {
+                    let _ = self.eat_kw("let") || self.eat_kw("var");
+                    let (name, lspan) = self.expect_ident()?;
+                    self.expect(&Tok::Eq)?;
+                    let expr = self.parse_expr()?;
+                    c.lets.push(vf_dsl::ast::LetDecl {
+                        name,
+                        expr,
+                        span: lspan,
+                    });
+                }
+                "require" | "lemma" | "invariant" | "fair" | "eventually" | "cover" => {
                     let kind = primary.name.clone();
                     let _ = self.eat_kw("let") || self.eat_kw("var");
                     let (label, lspan) = self.expect_ident()?;
@@ -734,6 +751,7 @@ impl Parser {
                     };
                     match kind.as_str() {
                         "require" => c.requires.push(le),
+                        "lemma" => c.lemmas.push(le),
                         "invariant" => c.invariants.push(le),
                         "fair" => c.fairs.push(le),
                         "eventually" => c.eventuallys.push(le),
@@ -1353,8 +1371,14 @@ impl Parser {
                         span: t.span,
                     })
                 } else {
+                    let mut full_name = name;
+                    while self.eat(&Tok::Dot) {
+                        let (seg, _) = self.expect_ident()?;
+                        full_name.push('.');
+                        full_name.push_str(&seg);
+                    }
                     Ok(Expr {
-                        kind: ExprKind::Ident(name),
+                        kind: ExprKind::Ident(full_name),
                         span: t.span,
                     })
                 }

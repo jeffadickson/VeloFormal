@@ -1,3 +1,4 @@
+// VeloFormal .vfc v1.1 contract for axis_rate_limit
 contract AxisRateLimit for axis_rate_limit {
   clock posedge clk;
   reset rst;

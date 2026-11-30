@@ -183,9 +183,19 @@ pub fn emit_cameo(c: &Contract) -> String {
         let _ = writeln!(out, "    }}");
     }
 
+    for l in &c.lets {
+        let _ = writeln!(out, "    @let");
+        let _ = writeln!(out, "    let {} = {}", l.name, fmt_expr(&l.expr));
+    }
+
     for r in &c.requires {
         let _ = writeln!(out, "    @require");
         let _ = writeln!(out, "    let {} = {}", r.label, fmt_expr(&r.expr));
+    }
+
+    for lm in &c.lemmas {
+        let _ = writeln!(out, "    @lemma");
+        let _ = writeln!(out, "    let {} = {}", lm.label, fmt_expr(&lm.expr));
     }
 
     for inv in &c.invariants {

@@ -1,3 +1,4 @@
+// VeloFormal .vfc v1.1 contract for axis_cobs_encode
 contract AxisCobsEncode for axis_cobs_encode {
   clock posedge clk;
   reset rst;
