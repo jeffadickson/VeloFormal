@@ -59,6 +59,8 @@ struct Lowerer {
     cur_label: Option<String>,
     /// Active SVA `disable iff (cond)` condition (aborts in-flight multi-cycle sequences).
     cur_disable: Option<ExprId>,
+    /// Unpacked arrays driven by continuous assignments, lowered as per-element combinational wire signals.
+    comb_mem_elems: HashMap<MemId, Vec<SignalId>>,
 }
 
 impl Lowerer {
@@ -84,6 +86,7 @@ impl Lowerer {
             cur_guard: one,
             cur_label: None,
             cur_disable: None,
+            comb_mem_elems: HashMap::new(),
         }
     }
 
@@ -125,6 +128,52 @@ impl Lowerer {
                 .module
                 .add_memory(&m.name, addr_width, m.data_width, m.depth);
             self.mem_lo.insert(id, m.lo_index);
+        }
+
+        // Pre-scan continuous assignment LHS expressions for unpacked arrays (`assign arr[k]... = ...`)
+        // so that both reads and writes of those combinational arrays resolve to per-element wire signals.
+        fn collect_lhs_mem_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+            match expr {
+                Expr::MemSelect { value, .. } => {
+                    if let Expr::Ref { name, .. } = value.as_ref() {
+                        out.push(name.as_str());
+                    }
+                }
+                Expr::BitSelect { value, .. }
+                | Expr::RangeSelect { value, .. }
+                | Expr::FieldSelect { value, .. } => collect_lhs_mem_names(value, out),
+                Expr::Concat { operands, .. } => {
+                    for op in operands {
+                        collect_lhs_mem_names(op, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut comb_mem_names: Vec<&str> = Vec::new();
+        for ca in &design.assigns {
+            collect_lhs_mem_names(&ca.lhs, &mut comb_mem_names);
+        }
+        for mname in comb_mem_names {
+            if let Some(&mem_id) = self.module.mem_by_name.get(mname) {
+                if !self.comb_mem_elems.contains_key(&mem_id) {
+                    let mem = self.module.memory(mem_id);
+                    let depth = mem.depth;
+                    let dw = mem.data_width;
+                    let base_name = mem.name.clone();
+                    let mut elems = Vec::with_capacity(depth as usize);
+                    for i in 0..depth {
+                        let sig = self.module.add_signal(
+                            format!("$mem_comb_{base_name}_{i}"),
+                            dw,
+                            false,
+                            SignalKind::Wire,
+                        );
+                        elems.push(sig);
+                    }
+                    self.comb_mem_elems.insert(mem_id, elems);
+                }
+            }
         }
 
         // 2. Lower continuous assignments (`assign`, net initializers, flattened port bindings).
@@ -282,7 +331,10 @@ impl Lowerer {
                 }
                 Ok(())
             }
-            Expr::FieldSelect { .. } | Expr::BitSelect { .. } | Expr::RangeSelect { .. } => {
+            Expr::FieldSelect { .. }
+            | Expr::BitSelect { .. }
+            | Expr::RangeSelect { .. }
+            | Expr::MemSelect { .. } => {
                 if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
                     self.record_comb_driver_bits(sig, hi, lo, "overlapping continuous slice/field assignments");
                     let base = self
@@ -352,6 +404,23 @@ impl Lowerer {
                 let sig = self.module.find_signal(name)?;
                 let w = self.module.signal(sig).width;
                 Some((sig, w.saturating_sub(1), 0))
+            }
+            Expr::MemSelect {
+                value, selector, ..
+            } => {
+                if let Expr::Ref { name, .. } = value.as_ref() {
+                    if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                        if let Some(elems) = self.comb_mem_elems.get(&mem_id) {
+                            let raw_idx = self.try_eval_i64(selector)?;
+                            let lo = *self.mem_lo.get(&mem_id).unwrap_or(&0) as i64;
+                            let idx = usize::try_from(raw_idx - lo).ok()?;
+                            let sig = *elems.get(idx)?;
+                            let w = self.module.signal(sig).width;
+                            return Some((sig, w.saturating_sub(1), 0));
+                        }
+                    }
+                }
+                None
             }
             Expr::FieldSelect {
                 value,
@@ -608,25 +677,21 @@ impl Lowerer {
                         "",
                     );
                 }
-                if is_latch || self.inst.latch_checks || self.inst.allow_comb_loops {
-                    // Model the latch hold state via an auxiliary FF so `topo_sort_comb()` succeeds
-                    // and the formal solver can prove whether `latch_cond` is reachable or unreachable.
-                    let hold_name = format!("$latch_hold_{sname}_{}", self.aux_ffs.len());
-                    let hold_sig = self.module.add_signal(hold_name, w, false, SignalKind::Reg);
-                    let hold_e = self.module.sig_expr(hold_sig);
-                    let mut cache = HashMap::new();
-                    let replaced = replace_sig_in_expr(&mut self.module, val, sig, hold_e, &mut cache);
-                    self.aux_ffs.push(Ff {
-                        signal: hold_sig,
-                        next: replaced,
-                        init: self.inits.get(&sig).cloned(),
-                        clock: None,
-                        async_reset: None,
-                    });
-                    replaced
-                } else {
-                    val
-                }
+                // Model the latch hold state via an auxiliary FF so `topo_sort_comb()` succeeds
+                // and both scratch variables and inferred latches follow IEEE 1800 hold semantics.
+                let hold_name = format!("$latch_hold_{sname}_{}", self.aux_ffs.len());
+                let hold_sig = self.module.add_signal(hold_name, w, false, SignalKind::Reg);
+                let hold_e = self.module.sig_expr(hold_sig);
+                let mut cache = HashMap::new();
+                let replaced = replace_sig_in_expr(&mut self.module, val, sig, hold_e, &mut cache);
+                self.aux_ffs.push(Ff {
+                    signal: hold_sig,
+                    next: replaced,
+                    init: self.inits.get(&sig).cloned(),
+                    clock: None,
+                    async_reset: None,
+                });
+                replaced
             } else {
                 val
             };
@@ -2403,6 +2468,17 @@ impl Lowerer {
             } => {
                 let c = self.lower_expr(cond, env)?;
                 let c_b = self.module.to_bool(c);
+                if let ExprKind::Const(cb) = &self.module.expr(c_b).kind {
+                    if let Some(v) = cb.to_u64() {
+                        if v != 0 {
+                            let t = self.lower_expr(then, env)?;
+                            return Ok(self.module.resize(t, *width, then.is_signed()));
+                        } else {
+                            let e = self.lower_expr(else_expr, env)?;
+                            return Ok(self.module.resize(e, *width, else_expr.is_signed()));
+                        }
+                    }
+                }
                 let not_c = self.module.logic_not(c_b);
                 let saved_g = self.cur_guard;
                 self.cur_guard = self.module.logic_and(saved_g, c_b);
@@ -2414,14 +2490,40 @@ impl Lowerer {
                 let e = self.module.resize(e, *width, else_expr.is_signed());
                 Ok(self.module.mux(c, t, e))
             }
-            Expr::Concat { operands, .. } => {
+            Expr::Concat {
+                width, operands, ..
+            } => {
+                fn is_zero_width_concat_item(e: &Expr) -> bool {
+                    match e {
+                        Expr::Replicate { count, .. } => *count == 0,
+                        Expr::Concat { operands, .. } => {
+                            operands.iter().all(is_zero_width_concat_item)
+                        }
+                        _ => e.width() == 0,
+                    }
+                }
                 let mut parts = Vec::with_capacity(operands.len());
                 for op in operands {
+                    if is_zero_width_concat_item(op) {
+                        continue;
+                    }
                     parts.push(self.lower_expr(op, env)?);
                 }
-                Ok(self.module.concat(parts))
+                if parts.is_empty() {
+                    Ok(self.module.c_u64((*width).max(1), 0))
+                } else {
+                    Ok(self.module.concat(parts))
+                }
             }
-            Expr::Replicate { count, concat, .. } => {
+            Expr::Replicate {
+                width,
+                count,
+                concat,
+                ..
+            } => {
+                if *count == 0 {
+                    return Ok(self.module.c_u64((*width).max(1), 0));
+                }
                 let inner = self.lower_expr(concat, env)?;
                 let parts = vec![inner; *count as usize];
                 Ok(self.module.concat(parts))
@@ -2533,6 +2635,27 @@ impl Lowerer {
             } => {
                 if let Expr::Ref { name, .. } = value.as_ref() {
                     if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                        if let Some(elems) = self.comb_mem_elems.get(&mem_id).cloned() {
+                            let lo = *self.mem_lo.get(&mem_id).unwrap_or(&0) as i64;
+                            if let Some(raw_idx) = self.try_eval_i64(selector) {
+                                if let Ok(idx) = usize::try_from(raw_idx - lo) {
+                                    if let Some(&sig) = elems.get(idx) {
+                                        return Ok(self.module.sig_expr(sig));
+                                    }
+                                }
+                            }
+                            let dw = self.module.memory(mem_id).data_width;
+                            let sel_e = self.lower_expr(selector, env)?;
+                            let sel_w = self.module.width(sel_e);
+                            let mut cur = self.module.c_u64(dw, 0);
+                            for (i, &sig) in elems.iter().enumerate() {
+                                let c_idx = self.module.c_u64(sel_w, (lo + i as i64) as u64);
+                                let hit = self.module.eq(sel_e, c_idx, false);
+                                let ev = self.module.sig_expr(sig);
+                                cur = self.module.mux(hit, ev, cur);
+                            }
+                            return Ok(cur);
+                        }
                         let mem = self.module.memory(mem_id);
                         let aw = mem.addr_width;
                         let dw = mem.data_width;
@@ -2575,22 +2698,34 @@ impl Lowerer {
                 ..
             } => {
                 let base = self.lower_expr(value, env)?;
+                let base_w = self.module.width(base);
+                let safe_slice = |module: &mut Module, base: ExprId, base_w: u32, hi: u32, lo: u32| -> ExprId {
+                    let slice_w = hi - lo + 1;
+                    if lo >= base_w {
+                        module.c_u64(slice_w, 0)
+                    } else if hi >= base_w {
+                        let ext = module.resize(base, hi + 1, false);
+                        module.slice(ext, hi, lo)
+                    } else {
+                        module.slice(base, hi, lo)
+                    }
+                };
                 match (sel_kind.as_str(), left_const, right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(*l, *range_left, *range_right);
                         let lo = self.normalize_bit_index(*r, *range_left, *range_right);
                         let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                        Ok(self.module.slice(base, hi, lo))
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_up", Some(base_idx), Some(w)) => {
                         let lo = self.normalize_bit_index(*base_idx, *range_left, *range_right);
-                        let hi = lo + (*w as u32) - 1;
-                        Ok(self.module.slice(base, hi, lo))
+                        let hi = lo + (*w as u32).saturating_sub(1);
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_down", Some(base_idx), Some(w)) => {
                         let hi = self.normalize_bit_index(*base_idx, *range_left, *range_right);
-                        let lo = hi + 1 - (*w as u32);
-                        Ok(self.module.slice(base, hi, lo))
+                        let lo = hi.saturating_add(1).saturating_sub(*w as u32);
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_up", None, _) => {
                         let w = self.module.width(base);

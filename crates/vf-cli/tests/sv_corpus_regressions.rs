@@ -160,3 +160,141 @@ endmodule
     assert_eq!(v["reset"]["name"], "rst_ni");
     assert_eq!(v["reset"]["active_low"], true);
 }
+
+#[test]
+fn test_comb_unpacked_array_bit_and_range_assigns() {
+    let sv = write_temp_sv(
+        "comb_unpacked_arr.sv",
+        r#"
+module comb_unpacked_arr (
+    input  logic [3:0] in_v,
+    output logic [1:0] out_v
+);
+    wire [1:0] stage [0:1];
+    assign stage[0][0] = in_v[0] | in_v[1];
+    assign stage[0][1] = in_v[2] | in_v[3];
+    assign stage[1][1:0] = stage[0];
+    assign out_v = stage[1];
+
+    always_comb begin
+        assert(out_v[0] == (in_v[0] | in_v[1]));
+        assert(out_v[1] == (in_v[2] | in_v[3]));
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_zero_count_replication_in_concat_no_panic() {
+    let sv = write_temp_sv(
+        "zero_rep_concat.sv",
+        r#"
+module zero_rep_concat #(
+    parameter int WIDTH = 4,
+    parameter int W = 4
+) (
+    input  logic [WIDTH-1:0] a,
+    output logic [W-1:0]     y
+);
+    assign y = {{W-WIDTH{1'b0}}, a};
+
+    always_comb begin
+        assert(y == a);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_dead_ternary_oob_range_select_no_panic() {
+    let sv = write_temp_sv(
+        "dead_oob_slice.sv",
+        r#"
+module dead_oob_slice #(
+    parameter int ID_ENABLE = 0
+) (
+    input  logic [9:0] bus,
+    output logic [7:0] id_out
+);
+    assign id_out = ID_ENABLE ? bus[9 +: 8] : 8'd0;
+
+    always_comb begin
+        assert(id_out == 8'd0);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_comb_scratch_var_no_false_comb_loop() {
+    let sv = write_temp_sv(
+        "comb_scratch_var.sv",
+        r#"
+module comb_scratch_var (
+    input  logic       en,
+    input  logic [3:0] a,
+    output logic [3:0] y
+);
+    integer tmp;
+    always @* begin
+        y = 4'd0;
+        if (en) begin
+            tmp = a + 4'd1;
+            y = tmp[3:0];
+        end
+    end
+
+    always_comb begin
+        if (en)
+            assert(y == (a + 4'd1));
+        else
+            assert(y == 4'd0);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
