@@ -15,8 +15,8 @@ use slang::uhdm::vpi::*;
 use slang::uhdm::{ElaborationOptions, UhdmDatabase, UhdmElaborator, UhdmNodeId, UhdmObjectType};
 
 use crate::ast::{
-    CaseItem, ContAssign, ElaboratedDesign, Expr, MemDecl, ProcessDecl, SignalDecl, Stmt,
-    TimingJson,
+    AssertionExpr, CaseItem, ContAssign, ElaboratedDesign, Expr, MemDecl, ProcessDecl, SeqElement,
+    SeqRepetition, SignalDecl, Stmt, TimingJson,
 };
 use crate::{rewrite_yosys_global_clock, CompileOptions};
 
@@ -938,6 +938,15 @@ impl<'a> UhdmToAst<'a> {
             }
         }
 
+        // Concurrent SVA assertions (`assert property`, `assume property`, `cover property`, `restrict property`)
+        for &aid in node.get_list_field("Assertions") {
+            let body = self.lower_concurrent_assert(aid, prefix);
+            self.processes.push(ProcessDecl {
+                kind: "always".to_string(),
+                body,
+            });
+        }
+
         // Generate scopes
         for &gid in node.get_list_field("Gen_scopes") {
             let gname = self
@@ -1298,13 +1307,322 @@ impl<'a> UhdmToAst<'a> {
                         mask_z: None,
                         mask_xz: None,
                     });
-                Stmt::ImmediateAssert {
+                let stmt = Stmt::ImmediateAssert {
                     assert_kind: assert_kind.to_string(),
                     cond,
                     loc,
+                };
+                if let Some(lbl) = n.get_string_field("VpiName").filter(|s| !s.is_empty()) {
+                    Stmt::Block {
+                        label: Some(lbl.to_string()),
+                        items: vec![stmt],
+                    }
+                } else {
+                    stmt
                 }
             }
+            UhdmObjectType::AssertStmt
+            | UhdmObjectType::Assume
+            | UhdmObjectType::Cover
+            | UhdmObjectType::Restrict => self.lower_concurrent_assert(id, prefix),
             _ => Stmt::Unsupported { loc },
+        }
+    }
+
+    fn lower_concurrent_assert(&mut self, id: UhdmNodeId, prefix: &str) -> Stmt {
+        let n = self.db.node(id);
+        let loc = self.loc_str(id);
+        let label = n
+            .get_string_field("VpiName")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let assert_kind = match n.object_type() {
+            UhdmObjectType::AssertStmt => "assert",
+            UhdmObjectType::Assume | UhdmObjectType::Restrict => "assume",
+            _ => "cover",
+        };
+        let prop = n
+            .get_ref_field("VpiProperty")
+            .map(|pid| self.lower_assertion_expr(pid, prefix))
+            .unwrap_or(AssertionExpr::Unsupported);
+        let stmt = Stmt::ConcurrentAssert {
+            assert_kind: assert_kind.to_string(),
+            prop,
+            loc,
+        };
+        if let Some(lbl) = label {
+            Stmt::Block {
+                label: Some(lbl),
+                items: vec![stmt],
+            }
+        } else {
+            stmt
+        }
+    }
+
+    fn eval_sva_bound(&mut self, id: UhdmNodeId) -> Option<u64> {
+        let n = self.db.node(id);
+        if n.object_type() == UhdmObjectType::Constant {
+            if n.get_string_field("VpiDecompile") == Some("$")
+                || n.get_string_field("VpiValue") == Some("STRING:$")
+            {
+                return None;
+            }
+        }
+        self.eval_const_i64(id).map(|v| v.max(0) as u64)
+    }
+
+    fn extract_sva_range(&mut self, id: UhdmNodeId) -> (u64, Option<u64>) {
+        let n = self.db.node(id);
+        if n.object_type() == UhdmObjectType::Range {
+            let lo = n
+                .get_ref_field("Left_expr")
+                .and_then(|l| self.eval_sva_bound(l))
+                .unwrap_or(0);
+            let hi = n
+                .get_ref_field("Right_expr")
+                .and_then(|r| self.eval_sva_bound(r));
+            return (lo, hi);
+        }
+        let v = self.eval_sva_bound(id).unwrap_or(0);
+        (v, Some(v))
+    }
+
+    fn flatten_cycle_delay(&mut self, id: UhdmNodeId, prefix: &str, out: &mut Vec<SeqElement>) {
+        let n = self.db.node(id);
+        if n.object_type() == UhdmObjectType::Operation
+            && n.get_int_field("VpiOpType") == Some(VPI_CYCLE_DELAY_OP as i64)
+        {
+            let ops = n.get_list_field("Operands").to_vec();
+            if ops.len() == 3 {
+                // `lhs ##[lo:hi] rhs`
+                let lhs_id = ops[0];
+                let rng_id = ops[1];
+                let rhs_id = ops[2];
+                let lhs_n = self.db.node(lhs_id);
+                if lhs_n.object_type() == UhdmObjectType::Operation
+                    && lhs_n.get_int_field("VpiOpType") == Some(VPI_CYCLE_DELAY_OP as i64)
+                {
+                    self.flatten_cycle_delay(lhs_id, prefix, out);
+                } else {
+                    let lhs_expr = self.lower_assertion_expr(lhs_id, prefix);
+                    out.push(SeqElement {
+                        delay_min: 0,
+                        delay_max: Some(0),
+                        expr: lhs_expr,
+                    });
+                }
+                let (d_min, d_max) = self.extract_sva_range(rng_id);
+                let rhs_expr = self.lower_assertion_expr(rhs_id, prefix);
+                out.push(SeqElement {
+                    delay_min: d_min,
+                    delay_max: d_max,
+                    expr: rhs_expr,
+                });
+                return;
+            } else if ops.len() == 2 {
+                // Leading `##[lo:hi] rhs`
+                let (d_min, d_max) = self.extract_sva_range(ops[0]);
+                let rhs_expr = self.lower_assertion_expr(ops[1], prefix);
+                out.push(SeqElement {
+                    delay_min: d_min,
+                    delay_max: d_max,
+                    expr: rhs_expr,
+                });
+                return;
+            }
+        }
+        let expr = self.lower_assertion_expr(id, prefix);
+        out.push(SeqElement {
+            delay_min: 0,
+            delay_max: Some(0),
+            expr,
+        });
+    }
+
+    fn lower_assertion_expr(&mut self, id: UhdmNodeId, prefix: &str) -> AssertionExpr {
+        let n = self.db.node(id);
+        match n.object_type() {
+            UhdmObjectType::PropertySpec => {
+                let mut inner = n
+                    .get_ref_field("VpiPropertyExpr")
+                    .map(|p| self.lower_assertion_expr(p, prefix))
+                    .unwrap_or(AssertionExpr::Unsupported);
+                if let Some(dis_id) = n.get_ref_field("VpiDisableCondition") {
+                    let cond = self.lower_expr(dis_id, prefix);
+                    inner = AssertionExpr::DisableIff {
+                        cond,
+                        expr: Box::new(inner),
+                    };
+                }
+                if let Some(clk_id) = n.get_ref_field("VpiClockingEvent") {
+                    let cn = self.db.node(clk_id);
+                    let timing = cn
+                        .get_ref_field("VpiCondition")
+                        .map(|cid| self.lower_timing(cid, prefix))
+                        .unwrap_or_else(|| self.lower_timing(clk_id, prefix));
+                    inner = AssertionExpr::Clocking {
+                        clocking: timing,
+                        expr: Box::new(inner),
+                    };
+                }
+                inner
+            }
+            UhdmObjectType::ClockedProperty => {
+                let inner = n
+                    .get_ref_field("VpiPropertyExpr")
+                    .map(|p| self.lower_assertion_expr(p, prefix))
+                    .unwrap_or(AssertionExpr::Unsupported);
+                if let Some(clk_id) = n.get_ref_field("VpiClockingEvent") {
+                    let cn = self.db.node(clk_id);
+                    let timing = cn
+                        .get_ref_field("VpiCondition")
+                        .map(|cid| self.lower_timing(cid, prefix))
+                        .unwrap_or_else(|| self.lower_timing(clk_id, prefix));
+                    AssertionExpr::Clocking {
+                        clocking: timing,
+                        expr: Box::new(inner),
+                    }
+                } else {
+                    inner
+                }
+            }
+            UhdmObjectType::PropertyInst => {
+                if let Some(pdecl_id) = n.get_ref_field("Property_decl") {
+                    if let Some(pspec_id) = self.db.node(pdecl_id).get_ref_field("Property_spec") {
+                        return self.lower_assertion_expr(pspec_id, prefix);
+                    }
+                }
+                AssertionExpr::Unsupported
+            }
+            UhdmObjectType::SequenceInst => {
+                if let Some(sdecl_id) = n.get_ref_field("Sequence_decl") {
+                    if let Some(seq_id) = self
+                        .db
+                        .node(sdecl_id)
+                        .get_ref_field("Sequence_expr_multiclock_group")
+                    {
+                        return self.lower_assertion_expr(seq_id, prefix);
+                    }
+                }
+                AssertionExpr::Unsupported
+            }
+            UhdmObjectType::Operation => {
+                let op = n.get_int_field("VpiOpType").unwrap_or(0) as i32;
+                let ops = n.get_list_field("Operands").to_vec();
+                match op {
+                    VPI_OVERLAP_IMPLY_OP
+                    | VPI_NON_OVERLAP_IMPLY_OP
+                    | VPI_IMPLY_OP
+                    | VPI_IFF_OP
+                    | VPI_UNTIL_OP
+                    | VPI_S_UNTIL_OP
+                    | VPI_UNTIL_WITH_OP
+                    | VPI_S_UNTIL_WITH_OP
+                        if ops.len() >= 2 =>
+                    {
+                        let op_name = match op {
+                            VPI_OVERLAP_IMPLY_OP => "OverlappedImplication",
+                            VPI_NON_OVERLAP_IMPLY_OP => "NonOverlappedImplication",
+                            VPI_IMPLY_OP => "Implies",
+                            VPI_IFF_OP => "Iff",
+                            VPI_UNTIL_OP => "Until",
+                            VPI_S_UNTIL_OP => "SUntil",
+                            VPI_UNTIL_WITH_OP => "UntilWith",
+                            _ => "SUntilWith",
+                        };
+                        let left = self.lower_assertion_expr(ops[0], prefix);
+                        let right = self.lower_assertion_expr(ops[1], prefix);
+                        AssertionExpr::Binary {
+                            op: op_name.to_string(),
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        }
+                    }
+                    VPI_ALWAYS_OP
+                    | VPI_S_ALWAYS_OP
+                    | VPI_EVENTUALLY_OP
+                    | VPI_S_EVENTUALLY_OP
+                    | VPI_NEXTTIME_OP
+                    | VPI_S_NEXTTIME_OP
+                        if !ops.is_empty() =>
+                    {
+                        let op_name = match op {
+                            VPI_ALWAYS_OP => "Always",
+                            VPI_S_ALWAYS_OP => "SAlways",
+                            VPI_EVENTUALLY_OP => "Eventually",
+                            VPI_S_EVENTUALLY_OP => "SEventually",
+                            VPI_NEXTTIME_OP => "Nexttime",
+                            _ => "SNexttime",
+                        };
+                        let inner = self.lower_assertion_expr(ops[0], prefix);
+                        AssertionExpr::Unary {
+                            op: op_name.to_string(),
+                            expr: Box::new(inner),
+                        }
+                    }
+                    VPI_STRONG_OP | VPI_WEAK_OP if !ops.is_empty() => {
+                        let inner = self.lower_assertion_expr(ops[0], prefix);
+                        AssertionExpr::StrongWeak {
+                            expr: Box::new(inner),
+                        }
+                    }
+                    VPI_IF_OP | VPI_IF_ELSE_OP if ops.len() >= 2 => {
+                        let cond = self.lower_expr(ops[0], prefix);
+                        let if_expr = self.lower_assertion_expr(ops[1], prefix);
+                        let else_expr = ops
+                            .get(2)
+                            .map(|&eid| Box::new(self.lower_assertion_expr(eid, prefix)));
+                        AssertionExpr::Conditional {
+                            cond,
+                            if_expr: Box::new(if_expr),
+                            else_expr,
+                        }
+                    }
+                    VPI_CYCLE_DELAY_OP => {
+                        let mut elements = Vec::new();
+                        self.flatten_cycle_delay(id, prefix, &mut elements);
+                        AssertionExpr::SeqConcat { elements }
+                    }
+                    VPI_CONSEC_REPEAT_OP | VPI_GOTO_REPEAT_OP | VPI_NON_CONSEC_REPEAT_OP
+                        if ops.len() >= 2 =>
+                    {
+                        let kind = match op {
+                            VPI_GOTO_REPEAT_OP => "goto",
+                            VPI_NON_CONSEC_REPEAT_OP => "nonconsecutive",
+                            _ => "consecutive",
+                        };
+                        let (min, max) = self.extract_sva_range(ops[1]);
+                        let rep = SeqRepetition {
+                            kind: kind.to_string(),
+                            min,
+                            max,
+                        };
+                        let inner = self.lower_assertion_expr(ops[0], prefix);
+                        match inner {
+                            AssertionExpr::Simple {
+                                expr,
+                                repetition: None,
+                            } => AssertionExpr::Simple {
+                                expr,
+                                repetition: Some(rep),
+                            },
+                            other => AssertionExpr::SeqWithMatch {
+                                expr: Box::new(other),
+                                repetition: Some(rep),
+                            },
+                        }
+                    }
+                    _ => AssertionExpr::Simple {
+                        expr: self.lower_expr(id, prefix),
+                        repetition: None,
+                    },
+                }
+            }
+            _ => AssertionExpr::Simple {
+                expr: self.lower_expr(id, prefix),
+                repetition: None,
+            },
         }
     }
 
