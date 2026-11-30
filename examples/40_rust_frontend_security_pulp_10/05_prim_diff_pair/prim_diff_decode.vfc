@@ -1,0 +1,21 @@
+contract PrimDiffDecode for prim_diff_decode {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Rise and fall edge detections are mutually exclusive
+  invariant rise_fall_mutex:
+    !(rise_o && fall_o);
+
+  // Differential integrity fault is flagged whenever diff_pi == diff_ni (AsyncOn=0)
+  invariant detects_sigint:
+    (rst_ni && diff_pi == diff_ni) => sigint_o;
+
+  // Properly complementary inputs never flag a signal integrity error
+  invariant clean_diff_no_sigint:
+    (rst_ni && diff_pi != diff_ni) => !sigint_o;
+
+  cover sigint_hit: rst_ni && sigint_o;
+  cover rise_hit:   rst_ni && rise_o;
+}

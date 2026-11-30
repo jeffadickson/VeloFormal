@@ -1,0 +1,20 @@
+// Cameo.Formal specification for PULP `cc_fall_through_register`
+@contract(module = "cc_fall_through_register", clock = "posedge clk_i", reset = "!rst_ni")
+fn CcFallThroughReg() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    @require
+    let no_clr = !clr_i
+
+    @invariant
+    let reset_ready = !rst_ni => ready_o
+
+    @invariant
+    let stable_under_backpressure =
+        (!initstate && rst_ni && prev(rst_ni && valid_o && !ready_i))
+            => (valid_o && (data_o == prev(data_o)))
+
+    @cover
+    let handshake = rst_ni && valid_o && ready_i
+}

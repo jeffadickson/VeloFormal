@@ -312,6 +312,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 include_dirs: vec![base_dir.to_path_buf()],
                 params,
                 formal_mode: true,
+                frontend: vf_slang::Frontend::Auto,
             },
             inline_files,
         });

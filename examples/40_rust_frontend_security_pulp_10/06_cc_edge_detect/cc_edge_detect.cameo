@@ -1,0 +1,18 @@
+// Cameo.Formal specification for PULP `cc_edge_detect`
+@contract(module = "cc_edge_detect", clock = "posedge clk_i", reset = "!rst_ni")
+fn CcEdgeDetect() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    @invariant
+    let edges_mutex = !(re_o && fe_o)
+
+    @invariant
+    let reset_clears_edges = !rst_ni => (!re_o && !fe_o)
+
+    @cover
+    let rising_hit = rst_ni && re_o
+
+    @cover
+    let falling_hit = rst_ni && fe_o
+}

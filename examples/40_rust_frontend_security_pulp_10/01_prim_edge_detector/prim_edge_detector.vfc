@@ -1,0 +1,17 @@
+contract PrimEdgeDetector for prim_edge_detector {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Rising and falling edge pulses are mutually exclusive
+  invariant edges_mutex:
+    !(q_posedge_pulse_o && q_negedge_pulse_o);
+
+  // Reset clears synchronized state and pulses
+  invariant reset_clears:
+    !rst_ni => (!q_sync_o && !q_posedge_pulse_o && !q_negedge_pulse_o);
+
+  cover posedge_hit: rst_ni && q_posedge_pulse_o;
+  cover negedge_hit: rst_ni && q_negedge_pulse_o;
+}

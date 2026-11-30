@@ -1,0 +1,13 @@
+contract ServBufreg for serv_bufreg {
+  clock posedge i_clk;
+
+  // Data-bus address is always 4-byte aligned
+  invariant dbus_word_aligned:
+    o_dbus_adr[1:0] == 2'b00;
+
+  // Upper 30 bits of data-bus address always match o_ext_rs1
+  invariant dbus_matches_ext_rs1:
+    o_dbus_adr[31:2] == o_ext_rs1[31:2];
+
+  cover nonzero_adr: o_dbus_adr != 32'h0000_0000;
+}

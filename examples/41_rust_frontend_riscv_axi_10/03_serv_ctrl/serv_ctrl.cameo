@@ -1,0 +1,15 @@
+// Cameo.Formal specification for SERV RISC-V `serv_ctrl`
+@contract(module = "serv_ctrl", clock = "posedge clk", reset = "i_rst")
+fn ServCtrl() {
+    @require
+    let init_reset = initstate => i_rst
+
+    @invariant
+    let reset_loads_pc = (!initstate && prev(i_rst)) => (o_ibus_adr == 32'h0000_0000)
+
+    @invariant
+    let idle_holds_pc = (!initstate && prev(!i_rst && !i_pc_en)) => (o_ibus_adr == prev(o_ibus_adr))
+
+    @cover
+    let pc_advances = !initstate && !i_rst && (o_ibus_adr != prev(o_ibus_adr))
+}

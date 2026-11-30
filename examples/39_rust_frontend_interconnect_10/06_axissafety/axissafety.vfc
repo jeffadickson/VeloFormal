@@ -1,0 +1,16 @@
+contract AxisSafety for axissafety {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+  require quiet_in_reset: !S_AXI_ARESETN => !S_AXIS_TVALID;
+
+  invariant reset_clears_valid:
+    !S_AXI_ARESETN => (!M_AXIS_TVALID && !o_fault);
+
+  invariant m_axis_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY))
+      => (M_AXIS_TVALID && M_AXIS_TDATA == prev(M_AXIS_TDATA) && M_AXIS_TLAST == prev(M_AXIS_TLAST));
+
+  cover beat_ok: S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY;
+}

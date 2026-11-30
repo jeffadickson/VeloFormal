@@ -1,0 +1,16 @@
+contract ServCtrl for serv_ctrl {
+  clock posedge clk;
+  reset i_rst;
+
+  require init_reset: initstate => i_rst;
+
+  // Synchronous reset loads RESET_PC (32'h0000_0000)
+  invariant reset_loads_pc:
+    (!initstate && prev(i_rst)) => (o_ibus_adr == 32'h0000_0000);
+
+  // Disabled PC shift holds instruction bus address stable
+  invariant idle_holds_pc:
+    (!initstate && prev(!i_rst && !i_pc_en)) => (o_ibus_adr == prev(o_ibus_adr));
+
+  cover pc_advances: !initstate && !i_rst && (o_ibus_adr != prev(o_ibus_adr));
+}

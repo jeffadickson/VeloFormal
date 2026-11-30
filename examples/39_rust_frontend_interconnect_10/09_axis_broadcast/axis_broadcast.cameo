@@ -1,0 +1,22 @@
+// Cameo.Formal specification for Forencich `axis_broadcast` 1:N AXI-Stream broadcast
+@contract(module = "axis_broadcast", clock = "posedge clk", reset = "rst")
+fn AxisBroadcastF() {
+    @require
+    let init_reset = initstate => rst
+
+    @invariant
+    let reset_clears_valid = rst => (m_axis_tvalid == 2'b00)
+
+    @invariant
+    let ch0_stable =
+        (!initstate && !rst && prev(!rst && m_axis_tvalid[0] && !m_axis_tready[0]))
+            => (m_axis_tvalid[0] && (m_axis_tdata[7:0] == prev(m_axis_tdata[7:0])))
+
+    @invariant
+    let ch1_stable =
+        (!initstate && !rst && prev(!rst && m_axis_tvalid[1] && !m_axis_tready[1]))
+            => (m_axis_tvalid[1] && (m_axis_tdata[15:8] == prev(m_axis_tdata[15:8])))
+
+    @cover
+    let both_valid = !rst && m_axis_tvalid[0] && m_axis_tvalid[1]
+}

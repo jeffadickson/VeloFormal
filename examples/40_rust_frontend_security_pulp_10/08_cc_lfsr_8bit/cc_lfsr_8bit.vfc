@@ -1,0 +1,20 @@
+contract CcLfsr8Bit for cc_lfsr_8bit {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // One-hot output always has exactly 1 bit set (Width=8)
+  invariant oh_is_onehot:
+    (refill_way_oh_o == 8'h01) || (refill_way_oh_o == 8'h02) ||
+    (refill_way_oh_o == 8'h04) || (refill_way_oh_o == 8'h08) ||
+    (refill_way_oh_o == 8'h10) || (refill_way_oh_o == 8'h20) ||
+    (refill_way_oh_o == 8'h40) || (refill_way_oh_o == 8'h80);
+
+  // Disabled cycle holds output stable
+  invariant hold_when_disabled:
+    (!initstate && rst_ni && prev(rst_ni && !clr_i && !en_i))
+      => (refill_way_bin_o == prev(refill_way_bin_o));
+
+  cover advances_bin: !initstate && rst_ni && (refill_way_bin_o != prev(refill_way_bin_o));
+}

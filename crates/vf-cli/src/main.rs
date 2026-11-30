@@ -100,10 +100,19 @@ struct SourceArgs {
     /// Wide timer/counter FF name(s) to abstract to unconstrained symbolic next-state
     #[arg(long = "abstract-counter")]
     abstract_counters: Vec<String>,
+
+    /// SystemVerilog elaboration frontend: `slang` (C++ Slang) or `rust` (pure-Rust velosim-frontend/slang-rs, zero JSON)
+    #[arg(long, value_parser = ["auto", "slang", "rust"], default_value = "auto")]
+    frontend: String,
 }
 
 impl SourceArgs {
     fn to_compile_options(&self) -> CompileOptions {
+        let frontend = match self.frontend.as_str() {
+            "rust" => vf_slang::Frontend::Rust,
+            "slang" => vf_slang::Frontend::Slang,
+            _ => vf_slang::Frontend::Auto,
+        };
         CompileOptions {
             files: self.files.clone(),
             top: self.top.clone(),
@@ -111,6 +120,7 @@ impl SourceArgs {
             include_dirs: self.include_dirs.clone(),
             params: self.params.clone(),
             formal_mode: !self.no_formal,
+            frontend,
         }
     }
 

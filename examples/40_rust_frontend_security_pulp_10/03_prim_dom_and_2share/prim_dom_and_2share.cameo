@@ -1,0 +1,16 @@
+// Cameo.Formal specification for OpenTitan `prim_dom_and_2share` (side-channel masked AND)
+@contract(module = "prim_dom_and_2share", clock = "posedge clk_i", reset = "!rst_ni")
+fn PrimDomAnd2Share() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    // Unmasked output (q0_o ^ q1_o) equals (a0 ^ a1) & (b0 ^ b1) for ANY random mask z_i
+    @invariant
+    let dom_and_correct =
+        (!initstate && rst_ni && prev(rst_ni && z_valid_i) &&
+         (a0_i == prev(a0_i)) && (a1_i == prev(a1_i)) && (b0_i == prev(b0_i)) && (b1_i == prev(b1_i)))
+            => ((q0_o ^ q1_o) == ((a0_i ^ a1_i) & (b0_i ^ b1_i)))
+
+    @cover
+    let masked_and_nonzero = rst_ni && ((q0_o ^ q1_o) != 8'h00)
+}

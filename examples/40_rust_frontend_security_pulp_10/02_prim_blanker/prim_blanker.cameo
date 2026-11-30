@@ -1,0 +1,12 @@
+// Cameo.Formal specification for OpenTitan `prim_blanker`
+@contract(module = "prim_blanker")
+fn PrimBlanker() {
+    @invariant
+    let blanked_when_disabled = !en_i => (out_o == 8'h00)
+
+    @invariant
+    let passthrough_when_enabled = en_i => (out_o == in_i)
+
+    @cover
+    let nonzero_pass = en_i && (out_o != 8'h00)
+}

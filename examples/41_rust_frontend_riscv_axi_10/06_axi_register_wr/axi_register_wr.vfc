@@ -1,0 +1,24 @@
+contract AxiRegisterWr for axi_register_wr {
+  clock posedge clk;
+  reset rst;
+
+  require init_reset: initstate => rst;
+
+  invariant reset_clears_valids:
+    rst => (!m_axi_awvalid && !m_axi_wvalid && !s_axi_bvalid);
+
+  invariant aw_channel_stable:
+    (!initstate && !rst && prev(!rst && m_axi_awvalid && !m_axi_awready))
+      => (m_axi_awvalid && m_axi_awaddr == prev(m_axi_awaddr) && m_axi_awid == prev(m_axi_awid));
+
+  invariant w_channel_stable:
+    (!initstate && !rst && prev(!rst && m_axi_wvalid && !m_axi_wready))
+      => (m_axi_wvalid && m_axi_wdata == prev(m_axi_wdata) && m_axi_wlast == prev(m_axi_wlast));
+
+  invariant b_channel_stable:
+    (!initstate && !rst && prev(!rst && s_axi_bvalid && !s_axi_bready))
+      => (s_axi_bvalid && s_axi_bresp == prev(s_axi_bresp) && s_axi_bid == prev(s_axi_bid));
+
+  cover aw_handshake: !rst && m_axi_awvalid && m_axi_awready;
+  cover b_handshake:  !rst && s_axi_bvalid && s_axi_bready;
+}

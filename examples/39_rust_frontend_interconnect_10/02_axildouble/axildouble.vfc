@@ -1,0 +1,21 @@
+contract AxilDouble for axildouble {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+  require quiet_in_reset: !S_AXI_ARESETN => (!S_AXI_AWVALID && !S_AXI_WVALID && !S_AXI_ARVALID);
+
+  invariant reset_clears_valids:
+    !S_AXI_ARESETN => (!S_AXI_BVALID && !S_AXI_RVALID);
+
+  invariant b_channel_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY))
+      => (S_AXI_BVALID && S_AXI_BRESP == prev(S_AXI_BRESP));
+
+  invariant r_channel_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY))
+      => (S_AXI_RVALID && S_AXI_RDATA == prev(S_AXI_RDATA) && S_AXI_RRESP == prev(S_AXI_RRESP));
+
+  cover b_handshake: S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY;
+  cover r_handshake: S_AXI_ARESETN && S_AXI_RVALID && S_AXI_RREADY;
+}

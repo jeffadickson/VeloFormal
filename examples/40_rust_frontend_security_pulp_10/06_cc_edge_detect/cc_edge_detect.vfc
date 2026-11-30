@@ -1,0 +1,16 @@
+contract CcEdgeDetect for cc_edge_detect {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Rising and falling edge outputs are mutually exclusive
+  invariant edges_mutex:
+    !(re_o && fe_o);
+
+  invariant reset_clears_edges:
+    !rst_ni => (!re_o && !fe_o);
+
+  cover rising_hit:  rst_ni && re_o;
+  cover falling_hit: rst_ni && fe_o;
+}

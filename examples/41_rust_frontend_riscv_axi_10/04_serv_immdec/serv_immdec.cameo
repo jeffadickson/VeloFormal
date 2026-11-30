@@ -1,0 +1,18 @@
+// Cameo.Formal specification for SERV RISC-V `serv_immdec`
+@contract(module = "serv_immdec", clock = "posedge i_clk")
+fn ServImmdec() {
+    @invariant
+    let fetch_captures_rd =
+        (!initstate && prev(i_wb_en)) => (o_rd_addr == prev(i_wb_rdt[4:0]))
+
+    @invariant
+    let fetch_captures_rs1 =
+        (!initstate && prev(i_wb_en)) => (o_rs1_addr == prev(i_wb_rdt[12:8]))
+
+    @invariant
+    let fetch_captures_rs2 =
+        (!initstate && prev(i_wb_en)) => (o_rs2_addr == prev(i_wb_rdt[17:13]))
+
+    @cover
+    let nonzero_rd = o_rd_addr != 5'd0
+}

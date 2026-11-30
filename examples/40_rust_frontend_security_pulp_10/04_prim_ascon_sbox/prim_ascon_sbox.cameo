@@ -1,0 +1,18 @@
+// Cameo.Formal specification for OpenTitan `prim_ascon_sbox` (NIST Ascon 5-bit S-box)
+@contract(module = "prim_ascon_sbox")
+fn PrimAsconSbox() {
+    @invariant
+    let sbox_00 = (state_i == 5'h00) => (state_o == 5'h04)
+
+    @invariant
+    let sbox_01 = (state_i == 5'h01) => (state_o == 5'h0f)
+
+    @invariant
+    let sbox_0f = (state_i == 5'h0f) => (state_o == 5'h1e)
+
+    @invariant
+    let sbox_1f = (state_i == 5'h1f) => (state_o == 5'h1d)
+
+    @cover
+    let sbox_hit = (state_i == 5'h00) && (state_o == 5'h04)
+}

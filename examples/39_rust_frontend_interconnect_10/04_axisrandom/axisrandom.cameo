@@ -1,0 +1,20 @@
+// Cameo.Formal specification for ZipCPU `axisrandom` AXI-Stream LFSR PRNG
+@contract(module = "axisrandom", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxisRandom() {
+    @require
+    let init_reset = initstate => !S_AXI_ARESETN
+
+    @invariant
+    let reset_clears_valid = !S_AXI_ARESETN => !M_AXIS_TVALID
+
+    @invariant
+    let lfsr_nonzero = M_AXIS_TDATA != 32'h0000_0000
+
+    @invariant
+    let m_axis_stable =
+        (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY))
+            => (M_AXIS_TVALID && (M_AXIS_TDATA == prev(M_AXIS_TDATA)))
+
+    @cover
+    let prng_beat = S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY
+}

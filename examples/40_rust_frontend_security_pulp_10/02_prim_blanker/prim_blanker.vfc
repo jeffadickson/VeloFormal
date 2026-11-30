@@ -1,0 +1,11 @@
+contract PrimBlanker for prim_blanker {
+  // When disabled, output is forced to zero (side-channel blanking)
+  invariant blanked_when_disabled:
+    !en_i => (out_o == 8'h00);
+
+  // When enabled, output passes input transparently
+  invariant passthrough_when_enabled:
+    en_i => (out_o == in_i);
+
+  cover nonzero_pass: en_i && out_o != 8'h00;
+}

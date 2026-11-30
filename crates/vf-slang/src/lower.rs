@@ -1129,8 +1129,8 @@ impl Lowerer {
                 let else_locals = std::mem::replace(&mut self.local_exprs, base_locals);
                 self.cur_guard = saved_g;
 
-                self.merge_maps(cond_b, env, &then_env, &else_env);
-                self.merge_maps(cond_b, nba, &then_nba, &else_nba);
+                self.merge_maps(cond_b, env, &then_env, &else_env, false);
+                self.merge_maps(cond_b, nba, &then_nba, &else_nba, true);
                 if !then_locals.is_empty() || !else_locals.is_empty() {
                     let mut merged_locals = std::mem::take(&mut self.local_exprs);
                     self.merge_local_maps(cond_b, &mut merged_locals, &then_locals, &else_locals);
@@ -1264,8 +1264,8 @@ impl Lowerer {
                 for (cond, b_env, b_nba, b_locals) in branch_results.into_iter().rev() {
                     let prev_env = cur_env.clone();
                     let prev_nba = cur_nba.clone();
-                    self.merge_maps(cond, &mut cur_env, &b_env, &prev_env);
-                    self.merge_maps(cond, &mut cur_nba, &b_nba, &prev_nba);
+                    self.merge_maps(cond, &mut cur_env, &b_env, &prev_env, false);
+                    self.merge_maps(cond, &mut cur_nba, &b_nba, &prev_nba, true);
                     if !b_locals.is_empty() || !cur_locals.is_empty() {
                         let prev_locals = cur_locals.clone();
                         self.merge_local_maps(cond, &mut cur_locals, &b_locals, &prev_locals);
@@ -2021,6 +2021,7 @@ impl Lowerer {
         target: &mut HashMap<SignalId, ExprId>,
         then_map: &HashMap<SignalId, ExprId>,
         else_map: &HashMap<SignalId, ExprId>,
+        fallback_seq: bool,
     ) {
         let mut keys: Vec<SignalId> = then_map.keys().chain(else_map.keys()).copied().collect();
         keys.sort_by_key(|k| k.0);
@@ -2031,11 +2032,25 @@ impl Lowerer {
                 .get(&sig)
                 .copied()
                 .or_else(|| target.get(&sig).copied())
+                .or_else(|| {
+                    if fallback_seq {
+                        self.seq_drivers.get(&sig).map(|(e, _, _)| *e)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_else(|| self.module.sig_expr(sig));
             let e = else_map
                 .get(&sig)
                 .copied()
                 .or_else(|| target.get(&sig).copied())
+                .or_else(|| {
+                    if fallback_seq {
+                        self.seq_drivers.get(&sig).map(|(e, _, _)| *e)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_else(|| self.module.sig_expr(sig));
             let merged = self.module.mux(cond, t, e);
             target.insert(sig, merged);
@@ -2093,6 +2108,13 @@ impl Lowerer {
                 return Ok(target
                     .get(&sig)
                     .copied()
+                    .or_else(|| {
+                        if is_nba {
+                            self.seq_drivers.get(&sig).map(|(e, _, _)| *e)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_else(|| self.module.sig_expr(sig)));
             }
             if !is_nba {

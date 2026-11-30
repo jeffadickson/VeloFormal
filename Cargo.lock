@@ -196,6 +196,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "slang-rs"
+version = "0.1.0"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -326,6 +330,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "slang-rs",
  "vf-ir",
 ]
 

@@ -1,0 +1,19 @@
+contract AxisBroadcastF for axis_broadcast {
+  clock posedge clk;
+  reset rst;
+
+  require init_reset: initstate => rst;
+
+  invariant reset_clears_valid:
+    rst => (m_axis_tvalid == 2'b00);
+
+  invariant ch0_stable:
+    (!initstate && !rst && prev(!rst && m_axis_tvalid[0] && !m_axis_tready[0]))
+      => (m_axis_tvalid[0] && m_axis_tdata[7:0] == prev(m_axis_tdata[7:0]));
+
+  invariant ch1_stable:
+    (!initstate && !rst && prev(!rst && m_axis_tvalid[1] && !m_axis_tready[1]))
+      => (m_axis_tvalid[1] && m_axis_tdata[15:8] == prev(m_axis_tdata[15:8]));
+
+  cover both_valid: !rst && m_axis_tvalid[0] && m_axis_tvalid[1];
+}

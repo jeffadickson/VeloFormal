@@ -1,0 +1,24 @@
+// Cameo.Formal specification for SERV RISC-V `serv_bufreg2`
+@contract(module = "serv_bufreg2", clock = "posedge i_clk")
+fn ServBufreg2() {
+    @invariant
+    let load_captures_dat = (!initstate && prev(i_load)) => (o_dat == prev(i_dat))
+
+    @invariant
+    let lane0_select = (i_lsb == 2'd0) => (o_q == o_dat[0])
+
+    @invariant
+    let lane1_select = (i_lsb == 2'd1) => (o_q == o_dat[8])
+
+    @invariant
+    let lane2_select = (i_lsb == 2'd2) => (o_q == o_dat[16])
+
+    @invariant
+    let lane3_select = (i_lsb == 2'd3) => (o_q == o_dat[24])
+
+    @invariant
+    let op_b_mux = o_op_b == (if i_op_b_sel { i_rs2 } else { i_imm })
+
+    @cover
+    let loaded_nonzero = o_dat != 32'h0000_0000
+}

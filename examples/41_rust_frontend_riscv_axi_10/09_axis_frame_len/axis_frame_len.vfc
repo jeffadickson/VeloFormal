@@ -1,0 +1,16 @@
+contract AxisFrameLen for axis_frame_len {
+  clock posedge clk;
+  reset rst;
+
+  require init_reset: initstate => rst;
+
+  invariant reset_clears_valid:
+    rst => (!frame_len_valid && frame_len == 16'h0000);
+
+  // frame_len_valid only pulses after a tlast handshake
+  invariant valid_follows_tlast:
+    (!initstate && !rst && frame_len_valid)
+      => prev(monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast);
+
+  cover frame_measured: !rst && frame_len_valid && frame_len != 16'h0000;
+}

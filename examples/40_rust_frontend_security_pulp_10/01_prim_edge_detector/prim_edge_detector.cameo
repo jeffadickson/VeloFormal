@@ -1,0 +1,18 @@
+// Cameo.Formal specification for OpenTitan `prim_edge_detector`
+@contract(module = "prim_edge_detector", clock = "posedge clk_i", reset = "!rst_ni")
+fn PrimEdgeDetector() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    @invariant
+    let edges_mutex = !(q_posedge_pulse_o && q_negedge_pulse_o)
+
+    @invariant
+    let reset_clears = !rst_ni => (!q_sync_o && !q_posedge_pulse_o && !q_negedge_pulse_o)
+
+    @cover
+    let posedge_hit = rst_ni && q_posedge_pulse_o
+
+    @cover
+    let negedge_hit = rst_ni && q_negedge_pulse_o
+}

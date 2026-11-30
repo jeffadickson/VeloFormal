@@ -1,0 +1,11 @@
+contract AxisGfsm for axisgfsm {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+
+  invariant reset_clears_state:
+    !S_AXI_ARESETN => (!o_busy && !o_done && !o_err && !o_int);
+
+  cover starts_busy: S_AXI_ARESETN && o_busy;
+}

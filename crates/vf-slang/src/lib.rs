@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod lower;
+pub mod rust_frontend;
 
 use anyhow::{anyhow, bail, Result};
 use std::ffi::{CStr, CString};
@@ -17,6 +18,17 @@ extern "C" {
     fn vf_slang_free_string(ptr: *mut c_char);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Frontend {
+    /// Respect `VF_FRONTEND` env var (`rust` or `slang`), defaulting to C++ Slang.
+    #[default]
+    Auto,
+    /// Embedded C++ Slang frontend (via JSON bridge).
+    Slang,
+    /// Pure-Rust `velosim-frontend/rust` (`slang-rs`) UHDM frontend (zero C++, zero JSON).
+    Rust,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompileOptions {
     pub files: Vec<PathBuf>,
@@ -26,6 +38,8 @@ pub struct CompileOptions {
     pub params: Vec<String>,
     /// Define `FORMAL` preprocessor macro automatically (default: true).
     pub formal_mode: bool,
+    /// Select SystemVerilog elaboration frontend (`Auto`, `Slang`, or `Rust`).
+    pub frontend: Frontend,
 }
 
 impl CompileOptions {
@@ -34,6 +48,16 @@ impl CompileOptions {
             files,
             formal_mode: true,
             ..Default::default()
+        }
+    }
+
+    pub fn effective_frontend(&self) -> Frontend {
+        match self.frontend {
+            Frontend::Auto => match std::env::var("VF_FRONTEND").ok().as_deref() {
+                Some("rust" | "slang-rs" | "velosim") => Frontend::Rust,
+                _ => Frontend::Slang,
+            },
+            other => other,
         }
     }
 }
@@ -199,8 +223,13 @@ pub fn compile_to_ir_with_options(
     opts: &CompileOptions,
     inst: InstrumentOptions,
 ) -> Result<Module> {
-    let (json, _diag) = elaborate_json(opts)?;
-    let design: ast::ElaboratedDesign =
-        serde_json::from_str(&json).map_err(|e| anyhow!("failed to parse slang bridge JSON: {e}"))?;
+    let design = match opts.effective_frontend() {
+        Frontend::Rust => rust_frontend::elaborate_rust(opts)?,
+        Frontend::Slang | Frontend::Auto => {
+            let (json, _diag) = elaborate_json(opts)?;
+            serde_json::from_str(&json)
+                .map_err(|e| anyhow!("failed to parse slang bridge JSON: {e}"))?
+        }
+    };
     lower::lower_to_ir_with_options(&design, inst)
 }

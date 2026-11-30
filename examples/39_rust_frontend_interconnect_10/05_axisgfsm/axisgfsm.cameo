@@ -1,0 +1,12 @@
+// Cameo.Formal specification for ZipCPU `axisgfsm`
+@contract(module = "axisgfsm", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxisGfsm() {
+    @require
+    let init_reset = initstate => !S_AXI_ARESETN
+
+    @invariant
+    let reset_clears_state = !S_AXI_ARESETN => (!o_busy && !o_done && !o_err && !o_int)
+
+    @cover
+    let starts_busy = S_AXI_ARESETN && o_busy
+}

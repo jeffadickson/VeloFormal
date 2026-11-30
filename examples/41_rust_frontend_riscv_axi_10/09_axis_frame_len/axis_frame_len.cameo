@@ -1,0 +1,17 @@
+// Cameo.Formal specification for Forencich `axis_frame_len`
+@contract(module = "axis_frame_len", clock = "posedge clk", reset = "rst")
+fn AxisFrameLen() {
+    @require
+    let init_reset = initstate => rst
+
+    @invariant
+    let reset_clears_valid = rst => (!frame_len_valid && (frame_len == 16'h0000))
+
+    @invariant
+    let valid_follows_tlast =
+        (!initstate && !rst && frame_len_valid)
+            => prev(monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast)
+
+    @cover
+    let frame_measured = !rst && frame_len_valid && (frame_len != 16'h0000)
+}

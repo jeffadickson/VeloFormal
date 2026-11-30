@@ -1,0 +1,12 @@
+// Cameo.Formal specification for SERV RISC-V `serv_bufreg`
+@contract(module = "serv_bufreg", clock = "posedge i_clk")
+fn ServBufreg() {
+    @invariant
+    let dbus_word_aligned = o_dbus_adr[1:0] == 2'b00
+
+    @invariant
+    let dbus_matches_ext_rs1 = o_dbus_adr[31:2] == o_ext_rs1[31:2]
+
+    @cover
+    let nonzero_adr = o_dbus_adr != 32'h0000_0000
+}

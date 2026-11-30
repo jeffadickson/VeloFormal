@@ -1,0 +1,17 @@
+contract CcLossyValidToStream for cc_lossy_valid_to_stream {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+  require no_clr: !clr_i;
+
+  invariant reset_clears_valid:
+    !rst_ni => (!valid_o && !busy_o);
+
+  // Handshake stability under backpressure
+  invariant stable_under_backpressure:
+    (!initstate && rst_ni && prev(rst_ni && valid_o && !ready_i))
+      => (valid_o && data_o == prev(data_o));
+
+  cover stream_out: rst_ni && valid_o && ready_i;
+}

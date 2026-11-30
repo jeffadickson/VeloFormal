@@ -1,0 +1,19 @@
+contract CcLfsr16Bit for cc_lfsr_16bit {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // One-hot output is always non-zero and power-of-2
+  invariant oh_nonzero:
+    refill_way_oh_o != 8'h00;
+
+  invariant oh_is_onehot:
+    (refill_way_oh_o & (refill_way_oh_o - 8'h01)) == 8'h00;
+
+  invariant hold_when_disabled:
+    (!initstate && rst_ni && prev(rst_ni && !clr_i && !en_i))
+      => (refill_way_bin_o == prev(refill_way_bin_o));
+
+  cover advances_bin: !initstate && rst_ni && (refill_way_bin_o != prev(refill_way_bin_o));
+}

@@ -1,0 +1,21 @@
+contract AxisRandom for axisrandom {
+  clock posedge S_AXI_ACLK;
+  reset !S_AXI_ARESETN;
+
+  require init_reset: initstate => !S_AXI_ARESETN;
+
+  // Reset clears valid and seeds non-zero LFSR state
+  invariant reset_clears_valid:
+    !S_AXI_ARESETN => !M_AXIS_TVALID;
+
+  // LFSR PRNG must never lock up in the all-zero state
+  invariant lfsr_nonzero:
+    M_AXIS_TDATA != 32'h0000_0000;
+
+  // AXI-Stream output stability under backpressure
+  invariant m_axis_stable:
+    (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && M_AXIS_TVALID && !M_AXIS_TREADY))
+      => (M_AXIS_TVALID && M_AXIS_TDATA == prev(M_AXIS_TDATA));
+
+  cover prng_beat: S_AXI_ARESETN && M_AXIS_TVALID && M_AXIS_TREADY;
+}

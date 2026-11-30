@@ -1,0 +1,9 @@
+contract CcHeaviside for cc_heaviside {
+  // Heaviside thermometer mask (Width=8): mask_o == (1 << (x_i + 1)) - 1
+  invariant x0_mask: (x_i == 3'd0) => (mask_o == 8'b0000_0001);
+  invariant x3_mask: (x_i == 3'd3) => (mask_o == 8'b0000_1111);
+  invariant x7_mask: (x_i == 3'd7) => (mask_o == 8'b1111_1111);
+  invariant lsb_always_one: mask_o[0] == 1'b1;
+
+  cover full_mask: mask_o == 8'hFF;
+}

@@ -1,0 +1,17 @@
+// Cameo.Formal specification for Forencich `axis_cobs_encode`
+@contract(module = "axis_cobs_encode", clock = "posedge clk", reset = "rst")
+fn AxisCobsEncode() {
+    @require
+    let init_reset = initstate => rst
+
+    @invariant
+    let reset_clears_valid = rst => !m_axis_tvalid
+
+    @invariant
+    let m_axis_stable =
+        (!initstate && !rst && prev(!rst && m_axis_tvalid && !m_axis_tready))
+            => (m_axis_tvalid && (m_axis_tdata == prev(m_axis_tdata)) && (m_axis_tlast == prev(m_axis_tlast)))
+
+    @cover
+    let encoded_beat = !rst && m_axis_tvalid && m_axis_tready
+}

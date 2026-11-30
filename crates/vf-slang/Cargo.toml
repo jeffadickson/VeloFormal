@@ -9,3 +9,4 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vf-ir = { path = "../vf-ir" }
+slang = { package = "slang-rs", path = "../../../velosim-frontend/rust" }

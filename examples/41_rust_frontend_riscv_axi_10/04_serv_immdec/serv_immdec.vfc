@@ -1,0 +1,17 @@
+contract ServImmdec for serv_immdec {
+  clock posedge i_clk;
+
+  // Instruction fetch captures RISC-V rd, rs1, rs2 register indices
+  // Note: i_wb_rdt is declared [31:7] (width 25), so 0-based slices are:
+  // [11:7] -> [4:0], [19:15] -> [12:8], [24:20] -> [17:13]
+  invariant fetch_captures_rd:
+    (!initstate && prev(i_wb_en)) => (o_rd_addr == prev(i_wb_rdt[4:0]));
+
+  invariant fetch_captures_rs1:
+    (!initstate && prev(i_wb_en)) => (o_rs1_addr == prev(i_wb_rdt[12:8]));
+
+  invariant fetch_captures_rs2:
+    (!initstate && prev(i_wb_en)) => (o_rs2_addr == prev(i_wb_rdt[17:13]));
+
+  cover nonzero_rd: o_rd_addr != 5'd0;
+}

@@ -1,0 +1,25 @@
+// Cameo.Formal specification for ZipCPU `axil2axis`
+@contract(module = "axil2axis", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn Axil2Axis() {
+    @require
+    let init_reset = initstate => !S_AXI_ARESETN
+
+    @require
+    let quiet_in_reset = !S_AXI_ARESETN => (!S_AXI_AWVALID && !S_AXI_WVALID && !S_AXI_ARVALID)
+
+    @invariant
+    let reset_clears_valids = !S_AXI_ARESETN => (!S_AXI_BVALID && !S_AXI_RVALID && !M_AXIS_TVALID)
+
+    @invariant
+    let b_channel_stable =
+        (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_BVALID && !S_AXI_BREADY))
+            => (S_AXI_BVALID && (S_AXI_BRESP == prev(S_AXI_BRESP)))
+
+    @invariant
+    let r_channel_stable =
+        (!initstate && S_AXI_ARESETN && prev(S_AXI_ARESETN && S_AXI_RVALID && !S_AXI_RREADY))
+            => (S_AXI_RVALID && (S_AXI_RDATA == prev(S_AXI_RDATA)) && (S_AXI_RRESP == prev(S_AXI_RRESP)))
+
+    @cover
+    let b_handshake = S_AXI_ARESETN && S_AXI_BVALID && S_AXI_BREADY
+}

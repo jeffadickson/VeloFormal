@@ -1,0 +1,18 @@
+contract PrimDomAnd2Share for prim_dom_and_2share {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+
+  // Functional correctness of 2-share Domain-Oriented Masked AND gate:
+  // When inputs are held steady across 1 cycle with fresh mask z_valid_i,
+  // the unmasked output (q0_o ^ q1_o) equals (a0_i ^ a1_i) & (b0_i ^ b1_i)
+  // regardless of the random mask z_i!
+  invariant dom_and_correct:
+    (!initstate && rst_ni && prev(rst_ni && z_valid_i) &&
+     a0_i == prev(a0_i) && a1_i == prev(a1_i) && b0_i == prev(b0_i) && b1_i == prev(b1_i))
+      => ((q0_o ^ q1_o) == ((a0_i ^ a1_i) & (b0_i ^ b1_i)));
+
+  cover masked_and_nonzero:
+    rst_ni && ((q0_o ^ q1_o) != 8'h00);
+}

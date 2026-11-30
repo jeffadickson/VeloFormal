@@ -1,0 +1,15 @@
+contract AxisRateLimit for axis_rate_limit {
+  clock posedge clk;
+  reset rst;
+
+  require init_reset: initstate => rst;
+
+  invariant reset_clears_valid:
+    rst => !m_axis_tvalid;
+
+  invariant m_axis_stable:
+    (!initstate && !rst && prev(!rst && m_axis_tvalid && !m_axis_tready))
+      => (m_axis_tvalid && m_axis_tdata == prev(m_axis_tdata) && m_axis_tlast == prev(m_axis_tlast));
+
+  cover beat_out: !rst && m_axis_tvalid && m_axis_tready;
+}

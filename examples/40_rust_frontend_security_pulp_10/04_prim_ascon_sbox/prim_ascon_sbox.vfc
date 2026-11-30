@@ -1,0 +1,9 @@
+contract PrimAsconSbox for prim_ascon_sbox {
+  // Exact NIST Ascon 5-bit S-box lookup table invariants
+  invariant sbox_00: (state_i == 5'h00) => (state_o == 5'h04);
+  invariant sbox_01: (state_i == 5'h01) => (state_o == 5'h0f);
+  invariant sbox_0f: (state_i == 5'h0f) => (state_o == 5'h1e);
+  invariant sbox_1f: (state_i == 5'h1f) => (state_o == 5'h1d);
+
+  cover sbox_hit: state_i == 5'h00 && state_o == 5'h04;
+}

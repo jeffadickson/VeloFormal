@@ -1,0 +1,21 @@
+// Cameo.Formal specification for OpenTitan `prim_diff_decode`
+@contract(module = "prim_diff_decode", clock = "posedge clk_i", reset = "!rst_ni")
+fn PrimDiffDecode() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    @invariant
+    let rise_fall_mutex = !(rise_o && fall_o)
+
+    @invariant
+    let detects_sigint = (rst_ni && (diff_pi == diff_ni)) => sigint_o
+
+    @invariant
+    let clean_diff_no_sigint = (rst_ni && (diff_pi != diff_ni)) => !sigint_o
+
+    @cover
+    let sigint_hit = rst_ni && sigint_o
+
+    @cover
+    let rise_hit = rst_ni && rise_o
+}

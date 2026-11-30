@@ -1,0 +1,20 @@
+// Cameo.Formal specification for PULP `cc_lfsr_16bit`
+@contract(module = "cc_lfsr_16bit", clock = "posedge clk_i", reset = "!rst_ni")
+fn CcLfsr16Bit() {
+    @require
+    let init_reset = initstate => !rst_ni
+
+    @invariant
+    let oh_nonzero = refill_way_oh_o != 8'h00
+
+    @invariant
+    let oh_is_onehot = (refill_way_oh_o & (refill_way_oh_o - 8'h01)) == 8'h00
+
+    @invariant
+    let hold_when_disabled =
+        (!initstate && rst_ni && prev(rst_ni && !clr_i && !en_i))
+            => (refill_way_bin_o == prev(refill_way_bin_o))
+
+    @cover
+    let advances_bin = !initstate && rst_ni && (refill_way_bin_o != prev(refill_way_bin_o))
+}

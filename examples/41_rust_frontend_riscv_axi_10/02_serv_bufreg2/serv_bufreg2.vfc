@@ -1,0 +1,19 @@
+contract ServBufreg2 for serv_bufreg2 {
+  clock posedge i_clk;
+
+  // Parallel load captures i_dat into 32-bit o_dat on next cycle
+  invariant load_captures_dat:
+    (!initstate && prev(i_load)) => (o_dat == prev(i_dat));
+
+  // Byte-lane multiplexer selects exact bit according to i_lsb
+  invariant lane0_select: (i_lsb == 2'd0) => (o_q == o_dat[0]);
+  invariant lane1_select: (i_lsb == 2'd1) => (o_q == o_dat[8]);
+  invariant lane2_select: (i_lsb == 2'd2) => (o_q == o_dat[16]);
+  invariant lane3_select: (i_lsb == 2'd3) => (o_q == o_dat[24]);
+
+  // Operand B mux
+  invariant op_b_mux:
+    o_op_b == (i_op_b_sel ? i_rs2 : i_imm);
+
+  cover loaded_nonzero: o_dat != 32'h0000_0000;
+}

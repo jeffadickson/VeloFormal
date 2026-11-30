@@ -1,0 +1,18 @@
+contract CcFallThroughReg for cc_fall_through_register {
+  clock posedge clk_i;
+  reset !rst_ni;
+
+  require init_reset: initstate => !rst_ni;
+  require no_clr: !clr_i;
+
+  // Reset leaves register empty (ready to accept, not valid unless fall-through input is valid)
+  invariant reset_ready:
+    !rst_ni => ready_o;
+
+  // Handshake stability under backpressure
+  invariant stable_under_backpressure:
+    (!initstate && rst_ni && prev(rst_ni && valid_o && !ready_i))
+      => (valid_o && data_o == prev(data_o));
+
+  cover handshake: rst_ni && valid_o && ready_i;
+}
