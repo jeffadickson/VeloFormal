@@ -1890,16 +1890,21 @@ impl Lowerer {
                 width,
                 ..
             } => {
+                if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
+                    let base = target
+                        .get(&sig)
+                        .copied()
+                        .unwrap_or_else(|| self.module.sig_expr(sig));
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    target.insert(sig, updated);
+                    return Ok(());
+                }
                 if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(sig) = self.module.find_signal(name) {
-                        let base = target
-                            .get(&sig)
-                            .copied()
-                            .unwrap_or_else(|| self.module.sig_expr(sig));
+                    if let Some(&base) = self.local_exprs.get(name) {
                         let lo = *bit_offset as u32;
                         let hi = lo + *width - 1;
                         let updated = self.module.update_slice(base, hi, lo, rhs);
-                        target.insert(sig, updated);
+                        self.local_exprs.insert(name.clone(), updated);
                         return Ok(());
                     }
                 }
@@ -1913,7 +1918,27 @@ impl Lowerer {
                 range_right,
                 ..
             } => {
+                if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
+                    let base = target
+                        .get(&sig)
+                        .copied()
+                        .unwrap_or_else(|| self.module.sig_expr(sig));
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    target.insert(sig, updated);
+                    return Ok(());
+                }
                 if let Expr::Ref { name, .. } = value.as_ref() {
+                    if let Some(&base) = self.local_exprs.get(name) {
+                        let elem_w = (*width).max(1);
+                        if let Some(idx) = self.try_eval_i64(selector) {
+                            let elem_idx = self.normalize_bit_index(idx, *range_left, *range_right);
+                            let lo = elem_idx * elem_w;
+                            let hi = lo + elem_w - 1;
+                            let updated = self.module.update_slice(base, hi, lo, rhs);
+                            self.local_exprs.insert(name.clone(), updated);
+                            return Ok(());
+                        }
+                    }
                     if let Some(sig) = self.module.find_signal(name) {
                         let base = target
                             .get(&sig)
@@ -1979,6 +2004,15 @@ impl Lowerer {
                 range_right,
                 ..
             } => {
+                if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
+                    let base = target
+                        .get(&sig)
+                        .copied()
+                        .unwrap_or_else(|| self.module.sig_expr(sig));
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    target.insert(sig, updated);
+                    return Ok(());
+                }
                 let bounds: Option<(u32, u32)> = match (sel_kind.as_str(), left_const, right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(*l, *range_left, *range_right);
@@ -2014,6 +2048,11 @@ impl Lowerer {
                 if let Some((hi, lo)) = bounds {
                     match value.as_ref() {
                         Expr::Ref { name, .. } => {
+                            if let Some(&base) = self.local_exprs.get(name) {
+                                let updated = self.module.update_slice(base, hi, lo, rhs);
+                                self.local_exprs.insert(name.clone(), updated);
+                                return Ok(());
+                            }
                             if let Some(sig) = self.module.find_signal(name) {
                                 let base = target
                                     .get(&sig)
@@ -3046,6 +3085,12 @@ impl Lowerer {
                     acc = self.module.intern(width, ExprKind::Add(acc, bz));
                 }
                 Ok(acc)
+            }
+            "$isunknown" => {
+                if let Some(arg) = args.first() {
+                    let _ = self.lower_expr(arg, env)?;
+                }
+                Ok(self.module.c_bool(false))
             }
             other => bail!("unsupported system function call '{other}'"),
         }

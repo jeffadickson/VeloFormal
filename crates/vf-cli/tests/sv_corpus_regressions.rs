@@ -436,4 +436,104 @@ endmodule
     assert_eq!(v["reset"]["active_low"], false);
 }
 
+#[test]
+fn test_isunknown_sysfunc_lowers_to_false_in_two_state() {
+    let sv = write_temp_sv(
+        "isunknown_check.sv",
+        r#"
+module isunknown_check (
+    input  logic [7:0] a,
+    output logic [7:0] y
+);
+    assign y = a + 8'd1;
+    always_comb begin
+        assert(!$isunknown(y));
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_local_var_range_and_bit_slice_writes() {
+    let sv = write_temp_sv(
+        "local_slice_write.sv",
+        r#"
+module local_slice_write (
+    input  logic [3:0] hi,
+    input  logic [3:0] lo,
+    output logic [7:0] y
+);
+    always_comb begin
+        automatic logic [7:0] tmp;
+        tmp[7:4] = hi;
+        tmp[3:0] = lo;
+        tmp[0] = 1'b1;
+        y = tmp;
+    end
+    always_comb begin
+        assert(y == {hi, lo[3:1], 1'b1});
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_2d_packed_array_procedural_bit_select_write() {
+    let sv = write_temp_sv(
+        "packed_2d_proc.sv",
+        r#"
+module packed_2d_proc (
+    input  logic a,
+    input  logic b,
+    output logic [1:0][1:0] grid
+);
+    always_comb begin
+        grid = '0;
+        grid[0][1] = a;
+        grid[1][0] = b;
+    end
+    always_comb begin
+        assert(grid[0][1] == a);
+        assert(grid[1][0] == b);
+        assert(grid[0][0] == 1'b0);
+        assert(grid[1][1] == 1'b0);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+
 
