@@ -819,6 +819,7 @@ impl Lowerer {
                     self.add_named_property(PropertyKind::Assert, tag, cond_b, guard, loc);
                 }
 
+                let base_locals = self.local_exprs.clone();
                 let mut then_env = env.clone();
                 let mut then_nba = nba.clone();
                 self.cur_guard = then_guard;
@@ -831,6 +832,7 @@ impl Lowerer {
                     is_clocked,
                     clock,
                 )?;
+                let then_locals = std::mem::replace(&mut self.local_exprs, base_locals.clone());
 
                 let mut else_env = env.clone();
                 let mut else_nba = nba.clone();
@@ -846,7 +848,18 @@ impl Lowerer {
                         clock,
                     )?;
                 }
+                let else_locals = std::mem::replace(&mut self.local_exprs, base_locals);
                 self.cur_guard = saved_g;
+
+                for (k, base_v) in self.local_exprs.iter_mut() {
+                    let tv = then_locals.get(k).copied().unwrap_or(*base_v);
+                    let ev = else_locals.get(k).copied().unwrap_or(*base_v);
+                    if tv != ev {
+                        *base_v = self.module.mux(cond_b, tv, ev);
+                    } else {
+                        *base_v = tv;
+                    }
+                }
 
                 self.merge_maps(cond_b, env, &then_env, &else_env);
                 self.merge_maps(cond_b, nba, &then_nba, &else_nba);
@@ -1044,6 +1057,22 @@ impl Lowerer {
                     let v = self.lower_expr(e, env)?;
                     self.local_exprs.insert("$return".to_string(), v);
                 }
+                Ok(())
+            }
+            Stmt::VarDecl {
+                name,
+                width,
+                signed,
+                init,
+            } => {
+                let w = (*width).max(1);
+                let v = if let Some(init_e) = init {
+                    let raw = self.lower_expr(init_e, env)?;
+                    self.module.resize(raw, w, *signed)
+                } else {
+                    self.module.c_u64(w, 0)
+                };
+                self.local_exprs.insert(name.clone(), v);
                 Ok(())
             }
             Stmt::ExprStmt { .. } => Ok(()),
@@ -2307,6 +2336,60 @@ impl Lowerer {
                             _ => unreachable!(),
                         };
                         Ok(self.module.intern(*width, kind))
+                    }
+                    "Power" => {
+                        let w = (*width).max(1);
+                        let l_const = match &self.module.expr(l).kind {
+                            ExprKind::Const(c) => c.to_u64(),
+                            _ => None,
+                        };
+                        let r_const = match &self.module.expr(r).kind {
+                            ExprKind::Const(c) => c.to_u64(),
+                            _ => None,
+                        };
+                        if let (Some(base), Some(exp)) = (l_const, r_const) {
+                            let val = if exp == 0 {
+                                1u64
+                            } else if exp >= 64 {
+                                if base == 0 {
+                                    0
+                                } else if base == 1 {
+                                    1
+                                } else {
+                                    base.wrapping_pow(exp as u32)
+                                }
+                            } else {
+                                base.wrapping_pow(exp as u32)
+                            };
+                            Ok(self.module.c_u64(w, val))
+                        } else if l_const == Some(2) {
+                            let one = self.module.c_u64(w, 1);
+                            let sh = self.module.resize(r, w, false);
+                            Ok(self.module.intern(w, ExprKind::Shl(one, sh)))
+                        } else if let Some(base) = l_const.filter(|&b| b > 0 && b.is_power_of_two()) {
+                            let k = base.trailing_zeros() as u64;
+                            let one = self.module.c_u64(w, 1);
+                            let sh = self.module.resize(r, w, false);
+                            let kc = self.module.c_u64(w, k);
+                            let mul_sh = self.module.intern(w, ExprKind::Mul(sh, kc));
+                            Ok(self.module.intern(w, ExprKind::Shl(one, mul_sh)))
+                        } else if let Some(exp) = r_const.filter(|&e| e <= 64) {
+                            let mut acc = self.module.c_u64(w, 1);
+                            let mut base_e = self.module.resize(l, w, *signed || l_signed);
+                            let mut e = exp;
+                            while e > 0 {
+                                if (e & 1) != 0 {
+                                    acc = self.module.intern(w, ExprKind::Mul(acc, base_e));
+                                }
+                                e >>= 1;
+                                if e > 0 {
+                                    base_e = self.module.intern(w, ExprKind::Mul(base_e, base_e));
+                                }
+                            }
+                            Ok(acc)
+                        } else {
+                            bail!("unsupported non-constant Power operator")
+                        }
                     }
                     other => bail!("unsupported binary operator '{other}'"),
                 }

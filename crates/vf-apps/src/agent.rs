@@ -66,16 +66,40 @@ pub struct RtlInspection {
 pub fn inspect_module(m: &Module) -> RtlInspection {
     let mut clocks: Vec<String> = Vec::new();
     let mut clock_set: HashSet<String> = HashSet::new();
+    // Build a direct wire-aliasing map (dst -> src) to trace hierarchical clock wires back to top-level input ports.
+    let mut wire_src: std::collections::HashMap<vf_ir::SignalId, vf_ir::SignalId> =
+        std::collections::HashMap::new();
+    for a in &m.comb {
+        if let ExprKind::Signal(src) = m.expr(a.value).kind {
+            wire_src.insert(a.signal, src);
+        }
+    }
+    let resolve_top_clock = |mut sid: vf_ir::SignalId| -> String {
+        let mut hops = 0;
+        while m.signal(sid).kind != SignalKind::Input && hops < 16 {
+            if let Some(&prev) = wire_src.get(&sid) {
+                sid = prev;
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+        m.signal(sid).name.clone()
+    };
+
     for s in &m.signals {
-        if s.is_clock && !s.name.starts_with('$') && clock_set.insert(s.name.clone()) {
-            clocks.push(s.name.clone());
+        if s.is_clock && !s.name.starts_with('$') {
+            let cname = resolve_top_clock(s.id);
+            if !cname.starts_with('$') && clock_set.insert(cname.clone()) {
+                clocks.push(cname);
+            }
         }
     }
     for ff in &m.ffs {
         if let Some(c) = ff.clock {
-            let cname = &m.signal(c.signal).name;
+            let cname = resolve_top_clock(c.signal);
             if !cname.starts_with('$') && clock_set.insert(cname.clone()) {
-                clocks.push(cname.clone());
+                clocks.push(cname);
             }
         }
     }
@@ -110,23 +134,51 @@ pub fn inspect_module(m: &Module) -> RtlInspection {
     }
 
     // Auto-detect reset port and active polarity.
-    let reset = ["rst", "rst_n", "reset", "reset_n", "presetn", "aresetn"]
-        .iter()
-        .find_map(|cand| {
-            m.signals.iter().find(|s| {
-                s.kind == SignalKind::Input
-                    && s.width == 1
-                    && s.name.eq_ignore_ascii_case(cand)
-            })
+    let reset = [
+        "rst",
+        "rst_n",
+        "rst_ni",
+        "rst_i",
+        "rstn",
+        "rstn_i",
+        "reset",
+        "reset_n",
+        "reset_ni",
+        "reset_i",
+        "presetn",
+        "aresetn",
+        "hresetn",
+        "arst_ni",
+        "arst_n",
+        "srst_ni",
+        "srst_i",
+        "nrst",
+        "nreset",
+        "s_axi_aresetn",
+        "m_axi_aresetn",
+    ]
+    .iter()
+    .find_map(|cand| {
+        m.signals.iter().find(|s| {
+            s.kind == SignalKind::Input
+                && s.width == 1
+                && s.name.eq_ignore_ascii_case(cand)
         })
-        .map(|s| {
-            let lo = s.name.to_ascii_lowercase();
-            let active_low = lo.ends_with("_n") || lo.ends_with("resetn") || lo == "rstn";
-            ResetInfo {
-                name: s.name.clone(),
-                active_low,
-            }
-        });
+    })
+    .map(|s| {
+        let lo = s.name.to_ascii_lowercase();
+        let active_low = lo.ends_with("_n")
+            || lo.ends_with("_ni")
+            || lo.ends_with("resetn")
+            || lo.ends_with("rstn")
+            || lo.ends_with("rstn_i")
+            || lo.starts_with("nrst")
+            || lo.starts_with("nreset");
+        ResetInfo {
+            name: s.name.clone(),
+            active_low,
+        }
+    });
 
     let mut registers = Vec::new();
     let mut fsm_candidates = Vec::new();

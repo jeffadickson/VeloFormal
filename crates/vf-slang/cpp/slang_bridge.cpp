@@ -821,7 +821,21 @@ public:
                 break;
             }
             case StatementKind::VariableDeclaration: {
-                jw.writeProperty("kind"); jw.writeValue(std::string_view("empty"));
+                const auto& vd = stmt.as<VariableDeclStatement>();
+                const auto& var = vd.symbol;
+                const auto& t = var.getType();
+                uint32_t width = t.isIntegral() ? static_cast<uint32_t>(t.getBitWidth()) : 1;
+                if (width == 0) width = 1;
+                bool isSigned = t.isSigned();
+                auto it = symNames.find(&var);
+                std::string name = (it != symNames.end()) ? it->second : std::string(var.name);
+                jw.writeProperty("kind"); jw.writeValue(std::string_view("var_decl"));
+                jw.writeProperty("name"); jw.writeValue(name);
+                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                jw.writeProperty("signed"); jw.writeValue(isSigned);
+                if (const auto* init = var.getInitializer()) {
+                    jw.writeProperty("init"); emitExpr(*init);
+                }
                 break;
             }
             default:
@@ -1205,11 +1219,16 @@ extern "C" int32_t vf_slang_elaborate(
             }
         }
 
+        driver.textDiagClient->clear();
         driver.diagEngine.clearCounts();
         for (auto& d : diags) {
             driver.diagEngine.issue(d);
         }
         std::string diagText = driver.textDiagClient->getString();
+        if (diagText.empty() && !diags.empty()) {
+            const SourceManager* sm = compilation->getSourceManager();
+            diagText = DiagnosticEngine::reportAll(sm ? *sm : driver.sourceManager, diags);
+        }
         if (out_diag && !diagText.empty()) {
             *out_diag = dupString(diagText);
         }

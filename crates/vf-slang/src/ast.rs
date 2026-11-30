@@ -132,6 +132,13 @@ pub enum Stmt {
     Return {
         expr: Option<Expr>,
     },
+    VarDecl {
+        name: String,
+        width: u32,
+        #[serde(default)]
+        signed: bool,
+        init: Option<Expr>,
+    },
     Unsupported {
         #[serde(default)]
         loc: String,
