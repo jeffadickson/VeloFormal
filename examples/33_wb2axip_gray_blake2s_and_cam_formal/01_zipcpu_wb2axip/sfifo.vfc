@@ -1,0 +1,32 @@
+// VeloFormal .vfc v1.1 Contract — ZipCPU/wb2axip Synchronous FIFO (`sfifo.v`, --no-formal)
+// Proves empty/full mutual exclusion, exact fill bounds (0..16), reset safety, and
+// 1-cycle fill increment/decrement accounting on verbatim upstream RTL.
+contract ZipCpuSfifo for sfifo {
+    clock posedge i_clk;
+    reset i_reset;
+
+    require init_reset: initstate => i_reset;
+
+    // 1. Synchronous reset empties the FIFO
+    invariant reset_empties_fifo:
+        (!initstate && prev(i_reset)) => (o_empty && !o_full && o_fill == 5'd0);
+
+    // 2. Empty and full are mutually exclusive, and match exact fill counts (depth = 16)
+    invariant empty_iff_fill_zero: o_empty == (o_fill == 5'd0);
+    invariant full_iff_fill_max:   o_full  == (o_fill == 5'd16);
+    invariant fill_in_bounds:      o_fill <= 5'd16;
+
+    // 3. Exact 1-cycle fill accounting on push-only, pop-only, and idle/simultaneous push+pop
+    let w_acc = prev(i_wr) && !prev(o_full);
+    let r_acc = prev(i_rd) && !prev(o_empty);
+
+    invariant fill_step_push_only:
+        (!initstate && !prev(i_reset) && w_acc && !r_acc) => (o_fill == prev(o_fill) + 5'd1);
+    invariant fill_step_pop_only:
+        (!initstate && !prev(i_reset) && !w_acc && r_acc) => (o_fill == prev(o_fill) - 5'd1);
+    invariant fill_step_hold:
+        (!initstate && !prev(i_reset) && (w_acc == r_acc)) => (o_fill == prev(o_fill));
+
+    cover witness_full:  o_full;
+    cover witness_empty: !initstate && o_empty;
+}

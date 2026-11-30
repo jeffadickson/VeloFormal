@@ -1,0 +1,15 @@
+// VeloFormal .vfc v1.1 Contract — PULP common_cells 16-bit Gray Code Converters
+// Exhaustive proof across ALL 2^16 16-bit CDC pointer values:
+//   1. Exact bijection: gray2bin(bin2gray(x)) == x  AND  bin2gray(gray2bin(g)) == g
+//   2. Unit-distance CDC safety: bin2gray(x) ^ bin2gray(x + 1) is STRICTLY one-hot
+//      (Hamming distance == 1 for every adjacent increment, including 0xFFFF -> 0x0000!)
+contract PulpGrayCode16 for gray_code_16_harness {
+    let diff = gray_o ^ gray_next_o;
+
+    invariant bin_to_gray_to_bin_identity:  bin_roundtrip_o == bin_i;
+    invariant gray_to_bin_to_gray_identity: gray_roundtrip_o == gray_i;
+    invariant unit_hamming_distance:        (diff != 16'd0) && ((diff & (diff - 16'd1)) == 16'd0);
+
+    cover witness_wraparound: bin_i == 16'hFFFF && diff == 16'h8000;
+    cover witness_mid:        bin_i == 16'h1234 && bin_roundtrip_o == bin_i;
+}

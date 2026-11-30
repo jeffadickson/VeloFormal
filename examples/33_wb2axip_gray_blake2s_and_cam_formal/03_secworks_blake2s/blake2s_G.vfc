@@ -1,0 +1,31 @@
+// VeloFormal .vfc v1.1 Contract — secworks/blake2s RFC 7693 §3.1 G Mixing Function (`blake2s_G.v`)
+// Exhaustive bit-exact equivalence across ALL 2^192 combinations of 32-bit (a, b, c, d, m0, m1).
+contract SecworksBlake2sG for blake2s_G {
+    // RFC 7693 Section 3.1 BLAKE2s G(a, b, c, d, m0, m1):
+    //   a = a + b + m0; d = (d ^ a) >>> 16;
+    //   c = c + d;      b = (b ^ c) >>> 12;
+    //   a = a + b + m1; d = (d ^ a) >>> 8;
+    //   c = c + d;      b = (b ^ c) >>> 7;
+    let a1   = a + b + m0;
+    let d1_x = d ^ a1;
+    let d1   = {d1_x[15:0], d1_x[31:16]};
+
+    let c1   = c + d1;
+    let b1_x = b ^ c1;
+    let b1   = {b1_x[11:0], b1_x[31:12]};
+
+    let a2   = a1 + b1 + m1;
+    let d2_x = d1 ^ a2;
+    let d2   = {d2_x[7:0], d2_x[31:8]};
+
+    let c2   = c1 + d2;
+    let b2_x = b1 ^ c2;
+    let b2   = {b2_x[6:0], b2_x[31:7]};
+
+    invariant rfc7693_a_exact: a_prim == a2;
+    invariant rfc7693_b_exact: b_prim == b2;
+    invariant rfc7693_c_exact: c_prim == c2;
+    invariant rfc7693_d_exact: d_prim == d2;
+
+    cover witness_nonzero_mix: a == 32'h6A09E667 && b == 32'hBB67AE85 && m0 == 32'h61626300 && a_prim == a2;
+}

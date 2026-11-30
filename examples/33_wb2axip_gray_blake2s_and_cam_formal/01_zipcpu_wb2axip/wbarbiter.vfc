@@ -1,0 +1,32 @@
+// VeloFormal .vfc v1.1 Contract — ZipCPU/wb2axip Wishbone B4 2-Master Arbiter (`wbarbiter.v`, --no-formal)
+// Proves mutual exclusion of master A / master B ack & err responses, stall discipline,
+// bus-cycle conservation, and Wishbone B4 `o_stb => o_cyc` on verbatim upstream RTL.
+contract ZipCpuWbArbiter for wbarbiter {
+    clock posedge i_clk;
+    reset i_reset;
+
+    // Standard Wishbone B4 assumptions: stb implies cyc, slave ack implies cyc
+    require wb_a_stb_implies_cyc: i_a_stb => i_a_cyc;
+    require wb_b_stb_implies_cyc: i_b_stb => i_b_cyc;
+    require wb_slave_ack_requires_cyc: i_ack => o_cyc;
+
+    // 1. Mutual exclusion: slave ack and err can NEVER be routed to both masters simultaneously
+    invariant mutex_ack: !(o_a_ack && o_b_ack);
+    invariant mutex_err: !(o_a_err && o_b_err);
+
+    // 2. At least one master is stalled whenever the downstream slave is stalled
+    invariant slave_stall_propagates: i_stall => (o_a_stall && o_b_stall);
+
+    // 3. No spurious downstream cycle when neither master requests the bus
+    invariant no_spurious_cyc: (!i_a_cyc && !i_b_cyc) => !o_cyc;
+
+    // 4. Wishbone B4 protocol: downstream o_stb implies o_cyc
+    invariant wb_out_stb_implies_cyc: o_stb => o_cyc;
+
+    // 5. Ack only routed to a master whose cycle is active
+    invariant ack_a_requires_cyc: o_a_ack => i_a_cyc;
+    invariant ack_b_requires_cyc: o_b_ack => i_b_cyc;
+
+    cover witness_grant_a: o_a_ack && !o_b_ack;
+    cover witness_grant_b: o_b_ack && !o_a_ack;
+}

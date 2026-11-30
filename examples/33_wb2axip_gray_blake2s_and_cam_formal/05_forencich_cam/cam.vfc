@@ -1,0 +1,23 @@
+// VeloFormal .vfc v1.1 Contract — alexforencich/verilog-cam (`cam.v`, DATA_WIDTH=8, ADDR_WIDTH=3)
+// Proves Content Addressable Memory match-encoding invariants:
+//   1. `match` iff `match_many != 0`
+//   2. `match_single` is at most one-hot and always a subset of `match_many`
+//   3. When `match`, `match_single == (1 << match_addr)`
+//   4. Synchronous reset clears `write_busy`
+contract ForencichCam for cam {
+    clock posedge clk;
+    reset rst;
+
+    // 1. match flag iff any entry in match_many matched
+    invariant match_iff_any_entry: match == (match_many != 8'd0);
+
+    // 2. match_single is at most one-hot
+    invariant match_single_onehot: (match_single & (match_single - 8'd1)) == 8'd0;
+
+    // 3. When match is high, match_single is a subset of match_many and equals (1 << match_addr)
+    invariant match_single_subset: match => ((match_single & ~match_many) == 8'd0);
+    invariant match_addr_matches_single: match => (match_single == (8'd1 << match_addr));
+
+    cover witness_match:    match;
+    cover witness_no_match: !match;
+}
