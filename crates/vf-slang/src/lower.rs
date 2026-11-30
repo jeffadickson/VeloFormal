@@ -3187,7 +3187,8 @@ fn collapse_slice_concat_inner(
                         let sliced = if sub_hi == pw - 1 && sub_lo == 0 {
                             p
                         } else {
-                            module.slice(p, sub_hi, sub_lo)
+                            let s = module.slice(p, sub_hi, sub_lo);
+                            collapse_slice_concat_inner(module, s, cache)
                         };
                         out_parts.push(sliced);
                     }

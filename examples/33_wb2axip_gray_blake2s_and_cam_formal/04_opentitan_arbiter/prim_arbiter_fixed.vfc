@@ -1,0 +1,15 @@
+// VeloFormal .vfc v1.1 Contract — OpenTitan Fixed-Priority Binary-Tree Arbiter (`prim_arbiter_fixed.sv`, N=8)
+// Proves mutual exclusion, grant-subset-of-request, valid_o == |req_i, work-conserving,
+// exact idx_o encoding, and strict fixed-priority ordering (port 0 highest priority).
+contract OpenTitanArbiterFixed for prim_arbiter_fixed {
+    invariant mutex_at_most_onehot:  (gnt_o & (gnt_o - 8'd1)) == 8'd0;
+    invariant grant_subset_of_req:   (gnt_o & ~req_i) == 8'd0;
+    invariant valid_iff_any_req:     valid_o == (req_i != 8'd0);
+    invariant work_conserving:       (gnt_o != 8'd0) == (valid_o && ready_i);
+    invariant idx_matches_gnt:       (gnt_o != 8'd0) => (gnt_o == (8'd1 << idx_o));
+    invariant strict_fixed_priority: valid_o => ((req_i & ((8'd1 << idx_o) - 8'd1)) == 8'd0);
+
+    cover witness_port0_wins: gnt_o == 8'b0000_0001;
+    cover witness_port7_wins: gnt_o == 8'b1000_0000;
+    cover witness_stalled:    valid_o && !ready_i && gnt_o == 8'd0;
+}

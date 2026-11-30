@@ -548,11 +548,19 @@ impl Module {
 
     pub fn concat(&mut self, parts: Vec<ExprId>) -> ExprId {
         assert!(!parts.is_empty(), "concat requires at least one part");
-        if parts.len() == 1 {
-            return parts[0];
+        let mut flat = Vec::with_capacity(parts.len());
+        for p in parts {
+            if let ExprKind::Concat(sub) = &self.expr(p).kind {
+                flat.extend_from_slice(sub);
+            } else {
+                flat.push(p);
+            }
         }
-        let total: u32 = parts.iter().map(|&p| self.width(p)).sum();
-        self.intern(total, ExprKind::Concat(parts))
+        if flat.len() == 1 {
+            return flat[0];
+        }
+        let total: u32 = flat.iter().map(|&p| self.width(p)).sum();
+        self.intern(total, ExprKind::Concat(flat))
     }
 
     pub fn slice(&mut self, expr: ExprId, hi: u32, lo: u32) -> ExprId {

@@ -148,6 +148,26 @@ fn target_04_opentitan_prim_arbiter_ppc() {
     ]);
     assert_eq!(code, 0, "prim_arbiter_ppc.vfc failed:\n{out}");
     assert!(out.contains("PROVED"), "expected PROVED:\n{out}");
+
+    let (code, out) = run_vf(&[
+        "contract",
+        "-I",
+        "examples/30_ecc_rvc_arbiter_and_crypto_formal/02_ibex_rvc_decoder",
+        "-D",
+        "SYNTHESIS",
+        &format!("{dir}/prim_arbiter_fixed.sv"),
+        "--top",
+        "prim_arbiter_fixed",
+        "--spec",
+        &format!("{dir}/prim_arbiter_fixed.vfc"),
+        "--solver",
+        solver,
+        "--depth",
+        "2",
+        "--vacuity",
+    ]);
+    assert_eq!(code, 0, "prim_arbiter_fixed.vfc failed:\n{out}");
+    assert!(out.contains("PROVED"), "expected PROVED:\n{out}");
 }
 
 #[test]
