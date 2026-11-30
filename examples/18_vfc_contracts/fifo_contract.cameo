@@ -1,0 +1,10 @@
+// Cameo.Formal specification for `fifo_rtl`
+@contract(module = "fifo_rtl", clock = "posedge clk", reset = "rst")
+fn FifoIntegrity() {
+    @invariant
+    let not_full_and_empty = !(full && empty)
+    @cover
+    let reaches_full = full
+    @use
+    fifo_scoreboard(wr_en, wr_data, rd_en, rd_data, full, empty, 4)
+}

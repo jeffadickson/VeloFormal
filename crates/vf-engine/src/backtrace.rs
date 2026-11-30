@@ -10,6 +10,8 @@ pub struct BacktraceEvent {
     pub role: &'static str,
     pub prev_val: Option<String>,
     pub new_val: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +96,11 @@ pub fn compute_cex_backtrace(
             }
             let val_str = format_val(bits);
             let role = roles.get(name).copied().unwrap_or("signal");
+            let source = m
+                .signal_by_name
+                .get(name)
+                .and_then(|&sid| m.signal_source(sid))
+                .map(String::from);
             match prev_map.get(name) {
                 None => {
                     // Record cycle-0 non-zero inputs/regs or all failing-cycle values when failing_cycle == 0.
@@ -105,6 +112,7 @@ pub fn compute_cex_backtrace(
                             role,
                             prev_val: None,
                             new_val: val_str.clone(),
+                            source,
                         });
                     }
                 }
@@ -115,6 +123,7 @@ pub fn compute_cex_backtrace(
                         role,
                         prev_val: Some(prev.clone()),
                         new_val: val_str.clone(),
+                        source,
                     });
                 }
                 _ => {}

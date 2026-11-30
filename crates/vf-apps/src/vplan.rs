@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use vf_dsl::{lower_contract_to_ir, parse_contract, ContractRole};
+use vf_dsl::{lower_contract_to_ir, ContractRole};
 use vf_engine::kind::ProveOutcome;
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
 use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks};
@@ -251,7 +251,7 @@ pub fn run_vplan(plan: &VerificationPlan, base_dir: &Path) -> Result<Verificatio
                     bail!("vplan requirement '{}' (contract) missing spec_file", req.id);
                 };
                 let spec_txt = fs::read_to_string(&sf)?;
-                let contract = parse_contract(&spec_txt)?;
+                let contract = vf_cameo::parse_spec_str(&spec_txt, None)?;
                 let mut opts = CompileOptions::for_files(rtl_files);
                 opts.top = req.top.clone().or_else(|| Some(contract.target_module.clone()));
                 let mut base = compile_to_ir(&opts)?;
@@ -290,7 +290,7 @@ pub fn run_vplan(plan: &VerificationPlan, base_dir: &Path) -> Result<Verificatio
                     bail!("vplan requirement '{}' (audit) missing spec_file", req.id);
                 };
                 let spec_txt = fs::read_to_string(&sf)?;
-                let contract = parse_contract(&spec_txt)?;
+                let contract = vf_cameo::parse_spec_str(&spec_txt, None)?;
                 let mut opts = CompileOptions::for_files(rtl_files);
                 opts.top = req.top.clone().or_else(|| Some(contract.target_module.clone()));
                 let mut base = compile_to_ir(&opts)?;

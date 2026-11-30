@@ -12,6 +12,11 @@ pub enum AccessPolicy {
     Ro,
     W1c,
     W1s,
+    W0c,
+    W0s,
+    W1t,
+    Rc,
+    Rs,
     Wo,
 }
 
@@ -22,8 +27,15 @@ impl AccessPolicy {
             "RO" | "R" => Ok(Self::Ro),
             "W1C" => Ok(Self::W1c),
             "W1S" => Ok(Self::W1s),
+            "W0C" => Ok(Self::W0c),
+            "W0S" => Ok(Self::W0s),
+            "W1T" => Ok(Self::W1t),
+            "RC" => Ok(Self::Rc),
+            "RS" => Ok(Self::Rs),
             "WO" | "W" => Ok(Self::Wo),
-            other => bail!("unsupported register access policy '{other}' (expected RW, RO, W1C, W1S, WO)"),
+            other => bail!(
+                "unsupported register access policy '{other}' (expected RW, RO, W1C, W1S, W0C, W0S, W1T, RC, RS, WO)"
+            ),
         }
     }
 
@@ -33,6 +45,11 @@ impl AccessPolicy {
             Self::Ro => "RO",
             Self::W1c => "W1C",
             Self::W1s => "W1S",
+            Self::W0c => "W0C",
+            Self::W0s => "W0S",
+            Self::W1t => "W1T",
+            Self::Rc => "RC",
+            Self::Rs => "RS",
             Self::Wo => "WO",
         }
     }
@@ -54,6 +71,9 @@ pub enum RegProtocol {
     #[default]
     Raw,
     Apb,
+    Axi4Lite,
+    TileLinkUl,
+    WishboneB4,
 }
 
 impl RegProtocol {
@@ -61,7 +81,12 @@ impl RegProtocol {
         match s.trim().to_ascii_lowercase().as_str() {
             "raw" | "simple" | "" => Ok(Self::Raw),
             "apb" | "apb3" | "apb4" => Ok(Self::Apb),
-            other => bail!("unsupported regcheck bus protocol '{other}' (expected raw or apb)"),
+            "axi4_lite" | "axi4-lite" | "axil" | "axi" => Ok(Self::Axi4Lite),
+            "tilelink_ul" | "tilelink-ul" | "tlul" | "tl-ul" => Ok(Self::TileLinkUl),
+            "wishbone" | "wishbone_b4" | "wishbone-b4" | "wb" => Ok(Self::WishboneB4),
+            other => bail!(
+                "unsupported regcheck bus protocol '{other}' (expected raw, apb, axi4_lite, tilelink_ul, or wishbone_b4)"
+            ),
         }
     }
 }
@@ -576,12 +601,36 @@ fn resolve_bus(m: &Module, cfg: &RegBusConfig) -> Result<ResolvedBus> {
         bail!("regcheck: could not auto-detect {role} signal (tried {defaults:?}); pass --{role}")
     };
 
-    let rst = find_any(&cfg.rst, &["rst", "rst_n", "reset", "reset_n", "presetn"], "rst")?;
+    let rst = find_any(
+        &cfg.rst,
+        &["rst", "rst_n", "reset", "reset_n", "presetn", "aresetn", "rst_i", "rst_ni"],
+        "rst",
+    )?;
     let rst_name = m.signal(rst).name.to_ascii_lowercase();
     let rst_active_low = cfg.rst_active_low.unwrap_or_else(|| {
-        rst_name.ends_with("_n") || rst_name.ends_with("resetn") || rst_name == "rstn"
+        rst_name.ends_with("_n")
+            || rst_name.ends_with("_ni")
+            || rst_name.ends_with("resetn")
+            || rst_name == "rstn"
     });
-    let wr_en = find_any(&cfg.wr_en, &["wr_en", "we", "write_en", "pwrite"], "wr-en")?;
+    let wr_en = match cfg.protocol {
+        RegProtocol::Axi4Lite => find_any(
+            &cfg.wr_en,
+            &["awvalid", "s_axi_awvalid", "wr_en", "we"],
+            "wr-en",
+        )?,
+        RegProtocol::TileLinkUl => find_any(
+            &cfg.wr_en,
+            &["a_opcode", "tl_a_opcode", "wr_en", "we"],
+            "wr-en",
+        )?,
+        RegProtocol::WishboneB4 => find_any(
+            &cfg.wr_en,
+            &["we_i", "wb_we_i", "we", "wr_en"],
+            "wr-en",
+        )?,
+        _ => find_any(&cfg.wr_en, &["wr_en", "we", "write_en", "pwrite"], "wr-en")?,
+    };
     let rd_en = if let Some(name) = &cfg.rd_en {
         Some(
             m.find_signal(name)
@@ -591,29 +640,101 @@ fn resolve_bus(m: &Module, cfg: &RegBusConfig) -> Result<ResolvedBus> {
         ["rd_en", "re", "read_en"]
             .iter()
             .find_map(|d| m.find_signal(d))
+    } else if cfg.protocol == RegProtocol::Axi4Lite {
+        ["arvalid", "s_axi_arvalid", "rd_en"]
+            .iter()
+            .find_map(|d| m.find_signal(d))
     } else {
         None
     };
 
-    let (psel, penable, pready) = if cfg.protocol == RegProtocol::Apb {
-        let ps = find_any(&cfg.psel, &["psel", "pselx", "PSEL"], "psel")?;
-        let pe = find_any(&cfg.penable, &["penable", "PENABLE"], "penable")?;
-        let pr = if let Some(name) = &cfg.pready {
-            Some(
-                m.find_signal(name)
-                    .ok_or_else(|| anyhow!("regcheck: pready signal '{name}' not found"))?,
-            )
-        } else {
-            ["pready", "PREADY"].iter().find_map(|d| m.find_signal(d))
-        };
-        (Some(ps), Some(pe), pr)
-    } else {
-        (None, None, None)
+    let (psel, penable, pready) = match cfg.protocol {
+        RegProtocol::Apb => {
+            let ps = find_any(&cfg.psel, &["psel", "pselx", "PSEL"], "psel")?;
+            let pe = find_any(&cfg.penable, &["penable", "PENABLE"], "penable")?;
+            let pr = if let Some(name) = &cfg.pready {
+                Some(
+                    m.find_signal(name)
+                        .ok_or_else(|| anyhow!("regcheck: pready signal '{name}' not found"))?,
+                )
+            } else {
+                ["pready", "PREADY"].iter().find_map(|d| m.find_signal(d))
+            };
+            (Some(ps), Some(pe), pr)
+        }
+        RegProtocol::WishboneB4 => {
+            let cyc = find_any(&cfg.psel, &["cyc_i", "wb_cyc_i", "cyc"], "psel")?;
+            let stb = find_any(&cfg.penable, &["stb_i", "wb_stb_i", "stb"], "penable")?;
+            let ack = ["ack_o", "wb_ack_o", "ack"]
+                .iter()
+                .find_map(|d| m.find_signal(d));
+            (Some(cyc), Some(stb), ack)
+        }
+        RegProtocol::Axi4Lite => {
+            let wv = ["wvalid", "s_axi_wvalid"]
+                .iter()
+                .find_map(|d| m.find_signal(d));
+            let awr = ["awready", "s_axi_awready"]
+                .iter()
+                .find_map(|d| m.find_signal(d));
+            (wv, None, awr)
+        }
+        RegProtocol::TileLinkUl => {
+            let av = find_any(&cfg.psel, &["a_valid", "tl_a_valid"], "psel")?;
+            let ar = ["a_ready", "tl_a_ready"]
+                .iter()
+                .find_map(|d| m.find_signal(d));
+            (Some(av), None, ar)
+        }
+        RegProtocol::Raw => (None, None, None),
     };
 
-    let addr = find_any(&cfg.addr, &["addr", "paddr", "PADDR", "reg_addr"], "addr")?;
-    let wdata = find_any(&cfg.wdata, &["wdata", "pwdata", "PWDATA", "din"], "wdata")?;
-    let rdata = find_any(&cfg.rdata, &["rdata", "prdata", "PRDATA", "dout"], "rdata")?;
+    let addr = find_any(
+        &cfg.addr,
+        &[
+            "addr",
+            "paddr",
+            "PADDR",
+            "reg_addr",
+            "adr_i",
+            "wb_adr_i",
+            "awaddr",
+            "s_axi_awaddr",
+            "a_address",
+            "tl_a_address",
+        ],
+        "addr",
+    )?;
+    let wdata = find_any(
+        &cfg.wdata,
+        &[
+            "wdata",
+            "pwdata",
+            "PWDATA",
+            "din",
+            "dat_i",
+            "wb_dat_i",
+            "s_axi_wdata",
+            "a_data",
+            "tl_a_data",
+        ],
+        "wdata",
+    )?;
+    let rdata = find_any(
+        &cfg.rdata,
+        &[
+            "rdata",
+            "prdata",
+            "PRDATA",
+            "dout",
+            "dat_o",
+            "wb_dat_o",
+            "s_axi_rdata",
+            "d_data",
+            "tl_d_data",
+        ],
+        "rdata",
+    )?;
 
     Ok(ResolvedBus {
         protocol: cfg.protocol,
@@ -683,15 +804,15 @@ pub fn run_regcheck(
 }
 
 fn add_protocol_assumptions(m: &mut Module, bus: &ResolvedBus) {
-    if bus.protocol == RegProtocol::Apb {
-        // Legal AMBA APB: `penable` may only be asserted when `psel` is high.
+    if matches!(bus.protocol, RegProtocol::Apb | RegProtocol::WishboneB4) {
+        // Legal APB (`penable => psel`) and Wishbone B4 (`stb_i => cyc_i`).
         if let (Some(psel), Some(penable)) = (bus.psel, bus.penable) {
             let ps = m.sig_expr(psel);
             let pe = m.sig_expr(penable);
             let ps_b = m.to_bool(ps);
             let pe_b = m.to_bool(pe);
             m.properties.push(Property {
-                name: "$apb_penable_implies_psel".into(),
+                name: "$bus_strobe_implies_select".into(),
                 kind: PropertyKind::Assume,
                 cond: ps_b,
                 en: pe_b,
@@ -714,41 +835,87 @@ fn rst_active_expr(m: &mut Module, bus: &ResolvedBus) -> ExprId {
 fn wr_active_expr(m: &mut Module, bus: &ResolvedBus) -> ExprId {
     let wr = m.sig_expr(bus.wr_en);
     let wr_b = m.to_bool(wr);
-    if bus.protocol == RegProtocol::Apb {
-        let ps = m.sig_expr(bus.psel.unwrap());
-        let pe = m.sig_expr(bus.penable.unwrap());
-        let xfer = m.logic_and(ps, pe);
-        let xfer = if let Some(pr) = bus.pready {
-            let pr_e = m.sig_expr(pr);
-            m.logic_and(xfer, pr_e)
-        } else {
+    match bus.protocol {
+        RegProtocol::Apb | RegProtocol::WishboneB4 => {
+            let ps = m.sig_expr(bus.psel.unwrap());
+            let pe = m.sig_expr(bus.penable.unwrap());
+            let xfer = m.logic_and(ps, pe);
+            let xfer = if let Some(pr) = bus.pready {
+                let pr_e = m.sig_expr(pr);
+                m.logic_and(xfer, pr_e)
+            } else {
+                xfer
+            };
+            m.logic_and(xfer, wr_b)
+        }
+        RegProtocol::Axi4Lite => {
+            let mut xfer = wr_b;
+            if let Some(wv) = bus.psel {
+                let wve = m.sig_expr(wv);
+                xfer = m.logic_and(xfer, wve);
+            }
+            if let Some(awr) = bus.pready {
+                let awre = m.sig_expr(awr);
+                xfer = m.logic_and(xfer, awre);
+            }
             xfer
-        };
-        m.logic_and(xfer, wr_b)
-    } else {
-        wr_b
+        }
+        RegProtocol::TileLinkUl => {
+            // TileLink-UL PutFullData (opcode 0) or PutPartialData (opcode 1) on A-channel handshake.
+            let av = m.sig_expr(bus.psel.unwrap());
+            let xfer = if let Some(ar) = bus.pready {
+                let are = m.sig_expr(ar);
+                m.logic_and(av, are)
+            } else {
+                av
+            };
+            let w = m.width(wr);
+            let c1 = m.c_u64(w, 1);
+            let is_put = m.intern(1, ExprKind::Ule(wr, c1));
+            m.logic_and(xfer, is_put)
+        }
+        RegProtocol::Raw => wr_b,
     }
 }
 
 fn rd_active_expr(m: &mut Module, bus: &ResolvedBus) -> ExprId {
     let wr = m.sig_expr(bus.wr_en);
     let not_wr = m.logic_not(wr);
-    if bus.protocol == RegProtocol::Apb {
-        let ps = m.sig_expr(bus.psel.unwrap());
-        let pe = m.sig_expr(bus.penable.unwrap());
-        let xfer = m.logic_and(ps, pe);
-        let xfer = if let Some(pr) = bus.pready {
-            let pr_e = m.sig_expr(pr);
-            m.logic_and(xfer, pr_e)
-        } else {
-            xfer
-        };
-        m.logic_and(xfer, not_wr)
-    } else if let Some(rd) = bus.rd_en {
-        let r = m.sig_expr(rd);
-        m.logic_and(r, not_wr)
-    } else {
-        not_wr
+    match bus.protocol {
+        RegProtocol::Apb | RegProtocol::WishboneB4 => {
+            let ps = m.sig_expr(bus.psel.unwrap());
+            let pe = m.sig_expr(bus.penable.unwrap());
+            let xfer = m.logic_and(ps, pe);
+            let xfer = if let Some(pr) = bus.pready {
+                let pr_e = m.sig_expr(pr);
+                m.logic_and(xfer, pr_e)
+            } else {
+                xfer
+            };
+            m.logic_and(xfer, not_wr)
+        }
+        RegProtocol::TileLinkUl => {
+            // TileLink-UL Get (opcode 4) on A-channel handshake.
+            let av = m.sig_expr(bus.psel.unwrap());
+            let xfer = if let Some(ar) = bus.pready {
+                let are = m.sig_expr(ar);
+                m.logic_and(av, are)
+            } else {
+                av
+            };
+            let w = m.width(wr);
+            let c4 = m.c_u64(w, 4);
+            let is_get = m.eq(wr, c4, false);
+            m.logic_and(xfer, is_get)
+        }
+        RegProtocol::Axi4Lite | RegProtocol::Raw => {
+            if let Some(rd) = bus.rd_en {
+                let r = m.sig_expr(rd);
+                m.logic_and(r, not_wr)
+            } else {
+                not_wr
+            }
+        }
     }
 }
 
@@ -1014,6 +1181,24 @@ fn check_access_policy(
             let masked = m.intern(spec.width, ExprKind::And(set_bits, mask_c));
             m.intern(spec.width, ExprKind::Or(masked, res_val_c))
         }
+        AccessPolicy::W0c => {
+            let cleared = m.intern(spec.width, ExprKind::And(prev_rdata, prev_wdata));
+            let masked = m.intern(spec.width, ExprKind::And(cleared, mask_c));
+            m.intern(spec.width, ExprKind::Or(masked, res_val_c))
+        }
+        AccessPolicy::W0s => {
+            let inv_w = m.not(prev_wdata);
+            let set_bits = m.intern(spec.width, ExprKind::Or(prev_rdata, inv_w));
+            let masked = m.intern(spec.width, ExprKind::And(set_bits, mask_c));
+            m.intern(spec.width, ExprKind::Or(masked, res_val_c))
+        }
+        AccessPolicy::W1t => {
+            let toggled = m.intern(spec.width, ExprKind::Xor(prev_rdata, prev_wdata));
+            let masked = m.intern(spec.width, ExprKind::And(toggled, mask_c));
+            m.intern(spec.width, ExprKind::Or(masked, res_val_c))
+        }
+        AccessPolicy::Rc => res_val_c,
+        AccessPolicy::Rs => m.intern(spec.width, ExprKind::Or(mask_c, res_val_c)),
         AccessPolicy::Rw | AccessPolicy::Wo => unreachable!(),
     };
 

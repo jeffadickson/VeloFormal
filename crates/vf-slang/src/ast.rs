@@ -69,10 +69,14 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     Assign {
+        #[serde(default)]
+        loc: String,
         lhs: Expr,
         rhs: Expr,
     },
     Nba {
+        #[serde(default)]
+        loc: String,
         lhs: Expr,
         rhs: Expr,
     },

@@ -331,6 +331,20 @@ pub struct Module {
     pub properties: Vec<Property>,
     #[serde(default)]
     pub lints: Vec<StructuralLint>,
+    /// Interned RTL source locations (`"path/to/file.sv:line:col"`).
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(skip)]
+    source_intern: HashMap<String, u32>,
+    /// Optional source-location index per `ExprId.0`.
+    #[serde(default)]
+    pub expr_sources: HashMap<usize, u32>,
+    /// Optional source-location index per `SignalId` (primary driver location).
+    #[serde(default)]
+    pub signal_sources: HashMap<SignalId, u32>,
+    /// Active source-location index applied automatically during `Module::intern`.
+    #[serde(skip)]
+    current_source: Option<u32>,
 }
 
 impl Module {
@@ -419,9 +433,62 @@ impl Module {
         self.exprs[id.0].width
     }
 
+    pub fn intern_source(&mut self, loc: &str) -> Option<u32> {
+        let loc = loc.trim();
+        if loc.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.source_intern.get(loc) {
+            return Some(idx);
+        }
+        let idx = self.sources.len() as u32;
+        self.sources.push(loc.to_string());
+        self.source_intern.insert(loc.to_string(), idx);
+        Some(idx)
+    }
+
+    pub fn set_current_source(&mut self, loc: Option<&str>) -> Option<u32> {
+        let prev = self.current_source;
+        self.current_source = loc.and_then(|s| self.intern_source(s));
+        prev
+    }
+
+    pub fn restore_current_source(&mut self, prev: Option<u32>) {
+        self.current_source = prev;
+    }
+
+    pub fn set_expr_source(&mut self, id: ExprId, loc: &str) {
+        if let Some(idx) = self.intern_source(loc) {
+            self.expr_sources.insert(id.0, idx);
+        }
+    }
+
+    pub fn expr_source(&self, id: ExprId) -> Option<&str> {
+        self.expr_sources
+            .get(&id.0)
+            .and_then(|&idx| self.sources.get(idx as usize))
+            .map(String::as_str)
+    }
+
+    pub fn set_signal_source(&mut self, id: SignalId, loc: &str) {
+        if let Some(idx) = self.intern_source(loc) {
+            self.signal_sources.entry(id).or_insert(idx);
+        }
+    }
+
+    pub fn signal_source(&self, id: SignalId) -> Option<&str> {
+        self.signal_sources
+            .get(&id)
+            .and_then(|&idx| self.sources.get(idx as usize))
+            .map(String::as_str)
+    }
+
     pub fn intern(&mut self, width: u32, kind: ExprKind) -> ExprId {
         assert!(width >= 1, "expression width must be >= 1");
         if let Some(&id) = self.expr_intern.get(&(width, kind.clone())) {
+            if let Some(src_idx) = self.current_source {
+                self.expr_sources.entry(id.0).or_insert(src_idx);
+            }
             return id;
         }
         let id = ExprId(self.exprs.len());
@@ -429,6 +496,9 @@ impl Module {
             width,
             kind: kind.clone(),
         });
+        if let Some(src_idx) = self.current_source {
+            self.expr_sources.insert(id.0, src_idx);
+        }
         self.expr_intern.insert((width, kind), id);
         id
     }

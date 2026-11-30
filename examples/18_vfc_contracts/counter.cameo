@@ -1,0 +1,19 @@
+// Cameo.Formal specification for `counter_rtl`
+@contract(module = "counter_rtl", clock = "posedge clk", reset = "rst")
+fn CounterSafety() {
+    @param(where = "MAX_VAL > 0")
+    let MAX_VAL: int
+    @require
+    let bounded_enable = !enable || (unsigned(count) < MAX_VAL)
+    @invariant
+    let bounded = unsigned(count) <= MAX_VAL
+    @invariant
+    let holds_when_idle = !prev(enable) => stable(count)
+    @operation(when = "enable")
+    fn increment() {
+        @ensure(after = 1)
+        let advances = count == (at_trigger(count) + 1)
+    }
+    @cover
+    let reaches_max = unsigned(count) == MAX_VAL
+}

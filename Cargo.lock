@@ -231,11 +231,22 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "vf-cameo",
  "vf-dsl",
  "vf-engine",
  "vf-ir",
  "vf-slang",
  "vf-smt",
+]
+
+[[package]]
+name = "vf-cameo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "vf-dsl",
 ]
 
 [[package]]
@@ -247,6 +258,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vf-apps",
+ "vf-cameo",
  "vf-dsl",
  "vf-engine",
  "vf-ir",
@@ -299,6 +311,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vf-apps",
+ "vf-cameo",
  "vf-dsl",
  "vf-engine",
  "vf-ir",

@@ -5,6 +5,7 @@ pub mod compose;
 pub mod connectivity;
 pub mod covercheck;
 pub mod fault;
+pub mod formal_cov;
 pub mod power;
 pub mod regcheck;
 pub mod secure;

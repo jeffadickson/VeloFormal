@@ -146,6 +146,10 @@ impl SmtSolver {
         self.send("(pop 1)\n")
     }
 
+    pub fn reset(&mut self) -> Result<()> {
+        self.send("(reset)\n")
+    }
+
     pub fn check_sat(&mut self) -> Result<SatResult> {
         self.send("(check-sat)\n")?;
         let line = self.read_nonempty_line()?;
@@ -303,3 +307,47 @@ fn parse_smt_bv(lit: &str, width: u32) -> Result<ConstBits> {
     }
     bail!("unsupported SMT-LIB2 bitvector literal: {lit}")
 }
+
+/// Persistent incremental SMT worker pool keeping warm `z3`/`bitwuzla`/`cvc5` processes
+/// across queries using `(reset)` to eliminate repeated OS subprocess-spawn overhead.
+pub struct SmtSolverPool {
+    solver_bin: String,
+    max_idle: usize,
+    idle: Mutex<Vec<SmtSolver>>,
+}
+
+impl SmtSolverPool {
+    pub fn new(solver_bin: impl Into<String>, max_idle: usize) -> Self {
+        Self {
+            solver_bin: solver_bin.into(),
+            max_idle: max_idle.max(1),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn checkout(&self) -> Result<SmtSolver> {
+        if let Ok(mut guard) = self.idle.lock() {
+            while let Some(mut s) = guard.pop() {
+                if s.reset().is_ok() {
+                    return Ok(s);
+                }
+            }
+        }
+        SmtSolver::spawn(&self.solver_bin)
+    }
+
+    pub fn checkin(&self, mut solver: SmtSolver) {
+        if solver.is_cancelled() {
+            return;
+        }
+        if solver.reset().is_err() {
+            return;
+        }
+        if let Ok(mut guard) = self.idle.lock() {
+            if guard.len() < self.max_idle {
+                guard.push(solver);
+            }
+        }
+    }
+}
+

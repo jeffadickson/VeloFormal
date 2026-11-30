@@ -119,9 +119,9 @@ impl AigCircuit {
         self.or(t, e)
     }
 
-    /// Encode into standard binary AIGER 1.0 format (`aig M I L O A`) with all latches
-    /// zero-initialized and all assumptions folded into the bad outputs.
-    pub fn to_binary_aig(&self) -> Vec<u8> {
+    /// Canonical topologically-ordered AIGER representation suitable for binary export,
+    /// native SAT/IC3-PDR, and Certifaiger witness generation.
+    pub fn to_canonical_aig(&self) -> CanonicalAig {
         let num_i = self.num_inputs;
         let num_l = self.latches.len() as u32;
 
@@ -181,7 +181,9 @@ impl AigCircuit {
             ));
         }
         let mut mapped_outputs = Vec::with_capacity(self.bad_outputs.len());
-        for (_, l) in &self.bad_outputs {
+        let mut output_names = Vec::with_capacity(self.bad_outputs.len());
+        for (name, l) in &self.bad_outputs {
+            output_names.push(name.clone());
             mapped_outputs.push(visit(
                 *l,
                 &self.nodes,
@@ -191,29 +193,144 @@ impl AigCircuit {
             ));
         }
 
-        let num_a = ordered_ands.len() as u32;
+        CanonicalAig {
+            num_inputs: num_i,
+            latches: mapped_latches,
+            outputs: mapped_outputs,
+            output_names,
+            ands: ordered_ands,
+        }
+    }
+
+    /// Encode into standard binary AIGER 1.0 format (`aig M I L O A`) with all latches
+    /// zero-initialized and all assumptions folded into the bad outputs.
+    pub fn to_binary_aig(&self) -> Vec<u8> {
+        self.to_canonical_aig().to_binary_aig()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CanonicalAig {
+    pub num_inputs: u32,
+    pub latches: Vec<Lit>,
+    pub outputs: Vec<Lit>,
+    pub output_names: Vec<String>,
+    pub ands: Vec<(Lit, Lit)>,
+}
+
+impl CanonicalAig {
+    pub fn num_latches(&self) -> u32 {
+        self.latches.len() as u32
+    }
+
+    pub fn first_latch_var(&self) -> u32 {
+        1 + self.num_inputs
+    }
+
+    pub fn first_and_var(&self) -> u32 {
+        1 + self.num_inputs + self.latches.len() as u32
+    }
+
+    pub fn max_var(&self) -> u32 {
+        self.num_inputs + self.latches.len() as u32 + self.ands.len() as u32
+    }
+
+    pub fn to_binary_aig(&self) -> Vec<u8> {
+        let num_i = self.num_inputs;
+        let num_l = self.latches.len() as u32;
+        let num_a = self.ands.len() as u32;
         let max_var = num_i + num_l + num_a;
-        let num_o = mapped_outputs.len() as u32;
+        let num_o = self.outputs.len() as u32;
 
         let mut bytes = Vec::new();
         bytes.extend_from_slice(
             format!("aig {max_var} {num_i} {num_l} {num_o} {num_a}\n").as_bytes(),
         );
-        for nl in mapped_latches {
+        for &nl in &self.latches {
             bytes.extend_from_slice(format!("{nl}\n").as_bytes());
         }
-        for ol in mapped_outputs {
+        for &ol in &self.outputs {
             bytes.extend_from_slice(format!("{ol}\n").as_bytes());
         }
-
-        for (i, (rhs0, rhs1)) in ordered_ands.into_iter().enumerate() {
+        for (i, &(rhs0, rhs1)) in self.ands.iter().enumerate() {
             let lhs = (1 + num_i + num_l + i as u32) << 1;
             debug_assert!(lhs > rhs0 && rhs0 >= rhs1);
             encode_uleb128(lhs - rhs0, &mut bytes);
             encode_uleb128(rhs0 - rhs1, &mut bytes);
         }
-
         bytes
+    }
+
+    pub fn from_binary_aig(bytes: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let next_line = |pos: &mut usize| -> Result<String> {
+            let start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                bail!("unexpected EOF reading AIGER header");
+            }
+            let s = std::str::from_utf8(&bytes[start..*pos])?.trim().to_string();
+            *pos += 1;
+            Ok(s)
+        };
+        let header = next_line(&mut pos)?;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 6 || parts[0] != "aig" {
+            bail!("invalid binary AIGER header: '{header}'");
+        }
+        let _m: u32 = parts[1].parse()?;
+        let num_i: u32 = parts[2].parse()?;
+        let num_l: u32 = parts[3].parse()?;
+        let num_o: u32 = parts[4].parse()?;
+        let num_a: u32 = parts[5].parse()?;
+
+        let mut latches = Vec::with_capacity(num_l as usize);
+        for _ in 0..num_l {
+            latches.push(next_line(&mut pos)?.parse::<Lit>()?);
+        }
+        let mut outputs = Vec::with_capacity(num_o as usize);
+        let mut output_names = Vec::with_capacity(num_o as usize);
+        for i in 0..num_o {
+            outputs.push(next_line(&mut pos)?.parse::<Lit>()?);
+            output_names.push(format!("o{i}"));
+        }
+
+        let decode_uleb128 = |pos: &mut usize| -> Result<u32> {
+            let mut val = 0u32;
+            let mut shift = 0u32;
+            loop {
+                if *pos >= bytes.len() {
+                    bail!("unexpected EOF decoding AIGER AND gate");
+                }
+                let b = bytes[*pos];
+                *pos += 1;
+                val |= u32::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 {
+                    return Ok(val);
+                }
+                shift += 7;
+            }
+        };
+
+        let mut ands = Vec::with_capacity(num_a as usize);
+        for i in 0..num_a {
+            let lhs = (1 + num_i + num_l + i) << 1;
+            let d0 = decode_uleb128(&mut pos)?;
+            let d1 = decode_uleb128(&mut pos)?;
+            let rhs0 = lhs.checked_sub(d0).ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta0"))?;
+            let rhs1 = rhs0.checked_sub(d1).ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta1"))?;
+            ands.push((rhs0, rhs1));
+        }
+
+        Ok(Self {
+            num_inputs: num_i,
+            latches,
+            outputs,
+            output_names,
+            ands,
+        })
     }
 }
 

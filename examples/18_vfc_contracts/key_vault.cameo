@@ -1,0 +1,7 @@
+// Cameo.Formal specification for `key_vault`
+@contract(module = "key_vault", clock = "posedge clk", reset = "rst")
+fn KeyVaultPolicy() {
+    @xfree("telemetry_out, jtag_rdata")
+    @secure(from = "root_key", to = "telemetry_out")
+    @secure(from = "root_key", to = "jtag_rdata", unless = "jtag_unlocked && auth_ok")
+}
