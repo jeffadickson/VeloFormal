@@ -8,6 +8,10 @@ license.workspace = true
 name = "veloformal"
 path = "src/main.rs"
 
+[features]
+default = []
+cpp-slang = ["vf-slang/cpp-slang"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
