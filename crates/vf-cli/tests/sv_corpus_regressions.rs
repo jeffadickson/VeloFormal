@@ -853,6 +853,49 @@ endmodule
     );
 }
 
+#[test]
+fn test_sv_torture_gauntlet_single_file_proves_unbounded() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sv_torture_gauntlet.sv");
+    let f = fixture.to_str().unwrap();
+
+    // 1. inspect: hierarchical clock & rst_ni detection
+    let insp = Command::new(vf_bin())
+        .args(["inspect", "--top", "sv_torture_gauntlet", f, "--format", "json"])
+        .output()
+        .expect("run inspect");
+    assert!(insp.status.success(), "inspect failed: {}", String::from_utf8_lossy(&insp.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&insp.stdout).expect("valid json");
+    assert_eq!(v["clocks"], serde_json::json!(["clk_i"]));
+    assert_eq!(v["reset"]["name"], "rst_ni");
+    assert_eq!(v["reset"]["active_low"], true);
+
+    // 2. prove: unbounded proof of all assertions (including ==?, **, >>>, $clog2, LUTs, RAM, round chain)
+    let prv = Command::new(vf_bin())
+        .args(["prove", "--top", "sv_torture_gauntlet", f])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&prv.stdout);
+    let stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+
+    // 3. dump-btor2 & dump-smt2
+    let btor = Command::new(vf_bin())
+        .args(["dump-btor2", "--top", "sv_torture_gauntlet", f])
+        .output()
+        .expect("run dump-btor2");
+    assert!(btor.status.success(), "dump-btor2 failed");
+    let smt = Command::new(vf_bin())
+        .args(["dump-smt2", "--top", "sv_torture_gauntlet", f])
+        .output()
+        .expect("run dump-smt2");
+    assert!(smt.status.success(), "dump-smt2 failed");
+}
+
+
 
 
 

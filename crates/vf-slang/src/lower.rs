@@ -2533,12 +2533,28 @@ impl Lowerer {
                         let rb = self.module.to_bool(r);
                         Ok(self.module.intern(1, ExprKind::Eq(lb, rb)))
                     }
-                    "Equality" | "CaseEquality" | "WildcardEquality" => {
-                        Ok(self.module.eq(l, r, both_signed))
-                    }
-                    "Inequality" | "CaseInequality" | "WildcardInequality" => {
+                    "Equality" | "CaseEquality" => Ok(self.module.eq(l, r, both_signed)),
+                    "Inequality" | "CaseInequality" => {
                         let eq = self.module.eq(l, r, both_signed);
                         Ok(self.module.not(eq))
+                    }
+                    "WildcardEquality" | "WildcardInequality" => {
+                        let eq = if let Some((bits, mask)) = extract_wildcard_const(right, true) {
+                            let w = self.module.width(l).max(bits.width);
+                            let lw = self.module.resize(l, w, both_signed);
+                            let val_c = self.module.c_bits(bits.resize_zext(w));
+                            let mask_c = self.module.c_bits(mask.resize_zext(w));
+                            let masked_l = self.module.intern(w, ExprKind::And(lw, mask_c));
+                            let masked_v = self.module.intern(w, ExprKind::And(val_c, mask_c));
+                            self.module.intern(1, ExprKind::Eq(masked_l, masked_v))
+                        } else {
+                            self.module.eq(l, r, both_signed)
+                        };
+                        if op == "WildcardInequality" {
+                            Ok(self.module.not(eq))
+                        } else {
+                            Ok(eq)
+                        }
                     }
                     "LessThan" | "LessThanEqual" | "GreaterThan" | "GreaterThanEqual" => {
                         let w = self.module.width(l).max(self.module.width(r));
