@@ -895,6 +895,46 @@ fn test_sv_torture_gauntlet_single_file_proves_unbounded() {
     assert!(smt.status.success(), "dump-smt2 failed");
 }
 
+#[test]
+fn test_dynamic_indexed_part_select_lhs_write_proves() {
+    let sv = write_temp_sv(
+        "dyn_part_select_lhs.sv",
+        r#"
+module dyn_part_select_lhs (
+    input  logic [1:0]  byte_idx,
+    input  logic [7:0]  byte_val,
+    input  logic [31:0] base_val,
+    output logic [31:0] up_o,
+    output logic [31:0] down_o
+);
+    always_comb begin
+        up_o = base_val;
+        up_o[8*byte_idx +: 8] = byte_val;
+
+        down_o = base_val;
+        down_o[8*byte_idx + 7 -: 8] = byte_val;
+    end
+
+    always_comb begin
+        assert(up_o == down_o);
+        assert(up_o[8*byte_idx +: 8] == byte_val);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+
 
 
 

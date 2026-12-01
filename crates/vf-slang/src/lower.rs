@@ -2304,6 +2304,77 @@ impl Lowerer {
                         _ => {}
                     }
                 }
+                // Dynamic indexed part-select LHS: `sig[dyn_base +: W] = rhs` or `sig[dyn_base -: W] = rhs`.
+                if let (Some(w_const), Some(le)) = (right_const, left.as_deref()) {
+                    let is_up = sel_kind == "indexed_up";
+                    let is_down = sel_kind == "indexed_down";
+                    if (is_up || is_down) && *w_const > 0 {
+                        let slice_w = *w_const as u32;
+                        let apply_dyn_part = |module: &mut Module,
+                                              base: ExprId,
+                                              base_idx_e: ExprId,
+                                              rhs: ExprId,
+                                              rr: Option<i64>|
+                         -> ExprId {
+                            let w = module.width(base);
+                            let idx_w = module.resize(base_idx_e, w, false);
+                            let idx_norm = if let Some(r0) = rr.filter(|&v| v != 0) {
+                                let rc = module.c_u64(w, r0 as u64);
+                                module.intern(w, ExprKind::Sub(idx_w, rc))
+                            } else {
+                                idx_w
+                            };
+                            let shift = if is_up {
+                                idx_norm
+                            } else {
+                                let dec = module.c_u64(w, (slice_w - 1) as u64);
+                                module.intern(w, ExprKind::Sub(idx_norm, dec))
+                            };
+                            let elem_mask = module.c_bits(
+                                ConstBits::new(slice_w, "1".repeat(slice_w as usize))
+                                    .resize_zext(w),
+                            );
+                            let mask = module.intern(w, ExprKind::Shl(elem_mask, shift));
+                            let not_mask = module.not(mask);
+                            let cleared = module.intern(w, ExprKind::And(base, not_mask));
+                            let rhs_sized = module.resize(rhs, slice_w, false);
+                            let rhs_zext = module.resize(rhs_sized, w, false);
+                            let shifted = module.intern(w, ExprKind::Shl(rhs_zext, shift));
+                            let masked_rhs = module.intern(w, ExprKind::And(shifted, mask));
+                            module.intern(w, ExprKind::Or(cleared, masked_rhs))
+                        };
+                        if let Expr::Ref { name, .. } = value.as_ref() {
+                            if let Some(&base) = self.local_exprs.get(name) {
+                                let base_idx_e = self.lower_expr(le, target)?;
+                                let updated = apply_dyn_part(
+                                    &mut self.module,
+                                    base,
+                                    base_idx_e,
+                                    rhs,
+                                    *range_right,
+                                );
+                                self.local_exprs.insert(name.clone(), updated);
+                                return Ok(());
+                            }
+                            if let Some(sig) = self.module.find_signal(name) {
+                                let base = target
+                                    .get(&sig)
+                                    .copied()
+                                    .unwrap_or_else(|| self.module.sig_expr(sig));
+                                let base_idx_e = self.lower_expr(le, target)?;
+                                let updated = apply_dyn_part(
+                                    &mut self.module,
+                                    base,
+                                    base_idx_e,
+                                    rhs,
+                                    *range_right,
+                                );
+                                target.insert(sig, updated);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 bail!("unsupported range-select assignment LHS")
             }
             Expr::MemSelect {
