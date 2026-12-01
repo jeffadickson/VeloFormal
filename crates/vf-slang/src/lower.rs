@@ -2553,7 +2553,11 @@ impl Lowerer {
                 bail!("unsupported range-select assignment LHS")
             }
             Expr::MemSelect {
-                value, selector, ..
+                width,
+                signed,
+                value,
+                selector,
+                ..
             } => {
                 if let Expr::Ref { name, .. } = value.as_ref() {
                     if let Some(&mem_id) = self.module.mem_by_name.get(name) {
@@ -2588,6 +2592,40 @@ impl Lowerer {
                             enable: guard,
                             clock,
                         });
+                        return Ok(());
+                    } else if self.local_exprs.contains_key(name) {
+                        let w = (*width).max(1);
+                        let rhs_w = self.module.resize(rhs, w, *signed);
+                        if let Some(idx) = self.try_eval_i64(selector) {
+                            let elem_key = format!("{name}$elem${idx}");
+                            let prev = self
+                                .local_exprs
+                                .get(&elem_key)
+                                .copied()
+                                .unwrap_or_else(|| self.module.c_u64(w, 0));
+                            let updated = self.module.mux(guard, rhs_w, prev);
+                            self.local_exprs.insert(elem_key, updated);
+                            return Ok(());
+                        }
+                        let prefix = format!("{name}$elem$");
+                        let sel_e = self.lower_expr(selector, target)?;
+                        let sel_w = self.module.width(sel_e);
+                        let keys: Vec<(String, i64, ExprId)> = self
+                            .local_exprs
+                            .iter()
+                            .filter_map(|(k, &v)| {
+                                k.strip_prefix(&prefix)
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .map(|idx| (k.clone(), idx, v))
+                            })
+                            .collect();
+                        for (k, idx, prev) in keys {
+                            let c_idx = self.module.c_u64(sel_w, idx as u64);
+                            let hit = self.module.eq(sel_e, c_idx, false);
+                            let cond = self.module.intern(1, ExprKind::And(guard, hit));
+                            let updated = self.module.mux(cond, rhs_w, prev);
+                            self.local_exprs.insert(k, updated);
+                        }
                         return Ok(());
                     }
                 }
@@ -3353,6 +3391,38 @@ impl Lowerer {
                         return Ok(self
                             .module
                             .intern(dw, ExprKind::MemRead { mem: mem_id, addr }));
+                    } else if self.local_exprs.contains_key(name) {
+                        let w = (*width).max(1);
+                        if let Some(idx) = self.try_eval_i64(selector) {
+                            let elem_key = format!("{name}$elem${idx}");
+                            let val = self
+                                .local_exprs
+                                .get(&elem_key)
+                                .copied()
+                                .unwrap_or_else(|| self.module.c_u64(w, 0));
+                            return Ok(self.module.resize(val, w, *signed));
+                        }
+                        let prefix = format!("{name}$elem$");
+                        let sel_e = self.lower_expr(selector, env)?;
+                        let sel_w = self.module.width(sel_e);
+                        let mut elems: Vec<(i64, ExprId)> = self
+                            .local_exprs
+                            .iter()
+                            .filter_map(|(k, &v)| {
+                                k.strip_prefix(&prefix)
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .map(|idx| (idx, v))
+                            })
+                            .collect();
+                        elems.sort_by_key(|(idx, _)| *idx);
+                        let mut cur = self.module.c_u64(w, 0);
+                        for (idx, val) in elems {
+                            let c_idx = self.module.c_u64(sel_w, idx as u64);
+                            let hit = self.module.eq(sel_e, c_idx, false);
+                            let val_w = self.module.resize(val, w, *signed);
+                            cur = self.module.mux(hit, val_w, cur);
+                        }
+                        return Ok(cur);
                     }
                 }
                 bail!("unknown memory in MemSelect")
@@ -3735,11 +3805,18 @@ impl Lowerer {
                     "Subtract" => Some(l.wrapping_sub(r)),
                     "Multiply" => Some(l.wrapping_mul(r)),
                     "Divide" if r != 0 => Some(l / r),
-                    "Power" if r >= 0 && r < 64 => Some(l.wrapping_pow(r as u32)),
-                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if r >= 0 && r < 64 => {
+                    "Mod" if r != 0 => Some(l % r),
+                    "Power" if r >= 0 && r < 63 => Some(l.wrapping_pow(r as u32)),
+                    "BinaryAnd" => Some(l & r),
+                    "BinaryOr" => Some(l | r),
+                    "BinaryXor" => Some(l ^ r),
+                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if (0..64).contains(&r) => {
                         Some(l.wrapping_shl(r as u32))
                     }
-                    "LogicalShiftRight" | "ArithmeticShiftRight" if r >= 0 && r < 64 => {
+                    "LogicalShiftRight" if (0..64).contains(&r) => {
+                        Some(((l as u64).wrapping_shr(r as u32)) as i64)
+                    }
+                    "ArithmeticShiftRight" if (0..64).contains(&r) => {
                         Some(l.wrapping_shr(r as u32))
                     }
                     "LessThan" => Some(i64::from(l < r)),
@@ -3801,13 +3878,13 @@ impl Lowerer {
                     "Subtract" => l.wrapping_sub(r),
                     "Multiply" => l.wrapping_mul(r),
                     "Divide" if r != 0 => l / r,
+                    "Mod" if r != 0 => l % r,
                     "Power" if r < 128 => l.wrapping_pow(r as u32),
-                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if r < 128 => {
-                        l.wrapping_shl(r as u32)
-                    }
-                    "LogicalShiftRight" | "ArithmeticShiftRight" if r < 128 => {
-                        l.wrapping_shr(r as u32)
-                    }
+                    "BinaryAnd" => l & r,
+                    "BinaryOr" => l | r,
+                    "BinaryXor" => l ^ r,
+                    "LogicalShiftLeft" | "ArithmeticShiftLeft" if r < 128 => l.wrapping_shl(r as u32),
+                    "LogicalShiftRight" | "ArithmeticShiftRight" if r < 128 => l.wrapping_shr(r as u32),
                     _ => return None,
                 };
                 Some(ConstBits::from_u128(target_width, val & mask))
@@ -3873,13 +3950,15 @@ impl Lowerer {
 /// (e.g. `y[0] = a; y[1] = b;`) so fully assigned vectors have no residual self-references.
 fn collapse_slice_concat(module: &mut Module, expr: ExprId) -> ExprId {
     let mut cache = HashMap::new();
-    collapse_slice_concat_inner(module, expr, &mut cache)
+    let mut mux_budget: usize = 2048;
+    collapse_slice_concat_inner(module, expr, &mut cache, &mut mux_budget)
 }
 
 fn collapse_slice_concat_inner(
     module: &mut Module,
     expr: ExprId,
     cache: &mut HashMap<ExprId, ExprId>,
+    mux_budget: &mut usize,
 ) -> ExprId {
     if let Some(&r) = cache.get(&expr) {
         return r;
@@ -3887,7 +3966,7 @@ fn collapse_slice_concat_inner(
     let node = module.expr(expr).clone();
     let res = match node.kind {
         ExprKind::Slice { expr: inner, hi, lo } => {
-            let inner = collapse_slice_concat_inner(module, inner, cache);
+            let inner = collapse_slice_concat_inner(module, inner, cache, mux_budget);
             if let ExprKind::Concat(parts) = module.expr(inner).kind.clone() {
                 let total_w = module.width(inner);
                 let mut cur_hi = total_w;
@@ -3904,7 +3983,7 @@ fn collapse_slice_concat_inner(
                             p
                         } else {
                             let s = module.slice(p, sub_hi, sub_lo);
-                            collapse_slice_concat_inner(module, s, cache)
+                            collapse_slice_concat_inner(module, s, cache, mux_budget)
                         };
                         out_parts.push(sliced);
                     }
@@ -3914,20 +3993,25 @@ fn collapse_slice_concat_inner(
                 } else {
                     module.slice(inner, hi, lo)
                 }
-            } else if let ExprKind::Mux {
-                cond: c,
-                then_val: t,
-                else_val: e,
-            } = module.expr(inner).kind
-            {
-                let ts = module.slice(t, hi, lo);
-                let es = module.slice(e, hi, lo);
-                let ts = collapse_slice_concat_inner(module, ts, cache);
-                let es = collapse_slice_concat_inner(module, es, cache);
-                if ts == es {
-                    ts
+            } else if *mux_budget > 0 {
+                if let ExprKind::Mux {
+                    cond: c,
+                    then_val: t,
+                    else_val: e,
+                } = module.expr(inner).kind
+                {
+                    *mux_budget -= 1;
+                    let ts = module.slice(t, hi, lo);
+                    let es = module.slice(e, hi, lo);
+                    let ts = collapse_slice_concat_inner(module, ts, cache, mux_budget);
+                    let es = collapse_slice_concat_inner(module, es, cache, mux_budget);
+                    if ts == es {
+                        ts
+                    } else {
+                        module.mux(c, ts, es)
+                    }
                 } else {
-                    module.mux(c, ts, es)
+                    module.slice(inner, hi, lo)
                 }
             } else {
                 module.slice(inner, hi, lo)
@@ -3938,15 +4022,15 @@ fn collapse_slice_concat_inner(
             then_val,
             else_val,
         } => {
-            let c = collapse_slice_concat_inner(module, cond, cache);
-            let t = collapse_slice_concat_inner(module, then_val, cache);
-            let e = collapse_slice_concat_inner(module, else_val, cache);
+            let c = collapse_slice_concat_inner(module, cond, cache, mux_budget);
+            let t = collapse_slice_concat_inner(module, then_val, cache, mux_budget);
+            let e = collapse_slice_concat_inner(module, else_val, cache, mux_budget);
             module.mux(c, t, e)
         }
         ExprKind::Concat(parts) => {
             let mapped: Vec<ExprId> = parts
                 .iter()
-                .map(|&p| collapse_slice_concat_inner(module, p, cache))
+                .map(|&p| collapse_slice_concat_inner(module, p, cache, mux_budget))
                 .collect();
             module.concat(mapped)
         }
