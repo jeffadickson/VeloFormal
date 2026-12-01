@@ -575,6 +575,145 @@ endmodule
     );
 }
 
+#[test]
+fn test_const_func_call_and_lut_and_sysfunc_low_high_fold() {
+    let sv = write_temp_sv(
+        "const_fold_lut_func.sv",
+        r#"
+module const_fold_lut_func (
+    input  logic [3:0] a,
+    output logic [3:0] y
+);
+    localparam logic [3:0] LUT [0:3] = '{4'h1, 4'h3, 4'h5, 4'h7};
+
+    function automatic logic [3:0] mask_fn(input int idx);
+        logic [3:0] tmp [0:1];
+        tmp[0] = LUT[idx];
+        tmp[1] = 4'h2;
+        return tmp[0] ^ tmp[1];
+    endfunction
+
+    wire [3:0] k = mask_fn(2);
+    wire [3:0] lo_val = $low(a);
+    assign y = a ^ k ^ lo_val;
+
+    always_comb begin
+        assert(k == (4'h5 ^ 4'h2));
+        assert(lo_val == 4'd0);
+        assert(y == (a ^ 4'h7));
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_oob_static_bit_select_in_dead_branch_no_panic() {
+    let sv = write_temp_sv(
+        "oob_bit_sel.sv",
+        r#"
+module oob_bit_sel #(parameter bit EN = 1'b0) (
+    input  logic [0:0] a,
+    output logic y
+);
+    assign y = EN ? a[1] : a[0];
+    always_comb begin
+        assert(y == a[0]);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_bit_by_bit_muxed_comb_loop_no_false_cycle() {
+    let sv = write_temp_sv(
+        "bit_by_bit_mux.sv",
+        r#"
+module bit_by_bit_mux (
+    input  logic [3:0] sel,
+    input  logic [3:0] d,
+    output logic [3:0] err
+);
+    integer i;
+    always @* begin
+        for (i = 0; i < 4; i = i + 1) begin
+            if (sel[i]) begin
+                err[i] = d[i];
+            end else begin
+                err[i] = 1'b0;
+            end
+        end
+    end
+    always_comb begin
+        assert(err == (sel & d));
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_inspect_detects_resetn_active_low() {
+    let sv = write_temp_sv(
+        "resetn_detect.sv",
+        r#"
+module resetn_detect (
+    input  logic clk,
+    input  logic resetn,
+    input  logic d,
+    output logic q
+);
+    always_ff @(posedge clk) begin
+        if (!resetn) q <= 1'b0;
+        else q <= d;
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["inspect", sv.to_str().unwrap(), "--format", "json"])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "inspect failed: {stdout} {stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(v["reset"]["name"], "resetn");
+    assert_eq!(v["reset"]["active_low"], true);
+}
+
+
 
 
 

@@ -148,6 +148,7 @@ pub fn inspect_module(m: &Module) -> RtlInspection {
         "i_areset_n",
         "reset",
         "reset_n",
+        "resetn",
         "reset_ni",
         "reset_i",
         "presetn",

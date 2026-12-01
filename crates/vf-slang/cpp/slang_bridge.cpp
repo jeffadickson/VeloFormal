@@ -1057,6 +1057,17 @@ public:
             case ExpressionKind::ElementSelect: {
                 auto& es = expr.as<ElementSelectExpression>();
                 auto& valTy = es.value().type->getCanonicalType();
+                if (valTy.isUnpackedArray()) {
+                    EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                    auto cv = expr.eval(evalCtx);
+                    if (cv.isInteger()) {
+                        jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                        jw.writeProperty("signed"); jw.writeValue(isSigned);
+                        jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                        break;
+                    }
+                }
                 jw.writeProperty("kind");
                 jw.writeValue(std::string_view(valTy.isUnpackedArray() ? "mem_select" : "bit_select"));
                 jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
@@ -1121,6 +1132,15 @@ public:
             case ExpressionKind::Call: {
                 auto& call = expr.as<CallExpression>();
                 if (!call.isSystemCall()) {
+                    EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                    auto cv = expr.eval(evalCtx);
+                    if (cv.isInteger()) {
+                        jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                        jw.writeProperty("signed"); jw.writeValue(isSigned);
+                        jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                        break;
+                    }
                     auto* sub = std::get<0>(call.subroutine);
                     jw.writeProperty("kind"); jw.writeValue(std::string_view("func_call"));
                     jw.writeProperty("name"); jw.writeValue(sub->name);
@@ -1140,8 +1160,23 @@ public:
                     jw.writeProperty("body");
                     emitStmt(sub->getBody());
                 } else {
+                    std::string_view sname = call.getSubroutineName();
+                    if (sname != "$initstate" && sname != "$anyseq" && sname != "$anyconst" &&
+                        sname != "$allseq" && sname != "$allconst" && sname != "$past" &&
+                        sname != "$rose" && sname != "$fell" && sname != "$stable" &&
+                        sname != "$changed" && sname != "$isunknown") {
+                        EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                        auto cv = expr.eval(evalCtx);
+                        if (cv.isInteger()) {
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                            jw.writeProperty("signed"); jw.writeValue(isSigned);
+                            jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                            break;
+                        }
+                    }
                     jw.writeProperty("kind"); jw.writeValue(std::string_view("call"));
-                    jw.writeProperty("name"); jw.writeValue(call.getSubroutineName());
+                    jw.writeProperty("name"); jw.writeValue(sname);
                     jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
                     jw.writeProperty("signed"); jw.writeValue(isSigned);
                     jw.writeProperty("args");

@@ -473,6 +473,85 @@ impl Lowerer {
         }
     }
 
+    /// Recursively resolve nested constant `FieldSelect` / `BitSelect` / `RangeSelect` LHS
+    /// expressions targeting a local variable in `self.local_exprs` down to `(name, hi, lo)`.
+    fn resolve_const_local_slice(&self, expr: &Expr) -> Option<(String, u32, u32)> {
+        match expr {
+            Expr::Ref { name, .. } => {
+                let &base = self.local_exprs.get(name)?;
+                let w = self.module.width(base);
+                Some((name.clone(), w.saturating_sub(1), 0))
+            }
+            Expr::FieldSelect {
+                value,
+                bit_offset,
+                width,
+                ..
+            } => {
+                let (name, _base_hi, base_lo) = self.resolve_const_local_slice(value)?;
+                let lo = base_lo + (*bit_offset as u32);
+                let hi = lo + (*width).max(1) - 1;
+                Some((name, hi, lo))
+            }
+            Expr::BitSelect {
+                width,
+                value,
+                selector,
+                range_left,
+                range_right,
+                ..
+            } => {
+                let (name, _base_hi, base_lo) = self.resolve_const_local_slice(value)?;
+                let idx = self.try_eval_i64(selector)?;
+                let elem_w = (*width).max(1);
+                let elem_idx = self.normalize_bit_index(idx, *range_left, *range_right);
+                let lo = base_lo + elem_idx * elem_w;
+                let hi = lo + elem_w - 1;
+                Some((name, hi, lo))
+            }
+            Expr::RangeSelect {
+                value,
+                sel_kind,
+                left_const,
+                right_const,
+                left,
+                range_left,
+                range_right,
+                ..
+            } => {
+                let (name, _base_hi, base_lo) = self.resolve_const_local_slice(value)?;
+                let (hi_rel, lo_rel) = match (sel_kind.as_str(), left_const, right_const) {
+                    ("simple", Some(l), Some(r)) => {
+                        let h = self.normalize_bit_index(*l, *range_left, *range_right);
+                        let l_i = self.normalize_bit_index(*r, *range_left, *range_right);
+                        if h >= l_i { (h, l_i) } else { (l_i, h) }
+                    }
+                    ("indexed_up", Some(b), Some(w)) => {
+                        let lo = self.normalize_bit_index(*b, *range_left, *range_right);
+                        (lo + (*w as u32).saturating_sub(1), lo)
+                    }
+                    ("indexed_down", Some(b), Some(w)) => {
+                        let hi = self.normalize_bit_index(*b, *range_left, *range_right);
+                        (hi, hi.saturating_add(1).saturating_sub(*w as u32))
+                    }
+                    ("indexed_up", None, Some(w)) => {
+                        let b = self.try_eval_i64(left.as_deref()?)?;
+                        let lo = self.normalize_bit_index(b, *range_left, *range_right);
+                        (lo + (*w as u32).saturating_sub(1), lo)
+                    }
+                    ("indexed_down", None, Some(w)) => {
+                        let b = self.try_eval_i64(left.as_deref()?)?;
+                        let hi = self.normalize_bit_index(b, *range_left, *range_right);
+                        (hi, hi.saturating_add(1).saturating_sub(*w as u32))
+                    }
+                    _ => return None,
+                };
+                Some((name, base_lo + hi_rel, base_lo + lo_rel))
+            }
+            _ => None,
+        }
+    }
+
     fn lower_initial(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Empty => Ok(()),
@@ -1884,12 +1963,7 @@ impl Lowerer {
                 }
                 Ok(())
             }
-            Expr::FieldSelect {
-                value,
-                bit_offset,
-                width,
-                ..
-            } => {
+            Expr::FieldSelect { .. } => {
                 if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
                     let base = target
                         .get(&sig)
@@ -1899,14 +1973,11 @@ impl Lowerer {
                     target.insert(sig, updated);
                     return Ok(());
                 }
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(&base) = self.local_exprs.get(name) {
-                        let lo = *bit_offset as u32;
-                        let hi = lo + *width - 1;
-                        let updated = self.module.update_slice(base, hi, lo, rhs);
-                        self.local_exprs.insert(name.clone(), updated);
-                        return Ok(());
-                    }
+                if let Some((name, hi, lo)) = self.resolve_const_local_slice(lhs) {
+                    let base = self.local_exprs[&name];
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    self.local_exprs.insert(name, updated);
+                    return Ok(());
                 }
                 bail!("unsupported packed struct field assignment LHS")
             }
@@ -1927,18 +1998,13 @@ impl Lowerer {
                     target.insert(sig, updated);
                     return Ok(());
                 }
+                if let Some((name, hi, lo)) = self.resolve_const_local_slice(lhs) {
+                    let base = self.local_exprs[&name];
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    self.local_exprs.insert(name, updated);
+                    return Ok(());
+                }
                 if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(&base) = self.local_exprs.get(name) {
-                        let elem_w = (*width).max(1);
-                        if let Some(idx) = self.try_eval_i64(selector) {
-                            let elem_idx = self.normalize_bit_index(idx, *range_left, *range_right);
-                            let lo = elem_idx * elem_w;
-                            let hi = lo + elem_w - 1;
-                            let updated = self.module.update_slice(base, hi, lo, rhs);
-                            self.local_exprs.insert(name.clone(), updated);
-                            return Ok(());
-                        }
-                    }
                     if let Some(sig) = self.module.find_signal(name) {
                         let base = target
                             .get(&sig)
@@ -2011,6 +2077,12 @@ impl Lowerer {
                         .unwrap_or_else(|| self.module.sig_expr(sig));
                     let updated = self.module.update_slice(base, hi, lo, rhs);
                     target.insert(sig, updated);
+                    return Ok(());
+                }
+                if let Some((name, hi, lo)) = self.resolve_const_local_slice(lhs) {
+                    let base = self.local_exprs[&name];
+                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                    self.local_exprs.insert(name, updated);
                     return Ok(());
                 }
                 let bounds: Option<(u32, u32)> = match (sel_kind.as_str(), left_const, right_const) {
@@ -2704,7 +2776,15 @@ impl Lowerer {
                         self.normalize_bit_index(idx as i64, *range_left, *range_right);
                     let lo = elem_idx * elem_w;
                     let hi = lo + elem_w - 1;
-                    Ok(self.module.slice(base, hi, lo))
+                    let base_w = self.module.width(base);
+                    if lo >= base_w {
+                        Ok(self.module.c_u64(elem_w, 0))
+                    } else if hi >= base_w {
+                        let ext = self.module.resize(base, hi + 1, false);
+                        Ok(self.module.slice(ext, hi, lo))
+                    } else {
+                        Ok(self.module.slice(base, hi, lo))
+                    }
                 } else {
                     let w = self.module.width(base);
                     let num_elems = (w / elem_w).max(1);
@@ -3330,7 +3410,8 @@ fn collapse_slice_concat_inner(
                         let sliced = if sub_hi == pw - 1 && sub_lo == 0 {
                             p
                         } else {
-                            module.slice(p, sub_hi, sub_lo)
+                            let s = module.slice(p, sub_hi, sub_lo);
+                            collapse_slice_concat_inner(module, s, cache)
                         };
                         out_parts.push(sliced);
                     }
@@ -3339,6 +3420,21 @@ fn collapse_slice_concat_inner(
                     module.concat(out_parts)
                 } else {
                     module.slice(inner, hi, lo)
+                }
+            } else if let ExprKind::Mux {
+                cond: c,
+                then_val: t,
+                else_val: e,
+            } = module.expr(inner).kind
+            {
+                let ts = module.slice(t, hi, lo);
+                let es = module.slice(e, hi, lo);
+                let ts = collapse_slice_concat_inner(module, ts, cache);
+                let es = collapse_slice_concat_inner(module, es, cache);
+                if ts == es {
+                    ts
+                } else {
+                    module.mux(c, ts, es)
                 }
             } else {
                 module.slice(inner, hi, lo)
