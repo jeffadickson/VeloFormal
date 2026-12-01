@@ -1,6 +1,6 @@
 pub mod ast;
 pub mod lower;
-pub mod rust_frontend;
+pub mod vfe_frontend;
 
 use anyhow::{anyhow, bail, Result};
 #[cfg(feature = "cpp-slang")]
@@ -23,17 +23,17 @@ extern "C" {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Frontend {
-    /// Respect `VF_FRONTEND` env var (`rust`, `cpp`, `csharp`, `slang`), defaulting to pure-Rust `slang-rs`.
+    /// Respect `VF_FRONTEND` env var (`vfe`/`vfe-rs`/`rust`, `vfe-cpp`/`cpp`, `vfe-cs`/`csharp`, `slang`), defaulting to pure-Rust `vfe-rs`.
     #[default]
     Auto,
     /// Embedded upstream C++ Slang frontend (via JSON bridge; requires `--features cpp-slang`).
     Slang,
-    /// Pure-Rust `velosim-frontend/rust` (`slang-rs`) UHDM frontend (zero C++, zero JSON).
-    Rust,
-    /// New C++23 `velosim-frontend/cpp` (`slang-cpp`) UHDM frontend (packed Cap'n Proto UHDM).
-    VelosimCpp,
-    /// New C# .NET 11 `velosim-frontend/csharp` (`slang-cs`) UHDM frontend (packed Cap'n Proto UHDM).
-    VelosimCsharp,
+    /// Pure-Rust `velosim-frontend/rust` (`vfe-rs`) UHDM frontend (zero C++, zero JSON).
+    VfeRs,
+    /// C++26 `velosim-frontend/cpp` (`vfe-cpp`) UHDM frontend (packed Cap'n Proto UHDM).
+    VfeCpp,
+    /// C# .NET 11 `velosim-frontend/csharp` (`vfe-cs`) UHDM frontend (packed Cap'n Proto UHDM).
+    VfeCsharp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,7 +45,7 @@ pub struct CompileOptions {
     pub params: Vec<String>,
     /// Define `FORMAL` preprocessor macro automatically (default: true).
     pub formal_mode: bool,
-    /// Select SystemVerilog elaboration frontend (`Auto`, `Rust`, `VelosimCpp`, `VelosimCsharp`, or `Slang`).
+    /// Select SystemVerilog elaboration frontend (`Auto`, `VfeRs`, `VfeCpp`, `VfeCsharp`, or `Slang`).
     pub frontend: Frontend,
 }
 
@@ -62,9 +62,11 @@ impl CompileOptions {
         match self.frontend {
             Frontend::Auto => match std::env::var("VF_FRONTEND").ok().as_deref() {
                 Some("slang" | "cpp-slang") => Frontend::Slang,
-                Some("cpp" | "slang-cpp" | "velosim-cpp") => Frontend::VelosimCpp,
-                Some("csharp" | "cs" | "slang-cs" | "velosim-cs") => Frontend::VelosimCsharp,
-                _ => Frontend::Rust,
+                Some("cpp" | "vfe-cpp" | "velosim-cpp") => Frontend::VfeCpp,
+                Some("csharp" | "cs" | "vfe-cs" | "vfe-csharp" | "velosim-cs") => {
+                    Frontend::VfeCsharp
+                }
+                _ => Frontend::VfeRs,
             },
             other => other,
         }
@@ -75,7 +77,7 @@ impl CompileOptions {
 pub fn elaborate_json(_opts: &CompileOptions) -> Result<(String, String)> {
     bail!(
         "upstream C++ Slang frontend (`--frontend slang`) is not enabled in this pure-Rust build; \
-         rebuild with `--features cpp-slang` or use `--frontend rust` (default), `cpp`, or `csharp`"
+         rebuild with `--features cpp-slang` or use `--frontend vfe-rs` (default), `vfe-cpp`, or `vfe-cs`"
     )
 }
 
@@ -242,14 +244,14 @@ pub fn compile_to_ir_with_options(
     inst: InstrumentOptions,
 ) -> Result<Module> {
     let design = match opts.effective_frontend() {
-        Frontend::Rust | Frontend::Auto => rust_frontend::elaborate_rust(opts)?,
-        Frontend::VelosimCpp => rust_frontend::elaborate_external_uhdm(
+        Frontend::VfeRs | Frontend::Auto => vfe_frontend::elaborate_vfe_rs(opts)?,
+        Frontend::VfeCpp => vfe_frontend::elaborate_external_uhdm(
             opts,
-            rust_frontend::ExternalUhdmFrontend::Cpp,
+            vfe_frontend::ExternalUhdmFrontend::Cpp,
         )?,
-        Frontend::VelosimCsharp => rust_frontend::elaborate_external_uhdm(
+        Frontend::VfeCsharp => vfe_frontend::elaborate_external_uhdm(
             opts,
-            rust_frontend::ExternalUhdmFrontend::Csharp,
+            vfe_frontend::ExternalUhdmFrontend::Csharp,
         )?,
         Frontend::Slang => {
             let (json, _diag) = elaborate_json(opts)?;

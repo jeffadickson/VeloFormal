@@ -1,18 +1,18 @@
-//! Pure-Rust SystemVerilog frontend powered by `velosim-frontend/rust` (`slang-rs`).
+//! Pure-Rust SystemVerilog frontend powered by `velosim-frontend/rust` (`vfe-rs`).
 //!
 //! Zero C++, zero FFI, zero JSON serialization: parses SystemVerilog directly into
-//! `slang::syntax::SyntaxTree`, elaborates into an in-memory `slang::uhdm::UhdmDatabase`,
+//! `vfe::syntax::SyntaxTree`, elaborates into an in-memory `vfe::uhdm::UhdmDatabase`,
 //! and lowers directly into `crate::ast::ElaboratedDesign`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Result};
-use slang::parsing::LanguageVersion;
-use slang::syntax::{ParseOptions, SyntaxTree};
-use slang::text::SourceManager;
-use slang::uhdm::vpi::*;
-use slang::uhdm::{ElaborationOptions, UhdmDatabase, UhdmElaborator, UhdmNodeId, UhdmObjectType};
+use vfe::parsing::LanguageVersion;
+use vfe::syntax::{ParseOptions, SyntaxTree};
+use vfe::text::SourceManager;
+use vfe::uhdm::vpi::*;
+use vfe::uhdm::{ElaborationOptions, UhdmDatabase, UhdmElaborator, UhdmNodeId, UhdmObjectType};
 
 use crate::ast::{
     AssertionExpr, CaseItem, ContAssign, ElaboratedDesign, Expr, MemDecl, ProcessDecl, SeqElement,
@@ -46,9 +46,9 @@ struct FuncMeta {
     scope_prefix: String,
 }
 
-/// Elaborate SystemVerilog files directly using the pure-Rust `slang-rs` UHDM elaborator
+/// Elaborate SystemVerilog files directly using the pure-Rust `vfe-rs` UHDM elaborator
 /// with zero JSON and zero C++ FFI.
-pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
+pub fn elaborate_vfe_rs(opts: &CompileOptions) -> Result<ElaboratedDesign> {
     if opts.files.is_empty() {
         bail!("no SystemVerilog source files provided");
     }
@@ -114,7 +114,7 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
     let db = UhdmElaborator::elaborate(&tree_refs, &eopts);
     if !db.elaboration_errors().is_empty() {
         bail!(
-            "slang-rs elaboration failed:\n{}",
+            "vfe-rs elaboration failed:\n{}",
             db.elaboration_errors().join("\n")
         );
     }
@@ -123,9 +123,9 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalUhdmFrontend {
-    /// New C++23 `velosim-frontend/cpp` (`slang-cpp`)
+    /// C++26 `velosim-frontend/cpp` (`vfe-cpp`)
     Cpp,
-    /// New C# .NET 11 `velosim-frontend/csharp` (`slang-cs.dll`)
+    /// C# .NET 11 `velosim-frontend/csharp` (`vfe-cs-aot` / `vfe-cs.dll`)
     Csharp,
 }
 
@@ -167,7 +167,7 @@ fn resolve_dotnet_bin() -> PathBuf {
     PathBuf::from("dotnet")
 }
 
-/// Elaborate using `velosim-frontend/cpp` (`slang-cpp`) or `velosim-frontend/csharp` (`slang-cs`)
+/// Elaborate using `velosim-frontend/cpp` (`vfe-cpp`) or `velosim-frontend/csharp` (`vfe-cs`)
 /// via their shared Cap'n Proto packed UHDM binary (`--uhdm`), then lower through `UhdmToAst`.
 pub fn elaborate_external_uhdm(
     opts: &CompileOptions,
@@ -209,36 +209,35 @@ pub fn elaborate_external_uhdm(
 
     let mut cmd = match backend {
         ExternalUhdmFrontend::Cpp => {
-            let bin = std::env::var("VF_SLANG_CPP")
+            let bin = std::env::var("VFE_CPP")
                 .map(PathBuf::from)
                 .ok()
-                .or_else(|| {
-                    find_velosim_root().map(|r| r.join("cpp/build/slang-cpp"))
-                })
+                .or_else(|| find_velosim_root().map(|r| r.join("cpp/build/vfe-cpp")))
                 .filter(|p| p.is_file())
-                .unwrap_or_else(|| PathBuf::from("slang-cpp"));
+                .unwrap_or_else(|| PathBuf::from("vfe-cpp"));
             Command::new(bin)
         }
         ExternalUhdmFrontend::Csharp => {
-            let explicit = std::env::var("VF_SLANG_CS").map(PathBuf::from).ok();
-            let candidate = explicit.or_else(|| {
-                let root = find_velosim_root()?;
-                let aot = root.join("csharp/src/Slang.Cli/bin/Release/net11.0/linux-x64/publish/slang-cs-aot");
-                if aot.is_file() {
-                    return Some(aot);
-                }
-                let rel_dll = root.join("csharp/src/Slang.Cli/bin/Release/net11.0/slang-cs.dll");
-                if rel_dll.is_file() {
-                    return Some(rel_dll);
-                }
-                Some(root.join("csharp/src/Slang.Cli/bin/Debug/net11.0/slang-cs.dll"))
-            })
-            .filter(|p| p.is_file())
-            .ok_or_else(|| {
-                anyhow!(
-                    "slang-cs-aot / slang-cs.dll not found; publish velosim-frontend/csharp/src/Slang.Cli or set VF_SLANG_CS"
-                )
-            })?;
+            let explicit = std::env::var("VFE_CS").map(PathBuf::from).ok();
+            let candidate = explicit
+                .or_else(|| {
+                    let root = find_velosim_root()?;
+                    let aot = root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/linux-x64/publish/vfe-cs-aot");
+                    if aot.is_file() {
+                        return Some(aot);
+                    }
+                    let rel_dll = root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/vfe-cs.dll");
+                    if rel_dll.is_file() {
+                        return Some(rel_dll);
+                    }
+                    Some(root.join("csharp/src/Vfe.Cli/bin/Debug/net11.0/vfe-cs.dll"))
+                })
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "vfe-cs-aot / vfe-cs.dll not found; build velosim-frontend/csharp/src/Vfe.Cli or set VFE_CS"
+                    )
+                })?;
             if candidate.extension().and_then(|e| e.to_str()) == Some("dll") {
                 let mut c = Command::new(resolve_dotnet_bin());
                 c.arg(candidate);
@@ -339,12 +338,12 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
                     .copied()
                     .find(|&id| matches_top(id, req_top))
             })
-            .ok_or_else(|| anyhow!("top module '{req_top}' not found in slang-rs UHDM database"))?
+            .ok_or_else(|| anyhow!("top module '{req_top}' not found in vfe UHDM database"))?
     } else {
         *top_modules
             .first()
             .or_else(|| design_node.get_list_field("AllModules").first())
-            .ok_or_else(|| anyhow!("no top module found in slang-rs UHDM database"))?
+            .ok_or_else(|| anyhow!("no top module found in vfe UHDM database"))?
     };
 
     let raw_top_name = db
@@ -2730,7 +2729,7 @@ impl<'a> UhdmToAst<'a> {
             }
             other => {
                 if std::env::var_os("VF_DEBUG_UNSUPPORTED").is_some() {
-                    eprintln!("[rust_frontend] Expr::Unsupported node {:?} name={:?} prefix={}", other, n.get_string_field("VpiName"), prefix);
+                    eprintln!("[vfe_frontend] Expr::Unsupported node {:?} name={:?} prefix={}", other, n.get_string_field("VpiName"), prefix);
                 }
                 Expr::Unsupported {
                     width: n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32,
@@ -3006,7 +3005,7 @@ impl<'a> UhdmToAst<'a> {
             }
             _ => {
                 if std::env::var_os("VF_DEBUG_UNSUPPORTED").is_some() {
-                    eprintln!("[rust_frontend] Expr::Unsupported op={} n_ops={} prefix={}", op, op_ids.len(), prefix);
+                    eprintln!("[vfe_frontend] Expr::Unsupported op={} n_ops={} prefix={}", op, op_ids.len(), prefix);
                 }
                 Expr::Unsupported {
                     width: n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32,

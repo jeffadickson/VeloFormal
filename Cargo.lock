@@ -196,11 +196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "slang-rs"
-version = "0.1.0"
-source = "git+https://github.com/jeffadickson/velosim-frontend.git?branch=main#b312bb8592833b5d642aa1b8b3ee695126bfbb2b"
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -331,8 +326,8 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
- "slang-rs",
  "vf-ir",
+ "vfe-rs",
 ]
 
 [[package]]
@@ -342,6 +337,11 @@ dependencies = [
  "anyhow",
  "vf-ir",
 ]
+
+[[package]]
+name = "vfe-rs"
+version = "0.1.0"
+source = "git+https://github.com/jeffadickson/velosim-frontend.git?branch=main#394c19316e03dc8c67cf8363faf35e87ea44e217"
 
 [[package]]
 name = "windows-link"

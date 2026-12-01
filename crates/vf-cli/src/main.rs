@@ -101,17 +101,17 @@ struct SourceArgs {
     #[arg(long = "abstract-counter")]
     abstract_counters: Vec<String>,
 
-    /// SystemVerilog elaboration frontend: `slang` (upstream C++ Slang), `rust` (velosim-frontend/rust), `cpp` (velosim-frontend/cpp), or `csharp` (velosim-frontend/csharp)
-    #[arg(long, value_parser = ["auto", "slang", "rust", "cpp", "csharp"], default_value = "auto")]
+    /// SystemVerilog elaboration frontend: `vfe`/`vfe-rs`/`rust` (pure-Rust VFE), `vfe-cpp`/`cpp` (C++26 VFE), `vfe-cs`/`csharp` (C# VFE), or `slang` (upstream C++ Slang)
+    #[arg(long, value_parser = ["auto", "vfe", "vfe-rs", "vfe-cpp", "vfe-cs", "rust", "cpp", "csharp", "slang"], default_value = "auto")]
     frontend: String,
 }
 
 impl SourceArgs {
     fn to_compile_options(&self) -> CompileOptions {
         let frontend = match self.frontend.as_str() {
-            "rust" => vf_slang::Frontend::Rust,
-            "cpp" => vf_slang::Frontend::VelosimCpp,
-            "csharp" => vf_slang::Frontend::VelosimCsharp,
+            "vfe" | "vfe-rs" | "rust" => vf_slang::Frontend::VfeRs,
+            "vfe-cpp" | "cpp" => vf_slang::Frontend::VfeCpp,
+            "vfe-cs" | "csharp" => vf_slang::Frontend::VfeCsharp,
             "slang" => vf_slang::Frontend::Slang,
             _ => vf_slang::Frontend::Auto,
         };
