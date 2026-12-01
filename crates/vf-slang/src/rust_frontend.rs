@@ -371,6 +371,7 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
         string_params: HashMap::new(),
         struct_fields: HashMap::new(),
         local_scope_vars: Vec::new(),
+        local_array_meta: Vec::new(),
     };
 
     // Pass 1a: collect functions from all elaborated packages
@@ -475,9 +476,18 @@ struct UhdmToAst<'a> {
     string_params: HashMap<String, String>,
     struct_fields: HashMap<String, HashMap<String, (u32, u32)>>,
     local_scope_vars: Vec<String>,
+    local_array_meta: Vec<(String, MemMeta)>,
 }
 
 impl<'a> UhdmToAst<'a> {
+    fn lookup_local_array(&self, name: &str) -> Option<&MemMeta> {
+        self.local_array_meta
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, mm)| mm)
+    }
+
     fn const_node_signed(&self, id: UhdmNodeId) -> bool {
         let n = self.db.node(id);
         if n.get_bool_field("VpiSigned") {
@@ -1155,7 +1165,9 @@ impl<'a> UhdmToAst<'a> {
                 if is_named {
                     for &vid in n.get_list_field("Variables") {
                         let vn = self.db.node(vid);
-                        if vn.get_ref_field("Expr").is_some() {
+                        if vn.object_type() == UhdmObjectType::ArrayVar
+                            || vn.get_ref_field("Expr").is_some()
+                        {
                             continue;
                         }
                         if let Some(name) = vn.get_string_field("VpiName") {
@@ -1517,6 +1529,8 @@ impl<'a> UhdmToAst<'a> {
                     Some(bname) => format!("{prefix}{bname}."),
                     None => prefix.to_string(),
                 };
+                let saved_local_vars = self.local_scope_vars.len();
+                let saved_local_arrays = self.local_array_meta.len();
                 let mut items = Vec::new();
                 for &vid in n.get_list_field("Variables") {
                     let vn = self.db.node(vid);
@@ -1524,7 +1538,25 @@ impl<'a> UhdmToAst<'a> {
                         continue;
                     };
                     let full = format!("{bprefix}{vname}");
-                    if self.sig_meta.contains_key(&full) {
+                    if vn.object_type() == UhdmObjectType::ArrayVar {
+                        let (dw, signed, depth, lo_idx) = self.extract_array_var_meta(vid);
+                        self.local_scope_vars.push(vname.to_string());
+                        self.local_array_meta.push((
+                            vname.to_string(),
+                            MemMeta {
+                                data_width: dw,
+                                signed,
+                                depth,
+                                low_index: lo_idx,
+                            },
+                        ));
+                        items.push(Stmt::VarDecl {
+                            name: vname.to_string(),
+                            width: dw,
+                            signed,
+                            init: None,
+                        });
+                    } else if self.sig_meta.contains_key(&full) {
                         if let Some(init_id) = vn.get_ref_field("Expr") {
                             let meta = self.sig_meta[&full].clone();
                             let mut rhs = self.lower_expr(init_id, &bprefix);
@@ -1546,6 +1578,7 @@ impl<'a> UhdmToAst<'a> {
                             propagate_context_width(&mut e, w);
                             e
                         });
+                        self.local_scope_vars.push(vname.to_string());
                         items.push(Stmt::VarDecl {
                             name: vname.to_string(),
                             width: w,
@@ -1557,6 +1590,8 @@ impl<'a> UhdmToAst<'a> {
                 for &s in n.get_list_field("Stmts") {
                     items.push(self.lower_stmt(s, &bprefix));
                 }
+                self.local_scope_vars.truncate(saved_local_vars);
+                self.local_array_meta.truncate(saved_local_arrays);
                 Stmt::Block { label, items }
             }
             UhdmObjectType::EventControl => {
@@ -2304,7 +2339,13 @@ impl<'a> UhdmToAst<'a> {
                     }
                 }
                 let name = self.resolve_signal_name(raw, prefix);
-                if let Some(meta) = self.sig_meta.get(&name) {
+                if let Some(mm) = self.lookup_local_array(&name) {
+                    Expr::Ref {
+                        name,
+                        width: mm.data_width,
+                        signed: mm.signed,
+                    }
+                } else if let Some(meta) = self.sig_meta.get(&name) {
                     Expr::Ref {
                         name,
                         width: meta.width,
@@ -2420,7 +2461,10 @@ impl<'a> UhdmToAst<'a> {
                     if is_decl_object_type(agn.object_type()) {
                         let bname = agn.get_string_field("VpiName").unwrap_or(raw_name);
                         let resolved = self.resolve_signal_name(bname, prefix);
-                        if let Some(mm) = self.mem_meta.get(&resolved) {
+                        if let Some(mm) = self
+                            .lookup_local_array(&resolved)
+                            .or_else(|| self.mem_meta.get(&resolved))
+                        {
                             Expr::Ref {
                                 name: resolved,
                                 width: mm.data_width,
@@ -2445,7 +2489,10 @@ impl<'a> UhdmToAst<'a> {
                     }
                 } else {
                     let resolved = self.resolve_signal_name(raw_name, prefix);
-                    if let Some(mm) = self.mem_meta.get(&resolved) {
+                    if let Some(mm) = self
+                        .lookup_local_array(&resolved)
+                        .or_else(|| self.mem_meta.get(&resolved))
+                    {
                         Expr::Ref {
                             name: resolved,
                             width: mm.data_width,
@@ -2477,7 +2524,10 @@ impl<'a> UhdmToAst<'a> {
                         fill_bit: None,
                     });
                 if let Expr::Ref { name, .. } = &base_expr {
-                    if let Some(mm) = self.mem_meta.get(name) {
+                    if let Some(mm) = self
+                        .lookup_local_array(name)
+                        .or_else(|| self.mem_meta.get(name))
+                    {
                         return Expr::MemSelect {
                             width: mm.data_width,
                             signed: mm.signed,

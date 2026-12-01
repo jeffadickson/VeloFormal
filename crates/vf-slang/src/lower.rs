@@ -4035,35 +4035,35 @@ fn collapse_slice_concat_inner(
             module.concat(mapped)
         }
         ExprKind::Not(a) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(node.width, ExprKind::Not(na)) }
         }
         ExprKind::Neg(a) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(node.width, ExprKind::Neg(na)) }
         }
         ExprKind::RedAnd(a) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(1, ExprKind::RedAnd(na)) }
         }
         ExprKind::RedOr(a) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(1, ExprKind::RedOr(na)) }
         }
         ExprKind::RedXor(a) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(1, ExprKind::RedXor(na)) }
         }
         ExprKind::Zext { expr: a, width: w } => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(node.width, ExprKind::Zext { expr: na, width: w }) }
         }
         ExprKind::Sext { expr: a, width: w } => {
-            let na = collapse_slice_concat_inner(module, a, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
             if na == a { expr } else { module.intern(node.width, ExprKind::Sext { expr: na, width: w }) }
         }
         ExprKind::MemRead { mem, addr } => {
-            let na = collapse_slice_concat_inner(module, addr, cache);
+            let na = collapse_slice_concat_inner(module, addr, cache, mux_budget);
             if na == addr { expr } else { module.intern(node.width, ExprKind::MemRead { mem, addr: na }) }
         }
         ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Xor(a, b)
@@ -4072,8 +4072,8 @@ fn collapse_slice_concat_inner(
         | ExprKind::Shl(a, b) | ExprKind::Lshr(a, b) | ExprKind::Ashr(a, b)
         | ExprKind::Eq(a, b) | ExprKind::Ne(a, b)
         | ExprKind::Ult(a, b) | ExprKind::Ule(a, b) | ExprKind::Slt(a, b) | ExprKind::Sle(a, b) => {
-            let na = collapse_slice_concat_inner(module, a, cache);
-            let nb = collapse_slice_concat_inner(module, b, cache);
+            let na = collapse_slice_concat_inner(module, a, cache, mux_budget);
+            let nb = collapse_slice_concat_inner(module, b, cache, mux_budget);
             if na == a && nb == b {
                 expr
             } else {
