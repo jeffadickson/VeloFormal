@@ -356,6 +356,13 @@ pub enum Expr {
         signed: bool,
         args: Vec<Expr>,
     },
+    ConstArray {
+        width: u32,
+        signed: bool,
+        range_left: i64,
+        range_right: i64,
+        elems: Vec<Expr>,
+    },
     Unsupported {
         width: u32,
         signed: bool,
@@ -383,6 +390,7 @@ impl Expr {
             | Expr::FieldSelect { width, .. }
             | Expr::FuncCall { width, .. }
             | Expr::Call { width, .. }
+            | Expr::ConstArray { width, .. }
             | Expr::Unsupported { width, .. } => *width,
         }
     }
@@ -407,6 +415,7 @@ impl Expr {
             | Expr::FieldSelect { signed, .. }
             | Expr::FuncCall { signed, .. }
             | Expr::Call { signed, .. }
+            | Expr::ConstArray { signed, .. }
             | Expr::Unsupported { signed, .. } => *signed,
         }
     }

@@ -713,6 +713,147 @@ endmodule
     assert_eq!(v["reset"]["active_low"], true);
 }
 
+#[test]
+fn test_disjoint_2d_packed_round_chain_no_false_cycle() {
+    let sv = write_temp_sv(
+        "packed_round_chain.sv",
+        r#"
+module packed_round_chain (
+    input  logic [7:0] data_i,
+    input  logic [7:0] key_i,
+    output logic [7:0] data_o
+);
+    logic [3:0][7:0] state;
+    assign state[0] = data_i;
+
+    for (genvar k = 1; k <= 3; k++) begin : gen_round
+        logic [7:0] xored;
+        assign xored = state[k-1] ^ key_i;
+        always_comb begin
+            // Bit-level permutation + slice write into disjoint round slot
+            automatic logic [7:0] tmp;
+            for (int b = 0; b < 8; b++) begin
+                tmp[b] = xored[(b + 1) % 8];
+            end
+            state[k] = tmp;
+        end
+    end
+
+    assign data_o = state[3];
+
+    always_comb begin
+        // 3 rounds of (XOR key_i then rotate-right-1)
+        automatic logic [7:0] x1, r1, x2, r2, x3, r3;
+        x1 = data_i ^ key_i;
+        r1 = { x1[0], x1[7:1] };
+        x2 = r1 ^ key_i;
+        r2 = { x2[0], x2[7:1] };
+        x3 = r2 ^ key_i;
+        r3 = { x3[0], x3[7:1] };
+        assert(data_o == r3);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_2d_localparam_const_array_static_and_dynamic_lookup() {
+    let sv = write_temp_sv(
+        "const_array_2d.sv",
+        r#"
+module const_array_2d (
+    input  logic [1:0] rnd,
+    output logic [7:0] sum_o,
+    output logic [7:0] rc_o
+);
+    localparam int MAT [2][2] = '{ '{1, 2}, '{3, 4} };
+    localparam logic [7:0] RC [4] = '{ 8'h11, 8'h22, 8'h33, 8'h44 };
+
+    always_comb begin
+        automatic logic [7:0] acc = 8'd0;
+        for (int x = 0; x < 2; x++) begin
+            for (int y = 0; y < 2; y++) begin
+                acc = acc + MAT[x][y][7:0];
+            end
+        end
+        sum_o = acc;
+        rc_o  = RC[rnd];
+    end
+
+    always_comb begin
+        assert(sum_o == 8'd10);
+        if (rnd == 2'd0) assert(rc_o == 8'h11);
+        else if (rnd == 2'd1) assert(rc_o == 8'h22);
+        else if (rnd == 2'd2) assert(rc_o == 8'h33);
+        else assert(rc_o == 8'h44);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_local_exprs_indirect_bit_select_write_in_func() {
+    let sv = write_temp_sv(
+        "local_indirect_bit.sv",
+        r#"
+module local_indirect_bit (
+    input  logic [3:0] in_v,
+    output logic [3:0] out_v
+);
+    localparam logic [3:0][1:0] PERM = { 2'd0, 2'd1, 2'd2, 2'd3 };
+
+    function automatic logic [3:0] perm4(logic [3:0] s, logic [3:0][1:0] p);
+        logic [3:0] res;
+        res = 4'd0;
+        for (int k = 0; k < 4; k++) begin
+            res[p[k]] = s[k];
+        end
+        return res;
+    endfunction
+
+    assign out_v = perm4(in_v, PERM);
+
+    always_comb begin
+        assert(out_v == {in_v[0], in_v[1], in_v[2], in_v[3]});
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+
 
 
 

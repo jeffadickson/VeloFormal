@@ -903,6 +903,43 @@ public:
                     emitConst(width, svIntToBinary(cv.integer(), width), isSigned);
                     return;
                 }
+                if (cv.isUnpacked()) {
+                    auto emitConstVal = [&](auto&& self, const ConstantValue& v, const Type& t) -> void {
+                        const Type& ct = t.getCanonicalType();
+                        if (v.isInteger()) {
+                            uint32_t w = ct.isIntegral() ? static_cast<uint32_t>(ct.getBitWidth()) : 32;
+                            if (w == 0) w = 1;
+                            emitConst(w, svIntToBinary(v.integer(), w), ct.isSigned());
+                        } else if (v.isUnpacked()) {
+                            auto elems = v.elements();
+                            const Type* elemTy = ct.getArrayElementType();
+                            int64_t rl = 0;
+                            int64_t rr = static_cast<int64_t>(elems.size()) - 1;
+                            if (ct.isFixedSize()) {
+                                auto r = ct.getFixedRange();
+                                rl = r.left;
+                                rr = r.right;
+                            }
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const_array"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(1));
+                            jw.writeProperty("signed"); jw.writeValue(false);
+                            jw.writeProperty("range_left"); jw.writeValue(rl);
+                            jw.writeProperty("range_right"); jw.writeValue(rr);
+                            jw.writeProperty("elems");
+                            jw.startArray();
+                            for (const auto& e : elems) {
+                                self(self, e, elemTy ? *elemTy : ct);
+                            }
+                            jw.endArray();
+                            jw.endObject();
+                        } else {
+                            emitConst(1, "0", false);
+                        }
+                    };
+                    emitConstVal(emitConstVal, cv, *expr.type);
+                    return;
+                }
             }
             const Symbol* targetSym = &nv.symbol;
             if (auto* mp = targetSym->as_if<ModportPortSymbol>()) {

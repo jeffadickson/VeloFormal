@@ -236,6 +236,7 @@ impl Lowerer {
                     );
                 }
             } else {
+                let val = collapse_slice_concat(&mut self.module, val);
                 self.module.comb.push(CombAssign {
                     signal: sig,
                     value: val,
@@ -754,6 +755,73 @@ impl Lowerer {
         for (sig, raw_val) in entries {
             let w = self.module.signal(sig).width;
             let val = collapse_slice_concat(&mut self.module, raw_val);
+
+            // If this `always_comb` only drove a strict subset of bit slices of `sig`
+            // (leaving other slices as untouched `Slice(Signal(sig), hi, lo)`), merge ONLY
+            // the driven slices into any prior `comb_drivers[sig]` so separate `always_comb`
+            // / `assign` blocks driving disjoint slices of a 2D packed array compose cleanly.
+            if matches!(self.module.expr(val).kind, ExprKind::Concat(_)) {
+                fn collect_leaves(
+                    module: &Module,
+                    expr: ExprId,
+                    lsb_offset: u32,
+                    out: &mut Vec<(u32, u32, ExprId)>,
+                ) {
+                    let ew = module.width(expr);
+                    if let ExprKind::Concat(parts) = &module.expr(expr).kind {
+                        let mut cur_hi = lsb_offset + ew;
+                        for &p in parts {
+                            let pw = module.width(p);
+                            cur_hi -= pw;
+                            collect_leaves(module, p, cur_hi, out);
+                        }
+                    } else {
+                        out.push((lsb_offset + ew - 1, lsb_offset, expr));
+                    }
+                }
+                let mut leaves = Vec::new();
+                collect_leaves(&self.module, val, 0, &mut leaves);
+                let mut driven = Vec::new();
+                let mut untouched = 0usize;
+                for &(hi, lo, p) in &leaves {
+                    let is_self_slice = match self.module.expr(p).kind {
+                        ExprKind::Slice {
+                            expr: inner,
+                            hi: sh,
+                            lo: sl,
+                        } => {
+                            sh == hi
+                                && sl == lo
+                                && matches!(self.module.expr(inner).kind, ExprKind::Signal(s) if s == sig)
+                        }
+                        _ => false,
+                    };
+                    if is_self_slice {
+                        untouched += 1;
+                    } else {
+                        driven.push((hi, lo, p));
+                    }
+                }
+                if untouched > 0 && !driven.is_empty() {
+                    let mut merged = self
+                        .comb_drivers
+                        .get(&sig)
+                        .copied()
+                        .unwrap_or_else(|| self.module.c_u64(w, 0));
+                    for (hi, lo, p) in driven {
+                        self.record_comb_driver_bits(
+                            sig,
+                            hi,
+                            lo,
+                            "overlapping combinational drivers",
+                        );
+                        merged = self.module.update_slice(merged, hi, lo, p);
+                    }
+                    let merged = collapse_slice_concat(&mut self.module, merged);
+                    self.comb_drivers.insert(sig, merged);
+                    continue;
+                }
+            }
 
             // Detect latch-style self-retention (`Mux(en, new_val, Signal(sig))`) vs full assignment.
             let final_val = if let Some(latch_cond) = unassigned_path_cond(&mut self.module, val, sig) {
@@ -2005,6 +2073,46 @@ impl Lowerer {
                     return Ok(());
                 }
                 if let Expr::Ref { name, .. } = value.as_ref() {
+                    if let Some(&base) = self.local_exprs.get(name) {
+                        let w = self.module.width(base);
+                        let elem_w = (*width).max(1);
+                        let sel_e = self.lower_expr(selector, target)?;
+                        if let ExprKind::Const(c) = &self.module.expr(sel_e).kind {
+                            if let Some(idx) = c.to_u64() {
+                                let elem_idx = self.normalize_bit_index(
+                                    idx as i64,
+                                    *range_left,
+                                    *range_right,
+                                );
+                                let lo = elem_idx * elem_w;
+                                let hi = lo + elem_w - 1;
+                                if hi < w {
+                                    let updated = self.module.update_slice(base, hi, lo, rhs);
+                                    self.local_exprs.insert(name.clone(), updated);
+                                }
+                                return Ok(());
+                            }
+                        }
+                        let sel_w = self.module.resize(sel_e, w, false);
+                        let bit_shift = if elem_w == 1 {
+                            sel_w
+                        } else {
+                            let ew_c = self.module.c_u64(w, elem_w as u64);
+                            self.module.intern(w, ExprKind::Mul(sel_w, ew_c))
+                        };
+                        let elem_mask = self.module.c_bits(
+                            ConstBits::new(elem_w, "1".repeat(elem_w as usize)).resize_zext(w),
+                        );
+                        let mask = self.module.intern(w, ExprKind::Shl(elem_mask, bit_shift));
+                        let not_mask = self.module.not(mask);
+                        let cleared = self.module.intern(w, ExprKind::And(base, not_mask));
+                        let rhs_sized = self.module.resize(rhs, elem_w, false);
+                        let rhs_zext = self.module.resize(rhs_sized, w, false);
+                        let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
+                        let updated = self.module.intern(w, ExprKind::Or(cleared, shifted));
+                        self.local_exprs.insert(name.clone(), updated);
+                        return Ok(());
+                    }
                     if let Some(sig) = self.module.find_signal(name) {
                         let base = target
                             .get(&sig)
@@ -2859,8 +2967,70 @@ impl Lowerer {
                 Ok(self.module.resize(res, (*width).max(1), false))
             }
             Expr::MemSelect {
-                value, selector, ..
+                width,
+                signed,
+                value,
+                selector,
+                ..
             } => {
+                // Support 1D/2D/ND unpacked `localparam` constant arrays (e.g. `RhoOffset[x][y]`, `RC[rnd]`).
+                fn resolve_const_array<'a>(
+                    lowerer: &Lowerer,
+                    expr: &'a Expr,
+                ) -> Option<&'a Expr> {
+                    match expr {
+                        Expr::ConstArray { .. } => Some(expr),
+                        Expr::MemSelect { value, selector, .. } => {
+                            let parent = resolve_const_array(lowerer, value)?;
+                            if let Expr::ConstArray {
+                                range_left,
+                                range_right,
+                                elems,
+                                ..
+                            } = parent
+                            {
+                                let idx = lowerer.try_eval_i64(selector)?;
+                                let pos = if *range_left <= *range_right {
+                                    usize::try_from(idx - *range_left).ok()?
+                                } else {
+                                    usize::try_from(*range_left - idx).ok()?
+                                };
+                                elems.get(pos)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                if let Some(elem_expr) = resolve_const_array(self, expr) {
+                    return self.lower_expr(elem_expr, env);
+                }
+                if let Some(Expr::ConstArray {
+                    range_left,
+                    range_right,
+                    elems,
+                    ..
+                }) = resolve_const_array(self, value)
+                {
+                    let sel_e = self.lower_expr(selector, env)?;
+                    let sel_w = self.module.width(sel_e);
+                    let w = (*width).max(1);
+                    let mut cur = self.module.c_u64(w, 0);
+                    for (i, elem) in elems.iter().enumerate() {
+                        let ev = self.lower_expr(elem, env)?;
+                        let ev = self.module.resize(ev, w, *signed);
+                        let raw_idx = if *range_left <= *range_right {
+                            *range_left + i as i64
+                        } else {
+                            *range_left - i as i64
+                        };
+                        let c_idx = self.module.c_u64(sel_w, raw_idx as u64);
+                        let hit = self.module.eq(sel_e, c_idx, false);
+                        cur = self.module.mux(hit, ev, cur);
+                    }
+                    return Ok(cur);
+                }
                 if let Expr::Ref { name, .. } = value.as_ref() {
                     if let Some(&mem_id) = self.module.mem_by_name.get(name) {
                         if let Some(elems) = self.comb_mem_elems.get(&mem_id).cloned() {
@@ -3055,6 +3225,7 @@ impl Lowerer {
                 args,
             } => self.lower_system_call(name, *width, *signed, args, env),
             Expr::AssignExpr { rhs, .. } => self.lower_expr(rhs, env),
+            Expr::ConstArray { width, .. } => Ok(self.module.c_u64((*width).max(1), 0)),
             Expr::Unsupported { .. } => bail!("unsupported SystemVerilog expression"),
         }
     }

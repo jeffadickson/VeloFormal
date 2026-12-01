@@ -4,6 +4,7 @@ use std::collections::HashMap;
 /// Break bit-level false word cycles (e.g. ripple-carry `assign c[i+1] = f(c[i])`)
 /// by substituting constant bit-slices of a combinational signal into its own definition.
 pub fn resolve_self_slices(module: &mut Module) {
+    // Pass 1: direct self-slice substitution within a single CombAssign.
     for idx in 0..module.comb.len() {
         let sig = module.comb[idx].signal;
         let width = module.signal(sig).width;
@@ -20,6 +21,155 @@ pub fn resolve_self_slices(module: &mut Module) {
                 break;
             }
             module.comb[idx].value = replaced;
+        }
+    }
+
+    // Pass 2: cross-signal slice-level dependency splitting.
+    // When a packed array `sig` is assembled as `Concat(slice_k, ..., slice_0)` and another
+    // combinational signal reads `Slice(Signal(sig), hi, lo)` (e.g. round `k` reading round `k-1`
+    // through intermediate wires), split each leaf slice into its own wire `$slice_<name>_<hi>_<lo>`
+    // and forward `Slice(Signal(sig), hi, lo)` to that slice wire across all `module.comb`.
+    let orig_len = module.comb.len();
+    for idx in 0..orig_len {
+        let sig = module.comb[idx].signal;
+        let root = module.comb[idx].value;
+        if !matches!(module.expr(root).kind, ExprKind::Concat(_)) {
+            continue;
+        }
+        let mut leaves: Vec<(u32, u32, ExprId)> = Vec::new();
+        collect_concat_leaves(module, root, 0, &mut leaves);
+        if leaves.len() < 2 {
+            continue;
+        }
+        // Only split if `sig` is actually sliced somewhere in `module.comb`.
+        let mut is_sliced = false;
+        for c in &module.comb {
+            if expr_has_slice_of(module, c.value, sig) {
+                is_sliced = true;
+                break;
+            }
+        }
+        if !is_sliced {
+            continue;
+        }
+        let base_name = module.signal(sig).name.clone();
+        let mut slice_wire_map: HashMap<(u32, u32), ExprId> = HashMap::new();
+        let mut msb_to_lsb_wires: Vec<ExprId> = Vec::with_capacity(leaves.len());
+        for &(hi, lo, part_expr) in &leaves {
+            let pw = hi - lo + 1;
+            let wname = format!("$slice_{base_name}_{hi}_{lo}");
+            let wsig = module.add_signal(wname, pw, false, crate::SignalKind::Wire);
+            let wexpr = module.sig_expr(wsig);
+            module.comb.push(crate::CombAssign {
+                signal: wsig,
+                value: part_expr,
+            });
+            slice_wire_map.insert((hi, lo), wexpr);
+            msb_to_lsb_wires.push(wexpr);
+        }
+        // `collect_concat_leaves` collects MSB-first, matching `module.concat`.
+        module.comb[idx].value = module.concat(msb_to_lsb_wires);
+
+        let mut cache = HashMap::new();
+        for j in 0..module.comb.len() {
+            if j == idx {
+                continue;
+            }
+            let cur = module.comb[j].value;
+            let next = subst_sig_slices(module, cur, sig, &slice_wire_map, &mut cache);
+            module.comb[j].value = next;
+        }
+    }
+}
+
+fn collect_concat_leaves(
+    module: &Module,
+    expr: ExprId,
+    lsb_offset: u32,
+    out: &mut Vec<(u32, u32, ExprId)>,
+) {
+    let w = module.width(expr);
+    if let ExprKind::Concat(parts) = &module.expr(expr).kind {
+        let mut cur_hi = lsb_offset + w;
+        for &p in parts {
+            let pw = module.width(p);
+            cur_hi -= pw;
+            collect_concat_leaves(module, p, cur_hi, out);
+        }
+    } else {
+        out.push((lsb_offset + w - 1, lsb_offset, expr));
+    }
+}
+
+fn expr_has_slice_of(module: &Module, root: ExprId, target: SignalId) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match &module.expr(id).kind {
+            ExprKind::Slice { expr, .. } => {
+                if matches!(module.expr(*expr).kind, ExprKind::Signal(s) if s == target) {
+                    return true;
+                }
+                stack.push(*expr);
+            }
+            other => {
+                for_each_child(other, |c| stack.push(c));
+            }
+        }
+    }
+    false
+}
+
+fn for_each_child(kind: &ExprKind, mut f: impl FnMut(ExprId)) {
+    match kind {
+        ExprKind::Const(_) | ExprKind::Signal(_) => {}
+        ExprKind::Not(a)
+        | ExprKind::Neg(a)
+        | ExprKind::RedAnd(a)
+        | ExprKind::RedOr(a)
+        | ExprKind::RedXor(a)
+        | ExprKind::Slice { expr: a, .. }
+        | ExprKind::Zext { expr: a, .. }
+        | ExprKind::Sext { expr: a, .. }
+        | ExprKind::MemRead { addr: a, .. } => f(*a),
+        ExprKind::Add(a, b)
+        | ExprKind::Sub(a, b)
+        | ExprKind::Mul(a, b)
+        | ExprKind::UDiv(a, b)
+        | ExprKind::SDiv(a, b)
+        | ExprKind::UMod(a, b)
+        | ExprKind::SMod(a, b)
+        | ExprKind::And(a, b)
+        | ExprKind::Or(a, b)
+        | ExprKind::Xor(a, b)
+        | ExprKind::Shl(a, b)
+        | ExprKind::Lshr(a, b)
+        | ExprKind::Ashr(a, b)
+        | ExprKind::Eq(a, b)
+        | ExprKind::Ne(a, b)
+        | ExprKind::Ult(a, b)
+        | ExprKind::Ule(a, b)
+        | ExprKind::Slt(a, b)
+        | ExprKind::Sle(a, b) => {
+            f(*a);
+            f(*b);
+        }
+        ExprKind::Mux {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            f(*cond);
+            f(*then_val);
+            f(*else_val);
+        }
+        ExprKind::Concat(parts) => {
+            for &p in parts {
+                f(p);
+            }
         }
     }
 }
@@ -67,6 +217,55 @@ fn subst_sig_slices(
                     if rep != expr {
                         cache.insert(expr, rep);
                         return rep;
+                    }
+                }
+                // Also support sub-slice containment: if `(hi, lo)` lies strictly inside a mapped
+                // slice `(s_hi, s_lo) -> rep`, forward to `slice(rep, hi - s_lo, lo - s_lo)`.
+                if let Some((&(_s_hi, s_lo), &rep)) = slices
+                    .iter()
+                    .find(|(&(s_hi, s_lo), _)| s_lo <= lo && hi <= s_hi && (s_hi != hi || s_lo != lo))
+                {
+                    let sub = module.slice(rep, hi - s_lo, lo - s_lo);
+                    if sub != expr {
+                        cache.insert(expr, sub);
+                        return sub;
+                    }
+                }
+                // Also support multi-leaf covering: if `(hi, lo)` spans multiple finer-grained
+                // disjoint leaves (e.g. 64-bit round read spanning 1-bit or 4-bit S-box leaves),
+                // assemble `Concat` of the overlapping leaf slices MSB-to-LSB.
+                let mut overlapping: Vec<(u32, u32, ExprId)> = slices
+                    .iter()
+                    .filter(|(&(s_hi, s_lo), _)| s_hi >= lo && s_lo <= hi && (s_hi != hi || s_lo != lo))
+                    .map(|(&(s_hi, s_lo), &rep)| (s_hi, s_lo, rep))
+                    .collect();
+                if overlapping.len() >= 2 {
+                    // Sort MSB-first (descending s_hi).
+                    overlapping.sort_by(|a, b| b.0.cmp(&a.0));
+                    let mut cur = hi + 1;
+                    let mut parts = Vec::with_capacity(overlapping.len());
+                    let mut covered = true;
+                    for (s_hi, s_lo, rep) in overlapping {
+                        let seg_hi = s_hi.min(hi);
+                        let seg_lo = s_lo.max(lo);
+                        if seg_hi + 1 != cur {
+                            covered = false;
+                            break;
+                        }
+                        let sub = if seg_hi == s_hi && seg_lo == s_lo {
+                            rep
+                        } else {
+                            module.slice(rep, seg_hi - s_lo, seg_lo - s_lo)
+                        };
+                        parts.push(sub);
+                        cur = seg_lo;
+                    }
+                    if covered && cur == lo && !parts.is_empty() {
+                        let assembled = module.concat(parts);
+                        if assembled != expr {
+                            cache.insert(expr, assembled);
+                            return assembled;
+                        }
                     }
                 }
             }
