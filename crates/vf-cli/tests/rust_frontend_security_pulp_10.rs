@@ -76,7 +76,8 @@ fn ex40_05_prim_diff_decode_vfc_cameo_rust_frontend() {
 #[test]
 fn ex40_06_cc_edge_detect_vfc_cameo_rust_frontend() {
     let d = "examples/40_rust_frontend_security_pulp_10/06_cc_edge_detect";
-    check_vfc_and_cameo(&[&format!("{d}/cc_sync_wedge.sv"), &format!("{d}/cc_edge_detect.sv"), "--top", "cc_edge_detect"], &format!("{d}/cc_edge_detect.vfc"), &format!("{d}/cc_edge_detect.cameo"), "8");
+    let inc = "examples/40_rust_frontend_security_pulp_10/include";
+    check_vfc_and_cameo(&["-I", inc, &format!("{d}/tc_sync.sv"), &format!("{d}/cc_sync_wedge.sv"), &format!("{d}/cc_edge_detect.sv"), "--top", "cc_edge_detect"], &format!("{d}/cc_edge_detect.vfc"), &format!("{d}/cc_edge_detect.cameo"), "8");
 }
 
 #[test]

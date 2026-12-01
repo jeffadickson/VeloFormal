@@ -67,6 +67,8 @@ struct Lowerer {
     gclk_sigs: HashSet<SignalId>,
     /// Active clock domain while lowering a clocked `always @(posedge/negedge clk)` block (`None` for global/comb).
     cur_clock: Option<ClockSpec>,
+    /// Unpacked arrays driven by continuous assignments, lowered as per-element combinational wire signals.
+    comb_mem_elems: HashMap<MemId, Vec<SignalId>>,
 }
 
 impl Lowerer {
@@ -96,6 +98,7 @@ impl Lowerer {
             cur_disable: None,
             gclk_sigs: HashSet::new(),
             cur_clock: None,
+            comb_mem_elems: HashMap::new(),
         }
     }
 
@@ -138,6 +141,52 @@ impl Lowerer {
                 .module
                 .add_memory(&m.name, addr_width, m.data_width, m.depth);
             self.mem_lo.insert(id, m.lo_index);
+        }
+
+        // Pre-scan continuous assignment LHS expressions for unpacked arrays (`assign arr[k]... = ...`)
+        // so that both reads and writes of those combinational arrays resolve to per-element wire signals.
+        fn collect_lhs_mem_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+            match expr {
+                Expr::MemSelect { value, .. } => {
+                    if let Expr::Ref { name, .. } = value.as_ref() {
+                        out.push(name.as_str());
+                    }
+                }
+                Expr::BitSelect { value, .. }
+                | Expr::RangeSelect { value, .. }
+                | Expr::FieldSelect { value, .. } => collect_lhs_mem_names(value, out),
+                Expr::Concat { operands, .. } => {
+                    for op in operands {
+                        collect_lhs_mem_names(op, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut comb_mem_names: Vec<&str> = Vec::new();
+        for ca in &design.assigns {
+            collect_lhs_mem_names(&ca.lhs, &mut comb_mem_names);
+        }
+        for mname in comb_mem_names {
+            if let Some(&mem_id) = self.module.mem_by_name.get(mname) {
+                if !self.comb_mem_elems.contains_key(&mem_id) {
+                    let mem = self.module.memory(mem_id);
+                    let depth = mem.depth;
+                    let dw = mem.data_width;
+                    let base_name = mem.name.clone();
+                    let mut elems = Vec::with_capacity(depth as usize);
+                    for i in 0..depth {
+                        let sig = self.module.add_signal(
+                            format!("$mem_comb_{base_name}_{i}"),
+                            dw,
+                            false,
+                            SignalKind::Wire,
+                        );
+                        elems.push(sig);
+                    }
+                    self.comb_mem_elems.insert(mem_id, elems);
+                }
+            }
         }
 
         // 2. Lower continuous assignments (`assign`, net initializers, flattened port bindings).
@@ -222,7 +271,8 @@ impl Lowerer {
                 }
             } else {
                 let w = self.module.signal(sig).width;
-                let unfolded = unfold_self_slices(&mut self.module, raw_val, sig);
+                let collapsed = collapse_slice_concat(&mut self.module, raw_val);
+                let unfolded = unfold_self_slices(&mut self.module, collapsed, sig);
                 let is_latch = self.comb_is_latch.contains(&sig);
                 let final_val = if let Some(latch_cond) =
                     unassigned_path_cond(&mut self.module, unfolded, sig)
@@ -378,16 +428,27 @@ impl Lowerer {
                 Ok(())
             }
             Expr::Concat { operands, .. } => {
-                let mut offset = self.module.width(rhs);
+                let total_w: u32 = operands.iter().map(|o| o.width()).sum();
+                if total_w == 0 {
+                    return Ok(());
+                }
+                let rhs = self.module.resize(rhs, total_w, false);
+                let mut offset = total_w;
                 for op in operands {
                     let w = op.width();
+                    if w == 0 {
+                        continue;
+                    }
                     offset -= w;
                     let slice = self.module.slice(rhs, offset + w - 1, offset);
                     self.lower_comb_lhs(op, slice)?;
                 }
                 Ok(())
             }
-            Expr::FieldSelect { .. } | Expr::BitSelect { .. } | Expr::RangeSelect { .. } => {
+            Expr::FieldSelect { .. }
+            | Expr::BitSelect { .. }
+            | Expr::RangeSelect { .. }
+            | Expr::MemSelect { .. } => {
                 if let Some((sig, hi, lo)) = self.resolve_const_lhs_slice(lhs) {
                     self.record_comb_driver_bits(sig, hi, lo, "overlapping continuous slice/field assignments");
                     let base = self
@@ -550,32 +611,33 @@ impl Lowerer {
                         }
                     }
                 }
-                bail!("unsupported continuous assignment LHS: {lhs:?}")
-            }
-            Expr::MemSelect {
-                value, selector, ..
-            } => {
-                if let Expr::Ref { name, .. } = value.as_ref() {
-                    if let Some(&mem_id) = self.module.mem_by_name.get(name) {
-                        let mem = self.module.memory(mem_id);
-                        let aw = mem.addr_width;
-                        let dw = mem.data_width;
-                        let empty_env = HashMap::new();
-                        let addr_raw = self.lower_expr(selector, &empty_env)?;
-                        let addr = self.module.resize(addr_raw, aw, false);
-                        let data = self.module.resize(rhs, dw, false);
-                        let enable = self.module.c_bool(true);
-                        self.module.comb_mem_writes.push(MemWrite {
-                            mem: mem_id,
-                            addr,
-                            data,
-                            enable,
-                            clock: None,
-                        });
-                        return Ok(());
+                if let Expr::MemSelect {
+                    value, selector, ..
+                } = lhs
+                {
+                    if let Expr::Ref { name, .. } = value.as_ref() {
+                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                            let mem = self.module.memory(mem_id);
+                            let aw = mem.addr_width;
+                            let dw = mem.data_width;
+                            let empty_env = HashMap::new();
+                            let addr_raw = self.lower_expr(selector, &empty_env)?;
+                            let addr = self.module.resize(addr_raw, aw, false);
+                            let data = self.module.resize(rhs, dw, false);
+                            let enable = self.module.c_bool(true);
+                            self.module.comb_mem_writes.push(MemWrite {
+                                mem: mem_id,
+                                addr,
+                                data,
+                                enable,
+                                clock: None,
+                            });
+                            return Ok(());
+                        }
                     }
+                    bail!("unknown memory in continuous assignment LHS")
                 }
-                bail!("unknown memory in continuous assignment LHS")
+                bail!("unsupported continuous assignment LHS: {lhs:?}")
             }
             _ => bail!("unsupported continuous assignment LHS: {lhs:?}"),
         }
@@ -589,6 +651,23 @@ impl Lowerer {
                 let sig = self.module.find_signal(name)?;
                 let w = self.module.signal(sig).width;
                 Some((sig, w.saturating_sub(1), 0))
+            }
+            Expr::MemSelect {
+                value, selector, ..
+            } => {
+                if let Expr::Ref { name, .. } = value.as_ref() {
+                    if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                        if let Some(elems) = self.comb_mem_elems.get(&mem_id) {
+                            let raw_idx = self.try_eval_i64(selector)?;
+                            let lo = *self.mem_lo.get(&mem_id).unwrap_or(&0) as i64;
+                            let idx = usize::try_from(raw_idx - lo).ok()?;
+                            let sig = *elems.get(idx)?;
+                            let w = self.module.signal(sig).width;
+                            return Some((sig, w.saturating_sub(1), 0));
+                        }
+                    }
+                }
+                None
             }
             Expr::FieldSelect {
                 value,
@@ -677,8 +756,12 @@ impl Lowerer {
                 else_branch,
                 ..
             } => {
-                if let Some(cv) = self.try_eval_const(cond, 32, false) {
-                    if !cv.is_zero() {
+                let cond_b = self
+                    .try_eval_i64(cond)
+                    .map(|v| v != 0)
+                    .or_else(|| self.try_eval_const(cond, 32, false).map(|cv| !cv.is_zero()));
+                if let Some(b) = cond_b {
+                    if b {
                         self.lower_initial(then)?;
                     } else if let Some(eb) = else_branch {
                         self.lower_initial(eb)?;
@@ -1346,6 +1429,22 @@ impl Lowerer {
                     let v = self.lower_expr(e, env)?;
                     self.local_exprs.insert("$return".to_string(), v);
                 }
+                Ok(())
+            }
+            Stmt::VarDecl {
+                name,
+                width,
+                signed,
+                init,
+            } => {
+                let w = (*width).max(1);
+                let v = if let Some(init_e) = init {
+                    let raw = self.lower_expr(init_e, env)?;
+                    self.module.resize(raw, w, *signed)
+                } else {
+                    self.module.c_u64(w, 0)
+                };
+                self.local_exprs.insert(name.clone(), v);
                 Ok(())
             }
             Stmt::ExprStmt { .. } => Ok(()),
@@ -2160,9 +2259,17 @@ impl Lowerer {
                 bail!("unknown signal in assignment LHS: {name}")
             }
             Expr::Concat { operands, .. } => {
-                let mut offset = self.module.width(rhs);
+                let total_w: u32 = operands.iter().map(|o| o.width()).sum();
+                if total_w == 0 {
+                    return Ok(());
+                }
+                let rhs = self.module.resize(rhs, total_w, false);
+                let mut offset = total_w;
                 for op in operands {
                     let w = op.width();
+                    if w == 0 {
+                        continue;
+                    }
                     offset -= w;
                     let slice = self.module.slice(rhs, offset + w - 1, offset);
                     self.apply_write(op, slice, guard, target, mem_writes, is_nba, clock)?;
@@ -2200,10 +2307,30 @@ impl Lowerer {
                         self.normalize_bit_index(idx as i64, *range_left, *range_right);
                     let lo = elem_idx * elem_w;
                     let hi = lo + elem_w - 1;
-                    self.module.update_slice(base, hi, lo, rhs)
+                    if hi < w {
+                        self.module.update_slice(base, hi, lo, rhs)
+                    } else {
+                        base
+                    }
                 } else {
                     let num_elems = (w / elem_w).max(1);
                     let sel_e = self.lower_expr(selector, target)?;
+                    if let ExprKind::Const(c) = &self.module.expr(sel_e).kind {
+                        if let Some(idx) = c.to_u64() {
+                            let elem_idx =
+                                self.normalize_bit_index(idx as i64, *range_left, *range_right);
+                            let lo = elem_idx * elem_w;
+                            let hi = lo + elem_w - 1;
+                            let updated = if hi < w {
+                                self.module.update_slice(base, hi, lo, rhs)
+                            } else {
+                                base
+                            };
+                            return self.apply_write(
+                                value, updated, guard, target, mem_writes, is_nba, clock,
+                            );
+                        }
+                    }
                     if self.inst.oob_bitselect_checks {
                         self.emit_bitselect_oob_check(
                             "write",
@@ -2246,11 +2373,91 @@ impl Lowerer {
                 range_right,
                 ..
             } => {
-                let base = self.lower_lhs_base(value, target, is_nba)?;
-                let w = self.module.width(base);
                 let slice_w = (*width).max(1);
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                // Byte-enable memory slice write: `if (we[i]) mem[addr][hi:lo] <= data[hi:lo]`
+                // Splice directly onto any pending write to the same `(mem_id, addr)` so multiple
+                // conditional byte-enable writes in the same cycle don't overwrite each other.
+                if let Expr::MemSelect {
+                    value: mem_val,
+                    selector,
+                    ..
+                } = value.as_ref()
+                {
+                    let const_bounds: Option<(u32, u32)> =
+                        match (sel_kind.as_str(), eff_left_const, right_const) {
+                            ("simple", Some(l), Some(r)) => {
+                                let hi = self.normalize_bit_index(l, *range_left, *range_right);
+                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                                Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
+                            }
+                            ("indexed_up", Some(base_idx), _) => {
+                                let lo =
+                                    self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                Some((lo + slice_w - 1, lo))
+                            }
+                            ("indexed_down", Some(base_idx), _) => {
+                                let hi =
+                                    self.normalize_bit_index(base_idx, *range_left, *range_right);
+                                Some((hi, hi.saturating_add(1).saturating_sub(slice_w)))
+                            }
+                            _ => None,
+                        };
+                    if let (Some((hi, lo)), Expr::Ref { name, .. }) =
+                        (const_bounds, mem_val.as_ref())
+                    {
+                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                            let mem = self.module.memory(mem_id);
+                            let aw = mem.addr_width;
+                            let dw = mem.data_width;
+                            let depth = mem.depth;
+                            let mem_name = mem.name.clone();
+                            let addr_raw = self.lower_expr(selector, target)?;
+                            if self.inst.oob_memory_checks {
+                                let rw = self.module.width(addr_raw).max(aw + 1);
+                                let addr_ext = self.module.resize(addr_raw, rw, false);
+                                let depth_c = self.module.c_u64(rw, depth as u64);
+                                let in_bounds =
+                                    self.module.intern(1, ExprKind::Ult(addr_ext, depth_c));
+                                let idx = self.prop_counter;
+                                self.prop_counter += 1;
+                                self.add_named_property(
+                                    PropertyKind::Assert,
+                                    format!("autocheck_oob_mem_write_{mem_name}_{idx}"),
+                                    in_bounds,
+                                    guard,
+                                    "",
+                                );
+                            }
+                            let addr = self.module.resize(addr_raw, aw, false);
+                            if let Some(prev) = mem_writes
+                                .iter_mut()
+                                .rev()
+                                .find(|mw| mw.mem == mem_id && mw.addr == addr)
+                            {
+                                let spliced = self.module.update_slice(prev.data, hi, lo, rhs);
+                                prev.data = self.module.mux(guard, spliced, prev.data);
+                                prev.enable = self.module.logic_or(prev.enable, guard);
+                            } else {
+                                let old_word =
+                                    self.module.intern(dw, ExprKind::MemRead { mem: mem_id, addr });
+                                let spliced = self.module.update_slice(old_word, hi, lo, rhs);
+                                let data = self.module.mux(guard, spliced, old_word);
+                                mem_writes.push(MemWrite {
+                                    mem: mem_id,
+                                    addr,
+                                    data,
+                                    enable: guard,
+                                    clock,
+                                });
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let base = self.lower_lhs_base(value, target, is_nba)?;
+                let w = self.module.width(base);
                 let updated_opt = match (sel_kind.as_str(), eff_left_const, right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(l, *range_left, *range_right);
@@ -2265,18 +2472,24 @@ impl Lowerer {
                     }
                     ("indexed_down", Some(base_idx), _) => {
                         let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let lo = hi + 1 - slice_w;
+                        let lo = hi.saturating_add(1).saturating_sub(slice_w);
                         Some(self.module.update_slice(base, hi, lo, rhs))
                     }
                     ("indexed_up" | "indexed_down", None, _) => {
                         if let Some(base_expr) = left.as_ref() {
                             let shift_raw = self.lower_expr(base_expr, target)?;
                             let shift_w = self.module.resize(shift_raw, w, false);
-                            let bit_shift = if sel_kind == "indexed_down" {
-                                let off = self.module.c_u64(w, (slice_w - 1) as u64);
-                                self.module.intern(w, ExprKind::Sub(shift_w, off))
+                            let idx_norm = if let Some(r0) = range_right.filter(|&v| v != 0) {
+                                let rc = self.module.c_u64(w, r0 as u64);
+                                self.module.intern(w, ExprKind::Sub(shift_w, rc))
                             } else {
                                 shift_w
+                            };
+                            let bit_shift = if sel_kind == "indexed_down" {
+                                let off = self.module.c_u64(w, (slice_w - 1) as u64);
+                                self.module.intern(w, ExprKind::Sub(idx_norm, off))
+                            } else {
+                                idx_norm
                             };
                             let elem_mask = self.module.c_bits(
                                 ConstBits::new(slice_w, "1".repeat(slice_w as usize))
@@ -2288,7 +2501,8 @@ impl Lowerer {
                             let rhs_sized = self.module.resize(rhs, slice_w, false);
                             let rhs_zext = self.module.resize(rhs_sized, w, false);
                             let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
-                            Some(self.module.intern(w, ExprKind::Or(cleared, shifted)))
+                            let masked_rhs = self.module.intern(w, ExprKind::And(shifted, mask));
+                            Some(self.module.intern(w, ExprKind::Or(cleared, masked_rhs)))
                         } else {
                             None
                         }
@@ -2527,12 +2741,28 @@ impl Lowerer {
                         let rb = self.module.to_bool(r);
                         Ok(self.module.intern(1, ExprKind::Eq(lb, rb)))
                     }
-                    "Equality" | "CaseEquality" | "WildcardEquality" => {
-                        Ok(self.module.eq(l, r, both_signed))
-                    }
-                    "Inequality" | "CaseInequality" | "WildcardInequality" => {
+                    "Equality" | "CaseEquality" => Ok(self.module.eq(l, r, both_signed)),
+                    "Inequality" | "CaseInequality" => {
                         let eq = self.module.eq(l, r, both_signed);
                         Ok(self.module.not(eq))
+                    }
+                    "WildcardEquality" | "WildcardInequality" => {
+                        let eq = if let Some((bits, mask)) = extract_wildcard_const(right, true) {
+                            let w = self.module.width(l).max(bits.width);
+                            let lw = self.module.resize(l, w, both_signed);
+                            let val_c = self.module.c_bits(bits.resize_zext(w));
+                            let mask_c = self.module.c_bits(mask.resize_zext(w));
+                            let masked_l = self.module.intern(w, ExprKind::And(lw, mask_c));
+                            let masked_v = self.module.intern(w, ExprKind::And(val_c, mask_c));
+                            self.module.intern(1, ExprKind::Eq(masked_l, masked_v))
+                        } else {
+                            self.module.eq(l, r, both_signed)
+                        };
+                        if op == "WildcardInequality" {
+                            Ok(self.module.not(eq))
+                        } else {
+                            Ok(eq)
+                        }
                     }
                     "LessThan" | "LessThanEqual" | "GreaterThan" | "GreaterThanEqual" => {
                         let w = self.module.width(l).max(self.module.width(r));
@@ -2725,6 +2955,7 @@ impl Lowerer {
                         Ok(self.module.intern(*width, kind))
                     }
                     "Power" => {
+                        let w = (*width).max(1);
                         let l_const = match &self.module.expr(l).kind {
                             ExprKind::Const(c) => c.to_u64(),
                             _ => None,
@@ -2733,28 +2964,48 @@ impl Lowerer {
                             ExprKind::Const(c) => c.to_u64(),
                             _ => None,
                         };
-                        if let (Some(lv), Some(rv)) = (l_const, r_const) {
-                            let pow_v = if rv >= 64 && lv > 1 {
-                                0u64
-                            } else {
-                                lv.wrapping_pow(rv as u32)
-                            };
-                            Ok(self.module.c_u64(*width, pow_v))
-                        } else if l_const == Some(2) {
-                            let one = self.module.c_u64(*width, 1);
-                            let sh = self.module.resize(r, *width, false);
-                            Ok(self.module.intern(*width, ExprKind::Shl(one, sh)))
-                        } else if let Some(rv) = r_const {
-                            if rv == 0 {
-                                Ok(self.module.c_u64(*width, 1))
-                            } else {
-                                let base = self.module.resize(l, *width, l_signed);
-                                let mut acc = self.module.c_u64(*width, 1);
-                                for _ in 0..rv.min(64) {
-                                    acc = self.module.intern(*width, ExprKind::Mul(acc, base));
+                        if let (Some(base), Some(exp)) = (l_const, r_const) {
+                            let val = if exp == 0 {
+                                1u64
+                            } else if exp >= 64 {
+                                if base == 0 {
+                                    0
+                                } else if base == 1 {
+                                    1
+                                } else {
+                                    base.wrapping_pow(exp as u32)
                                 }
-                                Ok(acc)
+                            } else {
+                                base.wrapping_pow(exp as u32)
+                            };
+                            Ok(self.module.c_u64(w, val))
+                        } else if l_const == Some(2) {
+                            let one = self.module.c_u64(w, 1);
+                            let sh = self.module.resize(r, w, false);
+                            Ok(self.module.intern(w, ExprKind::Shl(one, sh)))
+                        } else if let Some(base) =
+                            l_const.filter(|&b| b > 0 && b.is_power_of_two())
+                        {
+                            let k = base.trailing_zeros() as u64;
+                            let one = self.module.c_u64(w, 1);
+                            let sh = self.module.resize(r, w, false);
+                            let kc = self.module.c_u64(w, k);
+                            let mul_sh = self.module.intern(w, ExprKind::Mul(sh, kc));
+                            Ok(self.module.intern(w, ExprKind::Shl(one, mul_sh)))
+                        } else if let Some(exp) = r_const.filter(|&e| e <= 64) {
+                            let mut acc = self.module.c_u64(w, 1);
+                            let mut base_e = self.module.resize(l, w, *signed || l_signed);
+                            let mut e = exp;
+                            while e > 0 {
+                                if (e & 1) != 0 {
+                                    acc = self.module.intern(w, ExprKind::Mul(acc, base_e));
+                                }
+                                e >>= 1;
+                                if e > 0 {
+                                    base_e = self.module.intern(w, ExprKind::Mul(base_e, base_e));
+                                }
                             }
+                            Ok(acc)
                         } else {
                             bail!("unsupported non-constant Power (**) expression")
                         }
@@ -2771,6 +3022,17 @@ impl Lowerer {
             } => {
                 let c = self.lower_expr(cond, env)?;
                 let c_b = self.module.to_bool(c);
+                if let ExprKind::Const(cb) = &self.module.expr(c_b).kind {
+                    if let Some(v) = cb.to_u64() {
+                        if v != 0 {
+                            let t = self.lower_expr(then, env)?;
+                            return Ok(self.module.resize(t, *width, then.is_signed()));
+                        } else {
+                            let e = self.lower_expr(else_expr, env)?;
+                            return Ok(self.module.resize(e, *width, else_expr.is_signed()));
+                        }
+                    }
+                }
                 let not_c = self.module.logic_not(c_b);
                 let saved_g = self.cur_guard;
                 self.cur_guard = self.module.logic_and(saved_g, c_b);
@@ -2782,13 +3044,23 @@ impl Lowerer {
                 let e = self.module.resize(e, *width, else_expr.is_signed());
                 Ok(self.module.mux(c, t, e))
             }
-            Expr::Concat { width, operands, .. } => {
+            Expr::Concat {
+                width, operands, ..
+            } => {
+                fn is_zero_width_concat_item(e: &Expr) -> bool {
+                    match e {
+                        Expr::Replicate { count, concat, .. } => {
+                            *count == 0 || is_zero_width_concat_item(concat)
+                        }
+                        Expr::Concat { operands, .. } => {
+                            operands.iter().all(is_zero_width_concat_item)
+                        }
+                        _ => e.width() == 0,
+                    }
+                }
                 let mut parts = Vec::with_capacity(operands.len());
                 for op in operands {
-                    if op.width() == 0 {
-                        continue;
-                    }
-                    if let Expr::Replicate { count: 0, .. } = op {
+                    if is_zero_width_concat_item(op) {
                         continue;
                     }
                     parts.push(self.lower_expr(op, env)?);
@@ -2799,7 +3071,12 @@ impl Lowerer {
                     Ok(self.module.concat(parts))
                 }
             }
-            Expr::Replicate { width, count, concat, .. } => {
+            Expr::Replicate {
+                width,
+                count,
+                concat,
+                ..
+            } => {
                 if *count == 0 || concat.width() == 0 {
                     Ok(self.module.c_u64((*width).max(1), 0))
                 } else {
@@ -2836,7 +3113,15 @@ impl Lowerer {
                         self.normalize_bit_index(idx as i64, *range_left, *range_right);
                     let lo = elem_idx * elem_w;
                     let hi = lo + elem_w - 1;
-                    Ok(self.module.slice(base, hi, lo))
+                    let base_w = self.module.width(base);
+                    if lo >= base_w {
+                        Ok(self.module.c_u64(elem_w, 0))
+                    } else if hi >= base_w {
+                        let ext = self.module.resize(base, hi + 1, false);
+                        Ok(self.module.slice(ext, hi, lo))
+                    } else {
+                        Ok(self.module.slice(base, hi, lo))
+                    }
                 } else {
                     let w = self.module.width(base);
                     let num_elems = (w / elem_w).max(1);
@@ -2911,10 +3196,93 @@ impl Lowerer {
                 Ok(self.module.resize(res, (*width).max(1), false))
             }
             Expr::MemSelect {
-                value, selector, ..
+                width,
+                signed,
+                value,
+                selector,
+                ..
             } => {
+                // Support 1D/2D/ND unpacked `localparam` constant arrays (e.g. `RhoOffset[x][y]`, `RC[rnd]`).
+                fn resolve_const_array<'a>(
+                    lowerer: &Lowerer,
+                    expr: &'a Expr,
+                ) -> Option<&'a Expr> {
+                    match expr {
+                        Expr::ConstArray { .. } => Some(expr),
+                        Expr::MemSelect { value, selector, .. } => {
+                            let parent = resolve_const_array(lowerer, value)?;
+                            if let Expr::ConstArray {
+                                range_left,
+                                range_right,
+                                elems,
+                                ..
+                            } = parent
+                            {
+                                let idx = lowerer.try_eval_i64(selector)?;
+                                let pos = if *range_left <= *range_right {
+                                    usize::try_from(idx - *range_left).ok()?
+                                } else {
+                                    usize::try_from(*range_left - idx).ok()?
+                                };
+                                elems.get(pos)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                if let Some(elem_expr) = resolve_const_array(self, expr) {
+                    return self.lower_expr(elem_expr, env);
+                }
+                if let Some(Expr::ConstArray {
+                    range_left,
+                    range_right,
+                    elems,
+                    ..
+                }) = resolve_const_array(self, value)
+                {
+                    let sel_e = self.lower_expr(selector, env)?;
+                    let sel_w = self.module.width(sel_e);
+                    let w = (*width).max(1);
+                    let mut cur = self.module.c_u64(w, 0);
+                    for (i, elem) in elems.iter().enumerate() {
+                        let ev = self.lower_expr(elem, env)?;
+                        let ev = self.module.resize(ev, w, *signed);
+                        let raw_idx = if *range_left <= *range_right {
+                            *range_left + i as i64
+                        } else {
+                            *range_left - i as i64
+                        };
+                        let c_idx = self.module.c_u64(sel_w, raw_idx as u64);
+                        let hit = self.module.eq(sel_e, c_idx, false);
+                        cur = self.module.mux(hit, ev, cur);
+                    }
+                    return Ok(cur);
+                }
                 if let Expr::Ref { name, .. } = value.as_ref() {
                     if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                        if let Some(elems) = self.comb_mem_elems.get(&mem_id).cloned() {
+                            let lo = *self.mem_lo.get(&mem_id).unwrap_or(&0) as i64;
+                            if let Some(raw_idx) = self.try_eval_i64(selector) {
+                                if let Ok(idx) = usize::try_from(raw_idx - lo) {
+                                    if let Some(&sig) = elems.get(idx) {
+                                        return Ok(self.module.sig_expr(sig));
+                                    }
+                                }
+                            }
+                            let dw = self.module.memory(mem_id).data_width;
+                            let sel_e = self.lower_expr(selector, env)?;
+                            let sel_w = self.module.width(sel_e);
+                            let mut cur = self.module.c_u64(dw, 0);
+                            for (i, &sig) in elems.iter().enumerate() {
+                                let c_idx = self.module.c_u64(sel_w, (lo + i as i64) as u64);
+                                let hit = self.module.eq(sel_e, c_idx, false);
+                                let ev = self.module.sig_expr(sig);
+                                cur = self.module.mux(hit, ev, cur);
+                            }
+                            return Ok(cur);
+                        }
                         let mem = self.module.memory(mem_id);
                         let aw = mem.addr_width;
                         let dw = mem.data_width;
@@ -2957,6 +3325,23 @@ impl Lowerer {
                 ..
             } => {
                 let base = self.lower_expr(value, env)?;
+                let base_w = self.module.width(base);
+                let safe_slice = |module: &mut Module,
+                                  base: ExprId,
+                                  base_w: u32,
+                                  hi: u32,
+                                  lo: u32|
+                 -> ExprId {
+                    let slice_w = hi - lo + 1;
+                    if lo >= base_w {
+                        module.c_u64(slice_w, 0)
+                    } else if hi >= base_w {
+                        let ext = module.resize(base, hi + 1, false);
+                        module.slice(ext, hi, lo)
+                    } else {
+                        module.slice(base, hi, lo)
+                    }
+                };
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
                 match (sel_kind.as_str(), eff_left_const, right_const) {
@@ -2964,17 +3349,25 @@ impl Lowerer {
                         let hi = self.normalize_bit_index(l, *range_left, *range_right);
                         let lo = self.normalize_bit_index(*r, *range_left, *range_right);
                         let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
-                        Ok(self.module.slice(base, hi, lo))
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_up", Some(base_idx), _) => {
                         let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let hi = lo + (*width).max(1) - 1;
-                        Ok(self.module.slice(base, hi, lo))
+                        let slice_w = right_const
+                            .map(|w| w as u32)
+                            .unwrap_or((*width).max(1))
+                            .max(1);
+                        let hi = lo + slice_w - 1;
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_down", Some(base_idx), _) => {
                         let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let lo = hi + 1 - (*width).max(1);
-                        Ok(self.module.slice(base, hi, lo))
+                        let slice_w = right_const
+                            .map(|w| w as u32)
+                            .unwrap_or((*width).max(1))
+                            .max(1);
+                        let lo = hi.saturating_add(1).saturating_sub(slice_w);
+                        Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_up", None, _) => {
                         let w = self.module.width(base);
@@ -3076,6 +3469,7 @@ impl Lowerer {
                 args,
             } => self.lower_system_call(name, *width, *signed, args, env),
             Expr::AssignExpr { rhs, .. } => self.lower_expr(rhs, env),
+            Expr::ConstArray { width, .. } => Ok(self.module.c_u64((*width).max(1), 0)),
             Expr::Unsupported { .. } => bail!("unsupported SystemVerilog expression"),
         }
     }
@@ -3187,7 +3581,43 @@ impl Lowerer {
                 }
                 Ok(acc)
             }
-            "$isunknown" => Ok(self.module.c_bool(false)),
+            "$isunknown" => {
+                if let Some(arg) = args.first() {
+                    let _ = self.lower_expr(arg, env)?;
+                }
+                Ok(self.module.c_bool(false))
+            }
+            "$clog2" => {
+                let v = self.lower_expr(&args[0], env)?;
+                if let ExprKind::Const(c) = &self.module.expr(v).kind {
+                    if let Some(n) = c.to_u64() {
+                        let res = if n <= 1 {
+                            0u64
+                        } else {
+                            (64 - (n - 1).leading_zeros()) as u64
+                        };
+                        return Ok(self.module.c_u64(width, res));
+                    }
+                }
+                // Dynamic $clog2(v): highest set bit of (v - 1) plus 1, or 0 if v <= 1.
+                let vw = self.module.width(v);
+                let one_v = self.module.c_u64(vw, 1);
+                let vm1 = self.module.intern(vw, ExprKind::Sub(v, one_v));
+                let mut acc = self.module.c_u64(width, 0);
+                for bit in 0..vw {
+                    let b = self.module.slice(vm1, bit, bit);
+                    let c_val = self.module.c_u64(width, (bit + 1) as u64);
+                    acc = self.module.mux(b, c_val, acc);
+                }
+                let le1 = self.module.intern(1, ExprKind::Ule(v, one_v));
+                let zero = self.module.c_u64(width, 0);
+                Ok(self.module.mux(le1, zero, acc))
+            }
+            "$bits" => {
+                let v = self.lower_expr(&args[0], env)?;
+                let vw = self.module.width(v);
+                Ok(self.module.c_u64(width, vw as u64))
+            }
             other => bail!("unsupported system function call '{other}'"),
         }
     }
@@ -3420,6 +3850,21 @@ fn collapse_slice_concat_inner(
                     module.concat(out_parts)
                 } else {
                     module.slice(inner, hi, lo)
+                }
+            } else if let ExprKind::Mux {
+                cond: c,
+                then_val: t,
+                else_val: e,
+            } = module.expr(inner).kind
+            {
+                let ts = module.slice(t, hi, lo);
+                let es = module.slice(e, hi, lo);
+                let ts = collapse_slice_concat_inner(module, ts, cache);
+                let es = collapse_slice_concat_inner(module, es, cache);
+                if ts == es {
+                    ts
+                } else {
+                    module.mux(c, ts, es)
                 }
             } else {
                 module.slice(inner, hi, lo)

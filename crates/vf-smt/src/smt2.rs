@@ -157,26 +157,27 @@ pub fn encode_step(
         }
 
         // Memory transitions (apply all writes to each sequential memory in `prev` frame).
+        // Bind each write step to a named `define-fun` to avoid O(2^N) exponential
+        // term blowup when a memory has many conditional writes in one cycle (e.g. SHA-256 W-mem).
         for mem in &m.memories {
             if m.comb_mem_writes.iter().any(|w| w.mem == mem.id) {
                 continue;
             }
+            let sort = format!(
+                "(Array (_ BitVec {}) (_ BitVec {}))",
+                mem.addr_width, mem.data_width
+            );
             let mut cur = mem_name(mem.id, prev);
             for (wi, mw) in m.mem_writes.iter().filter(|w| w.mem == mem.id).enumerate() {
                 let addr = emit_expr_dag(m, mw.addr, prev, &next_tag, &mut prev_cache, &mut out);
                 let data = emit_expr_dag(m, mw.data, prev, &next_tag, &mut prev_cache, &mut out);
                 let en = emit_expr_dag(m, mw.enable, prev, &next_tag, &mut prev_cache, &mut out);
-                let next_arr = format!("m{}_sw{wi}_t{step}", mem.id.0);
+                let next_m = format!("m{}_w{}_s{}", mem.id.0, wi, step);
                 let _ = writeln!(
                     out,
-                    "(declare-fun {next_arr} () (Array (_ BitVec {}) (_ BitVec {})))",
-                    mem.addr_width, mem.data_width
+                    "(define-fun {next_m} () {sort} (ite (= {en} #b1) (store {cur} {addr} {data}) {cur}))"
                 );
-                let _ = writeln!(
-                    out,
-                    "(assert (= {next_arr} (ite (= {en} #b1) (store {cur} {addr} {data}) {cur})))"
-                );
-                cur = next_arr;
+                cur = next_m;
             }
             let _ = writeln!(out, "(assert (= {} {cur}))", mem_name(mem.id, step));
         }

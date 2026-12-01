@@ -873,7 +873,21 @@ public:
                 break;
             }
             case StatementKind::VariableDeclaration: {
-                jw.writeProperty("kind"); jw.writeValue(std::string_view("empty"));
+                const auto& vd = stmt.as<VariableDeclStatement>();
+                const auto& var = vd.symbol;
+                const auto& t = var.getType();
+                uint32_t width = t.isIntegral() ? static_cast<uint32_t>(t.getBitWidth()) : 1;
+                if (width == 0) width = 1;
+                bool isSigned = t.isSigned();
+                auto it = symNames.find(&var);
+                std::string name = (it != symNames.end()) ? it->second : std::string(var.name);
+                jw.writeProperty("kind"); jw.writeValue(std::string_view("var_decl"));
+                jw.writeProperty("name"); jw.writeValue(name);
+                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                jw.writeProperty("signed"); jw.writeValue(isSigned);
+                if (const auto* init = var.getInitializer()) {
+                    jw.writeProperty("init"); emitExpr(*init);
+                }
                 break;
             }
             default:
@@ -939,6 +953,43 @@ public:
                 auto cv = expr.eval(evalCtx);
                 if (cv.isInteger()) {
                     emitConst(width, svIntToBinary(cv.integer(), width), isSigned);
+                    return;
+                }
+                if (cv.isUnpacked()) {
+                    auto emitConstVal = [&](auto&& self, const ConstantValue& v, const Type& t) -> void {
+                        const Type& ct = t.getCanonicalType();
+                        if (v.isInteger()) {
+                            uint32_t w = ct.isIntegral() ? static_cast<uint32_t>(ct.getBitWidth()) : 32;
+                            if (w == 0) w = 1;
+                            emitConst(w, svIntToBinary(v.integer(), w), ct.isSigned());
+                        } else if (v.isUnpacked()) {
+                            auto elems = v.elements();
+                            const Type* elemTy = ct.getArrayElementType();
+                            int64_t rl = 0;
+                            int64_t rr = static_cast<int64_t>(elems.size()) - 1;
+                            if (ct.isFixedSize()) {
+                                auto r = ct.getFixedRange();
+                                rl = r.left;
+                                rr = r.right;
+                            }
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const_array"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(1));
+                            jw.writeProperty("signed"); jw.writeValue(false);
+                            jw.writeProperty("range_left"); jw.writeValue(rl);
+                            jw.writeProperty("range_right"); jw.writeValue(rr);
+                            jw.writeProperty("elems");
+                            jw.startArray();
+                            for (const auto& e : elems) {
+                                self(self, e, elemTy ? *elemTy : ct);
+                            }
+                            jw.endArray();
+                            jw.endObject();
+                        } else {
+                            emitConst(1, "0", false);
+                        }
+                    };
+                    emitConstVal(emitConstVal, cv, *expr.type);
                     return;
                 }
             }
@@ -1096,6 +1147,15 @@ public:
                 auto& es = expr.as<ElementSelectExpression>();
                 auto& valTy = es.value().type->getCanonicalType();
                 if (valTy.isUnpackedArray()) {
+                    EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
+                    auto cv = expr.eval(evalCtx);
+                    if (cv.isInteger()) {
+                        jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                        jw.writeProperty("signed"); jw.writeValue(isSigned);
+                        jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
+                        break;
+                    }
                     // Unwind nested unpacked-array ElementSelect chains (e.g. arr[i][j]) into a
                     // single linearized 1D mem_select matching the flattened memory layout.
                     struct DimStep {
@@ -1115,15 +1175,20 @@ public:
                                                    static_cast<uint32_t>(innerValTy.getFixedRange().width())});
                         curVal = &inner.value();
                     }
+                    bool isConstParamArray =
+                        (curVal->kind == ExpressionKind::NamedValue ||
+                         curVal->kind == ExpressionKind::HierarchicalValue) &&
+                        curVal->as<ValueExpressionBase>().symbol.kind == SymbolKind::Parameter;
                     jw.writeProperty("kind");
                     jw.writeValue(std::string_view("mem_select"));
                     jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
                     jw.writeProperty("signed"); jw.writeValue(isSigned);
-                    jw.writeProperty("value"); emitExpr(*curVal);
-                    jw.writeProperty("selector");
-                    if (revChain.size() == 1) {
-                        emitExpr(*revChain[0].selector);
+                    if (isConstParamArray || revChain.size() == 1) {
+                        jw.writeProperty("value"); emitExpr(es.value());
+                        jw.writeProperty("selector"); emitExpr(es.selector());
                     } else {
+                        jw.writeProperty("value"); emitExpr(*curVal);
+                        jw.writeProperty("selector");
                         // Compute row-major strides from inner to outer dimensions.
                         std::vector<uint32_t> strides(revChain.size(), 1);
                         for (size_t i = 1; i < revChain.size(); i++) {
@@ -1276,14 +1341,11 @@ public:
                     jw.writeProperty("body");
                     emitStmt(sub->getBody());
                 } else {
-                    std::string_view sysName = call.getSubroutineName();
-                    bool isStaticQuery = (sysName == "$high" || sysName == "$low" ||
-                                          sysName == "$left" || sysName == "$right" ||
-                                          sysName == "$size" || sysName == "$bits" ||
-                                          sysName == "$clog2" || sysName == "$dimensions" ||
-                                          sysName == "$unpacked_dimensions");
-                    bool folded = false;
-                    if (isStaticQuery) {
+                    std::string_view sname = call.getSubroutineName();
+                    if (sname != "$initstate" && sname != "$anyseq" && sname != "$anyconst" &&
+                        sname != "$allseq" && sname != "$allconst" && sname != "$past" &&
+                        sname != "$rose" && sname != "$fell" && sname != "$stable" &&
+                        sname != "$changed" && sname != "$isunknown") {
                         EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
                         auto cv = expr.eval(evalCtx);
                         if (cv.isInteger()) {
@@ -1291,20 +1353,18 @@ public:
                             jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
                             jw.writeProperty("signed"); jw.writeValue(isSigned);
                             jw.writeProperty("bits"); jw.writeValue(svIntToBinary(cv.integer(), width));
-                            folded = true;
+                            break;
                         }
                     }
-                    if (!folded) {
-                        jw.writeProperty("kind"); jw.writeValue(std::string_view("call"));
-                        jw.writeProperty("name"); jw.writeValue(sysName);
-                        jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
-                        jw.writeProperty("signed"); jw.writeValue(isSigned);
-                        jw.writeProperty("args");
-                        jw.startArray();
-                        for (auto* a : call.arguments())
-                            emitExpr(*a);
-                        jw.endArray();
-                    }
+                    jw.writeProperty("kind"); jw.writeValue(std::string_view("call"));
+                    jw.writeProperty("name"); jw.writeValue(sname);
+                    jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
+                    jw.writeProperty("signed"); jw.writeValue(isSigned);
+                    jw.writeProperty("args");
+                    jw.startArray();
+                    for (auto* a : call.arguments())
+                        emitExpr(*a);
+                    jw.endArray();
                 }
                 break;
             }
@@ -1417,13 +1477,15 @@ extern "C" int32_t vf_slang_elaborate(
             }
         }
 
+        driver.textDiagClient->clear();
         driver.diagEngine.clearCounts();
         for (auto& d : diags) {
             driver.diagEngine.issue(d);
         }
         std::string diagText = driver.textDiagClient->getString();
         if (diagText.empty() && !diags.empty()) {
-            diagText = DiagnosticEngine::reportAll(driver.sourceManager, diags);
+            const SourceManager* sm = compilation->getSourceManager();
+            diagText = DiagnosticEngine::reportAll(sm ? *sm : driver.sourceManager, diags);
         }
         if (out_diag && !diagText.empty()) {
             *out_diag = dupString(diagText);

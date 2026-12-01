@@ -32,6 +32,8 @@ struct SigMeta {
 struct MemMeta {
     data_width: u32,
     signed: bool,
+    depth: u32,
+    low_index: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +41,7 @@ struct FuncMeta {
     width: u32,
     signed: bool,
     params: Vec<String>,
+    locals: Vec<(String, u32, bool, Option<UhdmNodeId>)>,
     body: Option<UhdmNodeId>,
     scope_prefix: String,
 }
@@ -109,6 +112,12 @@ pub fn elaborate_rust(opts: &CompileOptions) -> Result<ElaboratedDesign> {
 
     let tree_refs: Vec<&SyntaxTree> = trees.iter().collect();
     let db = UhdmElaborator::elaborate(&tree_refs, &eopts);
+    if !db.elaboration_errors().is_empty() {
+        bail!(
+            "slang-rs elaboration failed:\n{}",
+            db.elaboration_errors().join("\n")
+        );
+    }
     lower_uhdm_database(&db, opts)
 }
 
@@ -353,7 +362,61 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
         struct_fields: HashMap::new(),
     };
 
-    // Pass 1: collect all signals, memories, parameters, and functions across hierarchy
+    // Pass 1a: collect functions from all elaborated packages
+    for &pkg_id in db.node(design_id).get_list_field("AllPackages") {
+        let pkg = db.node(pkg_id);
+        let pkg_name = pkg.get_string_field("VpiName").unwrap_or("").to_string();
+        for &fid in pkg.get_list_field("Task_funcs") {
+            let fn_node = db.node(fid);
+            if fn_node.object_type() == UhdmObjectType::Function {
+                if let Some(fname) = fn_node.get_string_field("VpiName") {
+                    let (w, s) = fn_node
+                        .get_ref_field("Return")
+                        .map(|r| {
+                            let (rw, rs, _, _) = conv.decl_width_signed_range(r);
+                            (rw, rs)
+                        })
+                        .unwrap_or((32, false));
+                    let params: Vec<String> = fn_node
+                        .get_list_field("Io_decls")
+                        .iter()
+                        .filter_map(|&io| {
+                            let pname = db.node(io).get_string_field("VpiName")?.to_string();
+                            conv.record_struct_fields(&pname, io);
+                            Some(pname)
+                        })
+                        .collect();
+                    let locals: Vec<(String, u32, bool, Option<UhdmNodeId>)> = fn_node
+                        .get_list_field("Variables")
+                        .iter()
+                        .filter_map(|&vid| {
+                            let vn = db.node(vid);
+                            let vname = vn.get_string_field("VpiName")?.to_string();
+                            conv.record_struct_fields(&vname, vid);
+                            let (vw, vs, _, _) = conv.decl_width_signed_range(vid);
+                            let vinit = vn.get_ref_field("Expr");
+                            Some((vname, vw.max(1), vs, vinit))
+                        })
+                        .collect();
+                    let body = fn_node.get_ref_field("Stmt");
+                    let meta = FuncMeta {
+                        width: w,
+                        signed: s,
+                        params,
+                        locals,
+                        body,
+                        scope_prefix: String::new(),
+                    };
+                    if !pkg_name.is_empty() {
+                        conv.funcs.insert(format!("{pkg_name}::{fname}"), meta.clone());
+                    }
+                    conv.funcs.entry(fname.to_string()).or_insert(meta);
+                }
+            }
+        }
+    }
+
+    // Pass 1b: collect all signals, memories, parameters, and functions across hierarchy
     conv.collect_decls_module(top_id, "", true);
     // Pass 2: lower continuous assignments, port connections, and processes
     conv.lower_body_module(top_id, "");
@@ -593,6 +656,54 @@ impl<'a> UhdmToAst<'a> {
         id
     }
 
+    fn collect_struct_fields_rec(
+        &self,
+        raw_ts_id: UhdmNodeId,
+        field_prefix: &str,
+        base_lo: u32,
+        fmap: &mut HashMap<String, (u32, u32)>,
+        depth: usize,
+    ) {
+        if depth > 12 {
+            return;
+        }
+        let ts_id = self.unwrap_typespec(raw_ts_id);
+        let ts = self.db.node(ts_id);
+        if ts.object_type() != UhdmObjectType::StructTypespec {
+            return;
+        }
+        let members = ts.get_list_field("Members");
+        let mut widths: Vec<(String, u32, Option<UhdmNodeId>)> = Vec::new();
+        let mut total = 0u32;
+        for &mid in members {
+            let mn = self.db.node(mid);
+            let mname = mn.get_string_field("VpiName").unwrap_or("").to_string();
+            let mts = mn.get_ref_field("Typespec");
+            let mw = mts
+                .map(|t| self.typespec_width_signed_range(t).0)
+                .unwrap_or(1)
+                .max(1);
+            total += mw;
+            widths.push((mname, mw, mts));
+        }
+        let mut hi = total;
+        for (mname, mw, mts) in widths {
+            let lo = hi - mw;
+            if !mname.is_empty() {
+                let key = if field_prefix.is_empty() {
+                    mname
+                } else {
+                    format!("{field_prefix}.{mname}")
+                };
+                fmap.insert(key.clone(), (base_lo + hi - 1, base_lo + lo));
+                if let Some(sub_ts) = mts {
+                    self.collect_struct_fields_rec(sub_ts, &key, base_lo + lo, fmap, depth + 1);
+                }
+            }
+            hi = lo;
+        }
+    }
+
     fn record_struct_fields(&mut self, full_name: &str, decl_id: UhdmNodeId) {
         let mut cur = decl_id;
         if let Some(ag) = self.db.node(cur).get_ref_field("Actual_group") {
@@ -601,34 +712,8 @@ impl<'a> UhdmToAst<'a> {
         let Some(raw_ts_id) = self.db.node(cur).get_ref_field("Typespec") else {
             return;
         };
-        let ts_id = self.unwrap_typespec(raw_ts_id);
-        let ts = self.db.node(ts_id);
-        if ts.object_type() != UhdmObjectType::StructTypespec {
-            return;
-        }
-        let members = ts.get_list_field("Members");
-        let mut widths: Vec<(String, u32)> = Vec::new();
-        let mut total = 0u32;
-        for &mid in members {
-            let mn = self.db.node(mid);
-            let mname = mn.get_string_field("VpiName").unwrap_or("").to_string();
-            let mw = mn
-                .get_ref_field("Typespec")
-                .map(|mts| self.typespec_width_signed_range(mts).0)
-                .unwrap_or(1)
-                .max(1);
-            total += mw;
-            widths.push((mname, mw));
-        }
         let mut fmap = HashMap::new();
-        let mut hi = total;
-        for (mname, mw) in widths {
-            let lo = hi - mw;
-            if !mname.is_empty() {
-                fmap.insert(mname, (hi - 1, lo));
-            }
-            hi = lo;
-        }
+        self.collect_struct_fields_rec(raw_ts_id, "", 0, &mut fmap, 0);
         if !fmap.is_empty() {
             self.struct_fields.insert(full_name.to_string(), fmap);
         }
@@ -775,7 +860,8 @@ impl<'a> UhdmToAst<'a> {
         for &port_id in node.get_list_field("Ports") {
             let pn = self.db.node(port_id);
             if let Some(lc) = pn.get_ref_field("Low_conn") {
-                if self.db.node(lc).object_type() == UhdmObjectType::ArrayVar {
+                let target = self.db.node(lc).get_ref_field("Actual_group").unwrap_or(lc);
+                if self.db.node(target).object_type() == UhdmObjectType::ArrayVar {
                     continue;
                 }
             }
@@ -884,6 +970,8 @@ impl<'a> UhdmToAst<'a> {
                         MemMeta {
                             data_width: dw,
                             signed,
+                            depth,
+                            low_index: lo_idx,
                         },
                     );
                     self.memories.push(MemDecl {
@@ -927,7 +1015,23 @@ impl<'a> UhdmToAst<'a> {
                     let params: Vec<String> = fn_node
                         .get_list_field("Io_decls")
                         .iter()
-                        .filter_map(|&io| self.db.node(io).get_string_field("VpiName").map(|s| s.to_string()))
+                        .filter_map(|&io| {
+                            let pname = self.db.node(io).get_string_field("VpiName")?.to_string();
+                            self.record_struct_fields(&pname, io);
+                            Some(pname)
+                        })
+                        .collect();
+                    let locals: Vec<(String, u32, bool, Option<UhdmNodeId>)> = fn_node
+                        .get_list_field("Variables")
+                        .iter()
+                        .filter_map(|&vid| {
+                            let vn = self.db.node(vid);
+                            let vname = vn.get_string_field("VpiName")?.to_string();
+                            self.record_struct_fields(&vname, vid);
+                            let (vw, vs, _, _) = self.decl_width_signed_range(vid);
+                            let vinit = vn.get_ref_field("Expr");
+                            Some((vname, vw.max(1), vs, vinit))
+                        })
                         .collect();
                     let body = fn_node.get_ref_field("Stmt");
                     self.funcs.insert(
@@ -936,6 +1040,7 @@ impl<'a> UhdmToAst<'a> {
                             width: w,
                             signed: s,
                             params,
+                            locals,
                             body,
                             scope_prefix: prefix.to_string(),
                         },
@@ -1003,26 +1108,34 @@ impl<'a> UhdmToAst<'a> {
         let n = self.db.node(stmt_id);
         match n.object_type() {
             UhdmObjectType::Begin | UhdmObjectType::NamedBegin => {
-                let bprefix = match n.get_string_field("VpiName").filter(|s| !s.is_empty()) {
-                    Some(bname) => format!("{prefix}{bname}."),
-                    None => prefix.to_string(),
+                let is_named = n.object_type() == UhdmObjectType::NamedBegin
+                    && n.get_string_field("VpiName").is_some_and(|s| !s.is_empty());
+                let bprefix = if is_named {
+                    format!("{prefix}{}.", n.get_string_field("VpiName").unwrap())
+                } else {
+                    prefix.to_string()
                 };
-                for &vid in n.get_list_field("Variables") {
-                    let vn = self.db.node(vid);
-                    if let Some(name) = vn.get_string_field("VpiName") {
-                        let (w, s, rl, rr) = self.decl_width_signed_range(vid);
-                        let attrs = self.extract_attrs(vid);
-                        self.register_signal(
-                            format!("{bprefix}{name}"),
-                            w,
-                            s,
-                            "internal".to_string(),
-                            None,
-                            attrs,
-                            false,
-                            rl,
-                            rr,
-                        );
+                if is_named {
+                    for &vid in n.get_list_field("Variables") {
+                        let vn = self.db.node(vid);
+                        if vn.get_ref_field("Expr").is_some() {
+                            continue;
+                        }
+                        if let Some(name) = vn.get_string_field("VpiName") {
+                            let (w, s, rl, rr) = self.decl_width_signed_range(vid);
+                            let attrs = self.extract_attrs(vid);
+                            self.register_signal(
+                                format!("{bprefix}{name}"),
+                                w,
+                                s,
+                                "internal".to_string(),
+                                None,
+                                attrs,
+                                false,
+                                rl,
+                                rr,
+                            );
+                        }
                     }
                 }
                 for &s in n.get_list_field("Stmts") {
@@ -1100,6 +1213,74 @@ impl<'a> UhdmToAst<'a> {
         (dw.max(1), signed, depth.max(1), lo_idx)
     }
 
+    fn emit_cont_assign_or_mem_copy(&mut self, lhs: Expr, rhs: Expr, loc: String) {
+        if let Expr::Ref { name: ref lhs_name, .. } = lhs {
+            if let Some(lhs_mm) = self.mem_meta.get(lhs_name).cloned() {
+                if let Expr::Ref { name: ref rhs_name, .. } = rhs {
+                    if let Some(rhs_mm) = self.mem_meta.get(rhs_name).cloned() {
+                        let count = lhs_mm.depth.min(rhs_mm.depth);
+                        for i in 0..count {
+                            let l_idx = (lhs_mm.low_index + i as i32) as u32;
+                            let r_idx = (rhs_mm.low_index + i as i32) as u32;
+                            let lhs_elem = Expr::MemSelect {
+                                width: lhs_mm.data_width,
+                                signed: lhs_mm.signed,
+                                value: Box::new(lhs.clone()),
+                                selector: Box::new(Expr::Const {
+                                    width: 32,
+                                    signed: false,
+                                    bits: format!("{l_idx:032b}"),
+                                    mask_z: None,
+                                    mask_xz: None,
+                                }),
+                            };
+                            let rhs_elem = Expr::MemSelect {
+                                width: rhs_mm.data_width,
+                                signed: rhs_mm.signed,
+                                value: Box::new(rhs.clone()),
+                                selector: Box::new(Expr::Const {
+                                    width: 32,
+                                    signed: false,
+                                    bits: format!("{r_idx:032b}"),
+                                    mask_z: None,
+                                    mask_xz: None,
+                                }),
+                            };
+                            self.assigns.push(ContAssign {
+                                lhs: lhs_elem,
+                                rhs: rhs_elem,
+                                loc: loc.clone(),
+                            });
+                        }
+                        return;
+                    }
+                }
+                for i in 0..lhs_mm.depth {
+                    let l_idx = (lhs_mm.low_index + i as i32) as u32;
+                    let lhs_elem = Expr::MemSelect {
+                        width: lhs_mm.data_width,
+                        signed: lhs_mm.signed,
+                        value: Box::new(lhs.clone()),
+                        selector: Box::new(Expr::Const {
+                            width: 32,
+                            signed: false,
+                            bits: format!("{l_idx:032b}"),
+                            mask_z: None,
+                            mask_xz: None,
+                        }),
+                    };
+                    self.assigns.push(ContAssign {
+                        lhs: lhs_elem,
+                        rhs: rhs.clone(),
+                        loc: loc.clone(),
+                    });
+                }
+                return;
+            }
+        }
+        self.assigns.push(ContAssign { lhs, rhs, loc });
+    }
+
     fn lower_body_module(&mut self, mod_id: UhdmNodeId, prefix: &str) {
         self.lower_body_scope(mod_id, prefix);
     }
@@ -1114,11 +1295,14 @@ impl<'a> UhdmToAst<'a> {
                 let lhs = self.lower_expr(lhs_id, prefix);
                 let mut rhs = self.lower_expr(rhs_id, prefix);
                 propagate_context_width(&mut rhs, lhs.width());
-                self.assigns.push(ContAssign {
-                    lhs,
-                    rhs,
-                    loc: self.loc_str(ca_id),
-                });
+                if rhs.width() > lhs.width() && lhs.width() > 0 {
+                    rhs = Expr::Conv {
+                        width: lhs.width(),
+                        signed: lhs.is_signed(),
+                        operand: Box::new(rhs),
+                    };
+                }
+                self.emit_cont_assign_or_mem_copy(lhs, rhs, self.loc_str(ca_id));
             }
         }
 
@@ -1216,20 +1400,13 @@ impl<'a> UhdmToAst<'a> {
                 };
                 let high_expr = self.lower_expr(high_id, prefix);
                 let dir = pn.get_int_field("VpiDirection").unwrap_or(VPI_INPUT as i64) as i32;
+                let loc = self.loc_str(port_id);
                 match dir {
                     VPI_OUTPUT => {
-                        self.assigns.push(ContAssign {
-                            lhs: high_expr,
-                            rhs: low_expr,
-                            loc: self.loc_str(port_id),
-                        });
+                        self.emit_cont_assign_or_mem_copy(high_expr, low_expr, loc);
                     }
                     _ => {
-                        self.assigns.push(ContAssign {
-                            lhs: low_expr,
-                            rhs: high_expr,
-                            loc: self.loc_str(port_id),
-                        });
+                        self.emit_cont_assign_or_mem_copy(low_expr, high_expr, loc);
                     }
                 }
             }
@@ -1296,11 +1473,46 @@ impl<'a> UhdmToAst<'a> {
                     Some(bname) => format!("{prefix}{bname}."),
                     None => prefix.to_string(),
                 };
-                let items = n
-                    .get_list_field("Stmts")
-                    .iter()
-                    .map(|&s| self.lower_stmt(s, &bprefix))
-                    .collect();
+                let mut items = Vec::new();
+                for &vid in n.get_list_field("Variables") {
+                    let vn = self.db.node(vid);
+                    let Some(vname) = vn.get_string_field("VpiName") else {
+                        continue;
+                    };
+                    let full = format!("{bprefix}{vname}");
+                    if self.sig_meta.contains_key(&full) {
+                        if let Some(init_id) = vn.get_ref_field("Expr") {
+                            let meta = self.sig_meta[&full].clone();
+                            let mut rhs = self.lower_expr(init_id, &bprefix);
+                            propagate_context_width(&mut rhs, meta.width);
+                            items.push(Stmt::Assign {
+                                loc: loc.clone(),
+                                lhs: Expr::Ref {
+                                    name: full,
+                                    width: meta.width,
+                                    signed: meta.signed,
+                                },
+                                rhs,
+                            });
+                        }
+                    } else {
+                        let (w, signed, _, _) = self.decl_width_signed_range(vid);
+                        let init = vn.get_ref_field("Expr").map(|init_id| {
+                            let mut e = self.lower_expr(init_id, &bprefix);
+                            propagate_context_width(&mut e, w);
+                            e
+                        });
+                        items.push(Stmt::VarDecl {
+                            name: vname.to_string(),
+                            width: w,
+                            signed,
+                            init,
+                        });
+                    }
+                }
+                for &s in n.get_list_field("Stmts") {
+                    items.push(self.lower_stmt(s, &bprefix));
+                }
                 Stmt::Block { label, items }
             }
             UhdmObjectType::EventControl => {
@@ -1331,7 +1543,55 @@ impl<'a> UhdmToAst<'a> {
                 };
                 let lhs = self.lower_expr(lhs_id, prefix);
                 let mut rhs = self.lower_expr(rhs_id, prefix);
+                let op_type = n.get_int_field("VpiOpType").unwrap_or(0) as i32;
+                if op_type != 0 {
+                    let op_name = match op_type {
+                        VPI_ADD_OP => Some("Add"),
+                        VPI_SUB_OP => Some("Subtract"),
+                        VPI_MULT_OP => Some("Multiply"),
+                        VPI_DIV_OP => Some("Divide"),
+                        VPI_MOD_OP => Some("Mod"),
+                        VPI_BIT_AND_OP => Some("BinaryAnd"),
+                        VPI_BIT_OR_OP => Some("BinaryOr"),
+                        VPI_BIT_XOR_OP => Some("BinaryXor"),
+                        VPI_L_SHIFT_OP => Some("LogicalShiftLeft"),
+                        VPI_R_SHIFT_OP => Some("LogicalShiftRight"),
+                        VPI_ARITH_L_SHIFT_OP => Some("ArithmeticShiftLeft"),
+                        VPI_ARITH_R_SHIFT_OP => Some("ArithmeticShiftRight"),
+                        _ => None,
+                    };
+                    if let Some(op) = op_name {
+                        let w = lhs.width().max(rhs.width());
+                        let is_shift = matches!(
+                            op,
+                            "LogicalShiftLeft"
+                                | "LogicalShiftRight"
+                                | "ArithmeticShiftLeft"
+                                | "ArithmeticShiftRight"
+                        );
+                        let res_w = if is_shift { lhs.width() } else { w };
+                        let mut left_op = lhs.clone();
+                        if !is_shift {
+                            propagate_context_width(&mut left_op, res_w);
+                            propagate_context_width(&mut rhs, res_w);
+                        }
+                        rhs = Expr::Binary {
+                            op: op.to_string(),
+                            width: res_w,
+                            signed: lhs.is_signed() && rhs.is_signed(),
+                            left: Box::new(left_op),
+                            right: Box::new(rhs),
+                        };
+                    }
+                }
                 propagate_context_width(&mut rhs, lhs.width());
+                if rhs.width() > lhs.width() && lhs.width() > 0 {
+                    rhs = Expr::Conv {
+                        width: lhs.width(),
+                        signed: lhs.is_signed(),
+                        operand: Box::new(rhs),
+                    };
+                }
                 if n.get_bool_field("VpiBlocking") {
                     Stmt::Assign { loc, lhs, rhs }
                 } else {
@@ -1978,36 +2238,51 @@ impl<'a> UhdmToAst<'a> {
                     .iter()
                     .filter_map(|&e| self.db.node(e).get_string_field("VpiName").map(|s| s.to_string()))
                     .collect();
-                // Packed struct member select: `p.valid` -> `RangeSelect(p, hi, lo)`
-                if joined.len() == 2 {
-                    let base = self.resolve_signal_name(&joined[0], prefix);
-                    if let Some(&(hi, lo)) = self
-                        .struct_fields
-                        .get(&base)
-                        .and_then(|fm| fm.get(&joined[1]))
-                    {
-                        let meta = self.sig_meta.get(&base).cloned().unwrap_or(SigMeta {
-                            width: hi + 1,
-                            signed: false,
-                            range_left: Some(hi as i64),
-                            range_right: Some(0),
-                        });
-                        return Expr::RangeSelect {
-                            width: hi - lo + 1,
-                            signed: false,
-                            value: Box::new(Expr::Ref {
-                                name: base,
-                                width: meta.width,
-                                signed: meta.signed,
-                            }),
-                            sel_kind: "simple".to_string(),
-                            left_const: Some(hi as i64),
-                            right_const: Some(lo as i64),
-                            left: None,
-                            right: None,
-                            range_left: Some((meta.width as i64) - 1),
-                            range_right: Some(0),
+                // Packed struct member select (supports nested structs like `p.perms.EX` and hierarchical bases like `u_sub.p.valid`)
+                if joined.len() >= 2 {
+                    for split in 1..joined.len() {
+                        let base_raw = joined[..split].join(".");
+                        let field_key = joined[split..].join(".");
+                        let base = self.resolve_signal_name(&base_raw, prefix);
+                        let (resolved_base, field_range) = if let Some(&r) = self
+                            .struct_fields
+                            .get(&base)
+                            .and_then(|fm| fm.get(&field_key))
+                        {
+                            (base, Some(r))
+                        } else if let Some(&r) = self
+                            .struct_fields
+                            .get(&base_raw)
+                            .and_then(|fm| fm.get(&field_key))
+                        {
+                            (base_raw, Some(r))
+                        } else {
+                            (base, None)
                         };
+                        if let Some((hi, lo)) = field_range {
+                            let meta = self.sig_meta.get(&resolved_base).cloned().unwrap_or(SigMeta {
+                                width: hi + 1,
+                                signed: false,
+                                range_left: Some(hi as i64),
+                                range_right: Some(0),
+                            });
+                            return Expr::RangeSelect {
+                                width: hi - lo + 1,
+                                signed: false,
+                                value: Box::new(Expr::Ref {
+                                    name: resolved_base,
+                                    width: meta.width,
+                                    signed: meta.signed,
+                                }),
+                                sel_kind: "simple".to_string(),
+                                left_const: Some(hi as i64),
+                                right_const: Some(lo as i64),
+                                left: None,
+                                right: None,
+                                range_left: Some((meta.width as i64) - 1),
+                                range_right: Some(0),
+                            };
+                        }
                     }
                 }
                 let raw = if joined.is_empty() {
@@ -2230,10 +2505,29 @@ impl<'a> UhdmToAst<'a> {
                     .or_else(|| self.funcs.get(&name))
                     .cloned();
                 if let Some(fm) = fmeta {
-                    let body = fm
+                    let body_stmt = fm
                         .body
                         .map(|b| self.lower_stmt(b, &fm.scope_prefix))
                         .unwrap_or(Stmt::Empty);
+                    let body = if fm.locals.is_empty() {
+                        body_stmt
+                    } else {
+                        let mut stmts = Vec::with_capacity(fm.locals.len() + 1);
+                        for (vname, vw, vs, vinit) in fm.locals {
+                            let init_expr = vinit.map(|e| self.lower_expr(e, &fm.scope_prefix));
+                            stmts.push(Stmt::VarDecl {
+                                name: vname,
+                                width: vw,
+                                signed: vs,
+                                init: init_expr,
+                            });
+                        }
+                        stmts.push(body_stmt);
+                        Stmt::Block {
+                            label: None,
+                            items: stmts,
+                        }
+                    };
                     Expr::FuncCall {
                         name,
                         width: fm.width,
@@ -2474,7 +2768,7 @@ impl<'a> UhdmToAst<'a> {
                     VPI_MULT_OP => ("Multiply", max_w, both_signed, true),
                     VPI_DIV_OP => ("Divide", max_w, both_signed, true),
                     VPI_MOD_OP => ("Mod", max_w, both_signed, true),
-                    VPI_POWER_OP => ("Power", max_w, both_signed, false),
+                    VPI_POWER_OP => ("Power", left.width(), left.is_signed(), false),
                     VPI_BIT_AND_OP => ("BinaryAnd", max_w, both_signed, true),
                     VPI_BIT_OR_OP => ("BinaryOr", max_w, both_signed, true),
                     VPI_BIT_XOR_OP => ("BinaryXor", max_w, both_signed, true),
@@ -2576,7 +2870,8 @@ fn propagate_context_width(expr: &mut Expr, target_width: u32) {
                 propagate_context_width(right, target_width);
             } else if matches!(
                 op.as_str(),
-                "LogicalShiftLeft"
+                "Power"
+                    | "LogicalShiftLeft"
                     | "LogicalShiftRight"
                     | "ArithmeticShiftLeft"
                     | "ArithmeticShiftRight"
