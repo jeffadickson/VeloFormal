@@ -77,15 +77,20 @@ pub fn async2sync(m: &mut Module) {
             let q_reg = m.add_signal(q_reg_name, s.width, s.signed, SignalKind::Reg);
             m.signal_mut(q_reg).init = ff.init.clone();
 
+            // If `arst.reset_val` references `orig_sig` (e.g. partial async reset where only
+            // some slices are reset and others hold their previous FF value), rewrite `orig_sig`
+            // to `q_reg` so `orig_sig = mux(arst.cond, reset_val, q_reg)` never forms a self-loop.
+            let mut subst_cache = HashMap::new();
+            let reset_val = subst_signal_id(m, arst.reset_val, orig_sig, q_reg, &mut subst_cache);
             // Effective current value of `orig_sig`: if async reset is active NOW, `reset_val`, else `q_reg`.
             let q_reg_e = m.sig_expr(q_reg);
-            let effective_val = m.mux(arst.cond, arst.reset_val, q_reg_e);
+            let effective_val = m.mux(arst.cond, reset_val, q_reg_e);
             new_comb.push(CombAssign {
                 signal: orig_sig,
                 value: effective_val,
             });
             // On next clock edge, `q_reg` captures `reset_val` if reset active else `ff.next`.
-            let next_val = m.mux(arst.cond, arst.reset_val, ff.next);
+            let next_val = m.mux(arst.cond, reset_val, ff.next);
             new_ffs.push(Ff {
                 signal: q_reg,
                 next: next_val,
@@ -101,6 +106,134 @@ pub fn async2sync(m: &mut Module) {
     m.ffs = new_ffs;
     m.comb.extend(new_comb);
     let _ = m.topo_sort_comb();
+}
+
+fn subst_signal_id(
+    m: &mut Module,
+    expr: ExprId,
+    from: SignalId,
+    to: SignalId,
+    cache: &mut HashMap<ExprId, ExprId>,
+) -> ExprId {
+    if let Some(&res) = cache.get(&expr) {
+        return res;
+    }
+    let node = m.expr(expr).clone();
+    let w = node.width;
+    let res = match node.kind {
+        ExprKind::Const(_) => expr,
+        ExprKind::Signal(s) => {
+            if s == from {
+                m.sig_expr(to)
+            } else {
+                expr
+            }
+        }
+        ExprKind::Not(a) => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Not(na)) }
+        }
+        ExprKind::Neg(a) => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Neg(na)) }
+        }
+        ExprKind::RedAnd(a) => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedAnd(na)) }
+        }
+        ExprKind::RedOr(a) => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedOr(na)) }
+        }
+        ExprKind::RedXor(a) => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedXor(na)) }
+        }
+        ExprKind::Slice { expr: a, hi, lo } => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.slice(na, hi, lo) }
+        }
+        ExprKind::Zext { expr: a, width: tw } => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Zext { expr: na, width: tw }) }
+        }
+        ExprKind::Sext { expr: a, width: tw } => {
+            let na = subst_signal_id(m, a, from, to, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Sext { expr: na, width: tw }) }
+        }
+        ExprKind::MemRead { mem, addr } => {
+            let na = subst_signal_id(m, addr, from, to, cache);
+            if na == addr { expr } else { m.intern(w, ExprKind::MemRead { mem, addr: na }) }
+        }
+        ExprKind::Add(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Add),
+        ExprKind::Sub(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Sub),
+        ExprKind::Mul(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Mul),
+        ExprKind::UDiv(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::UDiv),
+        ExprKind::SDiv(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::SDiv),
+        ExprKind::UMod(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::UMod),
+        ExprKind::SMod(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::SMod),
+        ExprKind::And(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::And),
+        ExprKind::Or(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Or),
+        ExprKind::Xor(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Xor),
+        ExprKind::Shl(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Shl),
+        ExprKind::Lshr(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Lshr),
+        ExprKind::Ashr(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Ashr),
+        ExprKind::Eq(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Eq),
+        ExprKind::Ne(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Ne),
+        ExprKind::Ult(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Ult),
+        ExprKind::Ule(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Ule),
+        ExprKind::Slt(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Slt),
+        ExprKind::Sle(a, b) => subst_bin_sig(m, expr, w, a, b, from, to, cache, ExprKind::Sle),
+        ExprKind::Mux {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let nc = subst_signal_id(m, cond, from, to, cache);
+            let nt = subst_signal_id(m, then_val, from, to, cache);
+            let ne = subst_signal_id(m, else_val, from, to, cache);
+            if nc == cond && nt == then_val && ne == else_val {
+                expr
+            } else {
+                m.mux(nc, nt, ne)
+            }
+        }
+        ExprKind::Concat(parts) => {
+            let mut changed = false;
+            let mut np = Vec::with_capacity(parts.len());
+            for p in parts {
+                let r = subst_signal_id(m, p, from, to, cache);
+                if r != p {
+                    changed = true;
+                }
+                np.push(r);
+            }
+            if !changed { expr } else { m.concat(np) }
+        }
+    };
+    cache.insert(expr, res);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subst_bin_sig(
+    m: &mut Module,
+    orig: ExprId,
+    w: u32,
+    a: ExprId,
+    b: ExprId,
+    from: SignalId,
+    to: SignalId,
+    cache: &mut HashMap<ExprId, ExprId>,
+    ctor: fn(ExprId, ExprId) -> ExprKind,
+) -> ExprId {
+    let na = subst_signal_id(m, a, from, to, cache);
+    let nb = subst_signal_id(m, b, from, to, cache);
+    if na == a && nb == b {
+        orig
+    } else {
+        m.intern(w, ctor(na, nb))
+    }
 }
 
 /// Yosys `clk2fflogic` / `multiclock` equivalent: lower flip-flops and memory writes with

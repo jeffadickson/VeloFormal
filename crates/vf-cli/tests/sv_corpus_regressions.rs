@@ -1007,6 +1007,206 @@ endmodule
     );
 }
 
+#[test]
+fn test_block_local_unpacked_array_in_always_comb_proves() {
+    // Regression for Bug #28 (secworks/chacha): block-local unpacked array declared
+    // inside `always @*` and accessed on both LHS and RHS in a for-loop.
+    let sv = write_temp_sv(
+        "local_unpacked_arr.sv",
+        r#"
+module local_unpacked_arr (
+    input  logic [7:0] a0, a1, a2, a3,
+    input  logic [1:0] sel,
+    output logic [7:0] sum_o,
+    output logic [7:0] picked_o
+);
+    always @* begin : blk
+        integer i;
+        reg [7:0] tmp [0:3];
+        tmp[0] = a0 ^ 8'h5a;
+        tmp[1] = a1 ^ 8'h5a;
+        tmp[2] = a2 ^ 8'h5a;
+        tmp[3] = a3 ^ 8'h5a;
+        sum_o = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        picked_o = tmp[sel];
+    end
+
+    always_comb begin
+        assert(sum_o == ((a0 ^ 8'h5a) + (a1 ^ 8'h5a) + (a2 ^ 8'h5a) + (a3 ^ 8'h5a)));
+        assert(picked_o == ((sel == 2'd0) ? (a0 ^ 8'h5a) :
+                            (sel == 2'd1) ? (a1 ^ 8'h5a) :
+                            (sel == 2'd2) ? (a2 ^ 8'h5a) : (a3 ^ 8'h5a)));
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_mux_of_concat_bit_ripple_no_false_comb_loop_proves() {
+    // Regression for Bug #29 (pulp-platform/fpu_div_sqrt_mvp control_mvp.sv):
+    // `q` is driven by a `case` (Mux of Concats) where bit 3 feeds stage 1 -> bit 2, etc.
+    let sv = write_temp_sv(
+        "mux_concat_ripple.sv",
+        r#"
+module mux_concat_ripple (
+    input  logic       mode,
+    input  logic [3:0] a,
+    output logic [3:0] q_o
+);
+    logic [3:0] q;
+    logic s0, s1, s2, s3;
+
+    assign s0 = a[3];
+    assign s1 = a[2] ^ q[3];
+    assign s2 = a[1] ^ q[2];
+    assign s3 = a[0] ^ q[1];
+
+    always_comb begin
+        case (mode)
+            1'b0: q = {s0, s1, s2, s3};
+            1'b1: q = {~s0, ~s1, ~s2, ~s3};
+        endcase
+    end
+
+    assign q_o = q;
+
+    always_comb begin
+        if (!mode) begin
+            assert(q_o[3] == a[3]);
+            assert(q_o[2] == (a[2] ^ a[3]));
+            assert(q_o[1] == (a[1] ^ a[2] ^ a[3]));
+            assert(q_o[0] == (a[0] ^ a[1] ^ a[2] ^ a[3]));
+        end
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_partial_async_reset_async2sync_btor2_no_panic() {
+    // Regression for Bug #30 (pulp-platform/axi axi_demux_id_counters.sv):
+    // Partial async reset leaves a reference to `orig_sig` inside `arst.reset_val`.
+    // `async2sync` must rewrite `orig_sig` -> `q_reg` so `topo_sort_comb` and `dump-btor2` succeed.
+    let sv = write_temp_sv(
+        "partial_async_reset.sv",
+        r#"
+module partial_async_reset (
+    input  logic       clk_i,
+    input  logic       rst_ni,
+    input  logic       en_i,
+    input  logic [3:0] d_i,
+    output logic [3:0] q_o
+);
+    logic [3:0] q;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+            q[3] <= 1'b0;
+        end else if (en_i) begin
+            q <= d_i;
+        end
+    end
+
+    assign q_o = q;
+
+    always @(posedge clk_i) begin
+        if (!rst_ni) begin
+            assert(q_o[3] == 1'b0);
+        end
+    end
+endmodule
+"#,
+    );
+    let btor = Command::new(vf_bin())
+        .args(["dump-btor2", sv.to_str().unwrap()])
+        .output()
+        .expect("run dump-btor2");
+    assert!(
+        btor.status.success(),
+        "dump-btor2 failed: {}",
+        String::from_utf8_lossy(&btor.stderr)
+    );
+    let prv = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&prv.stdout);
+    let stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_binary_tree_power_const_index_lzc_no_comb_loop_or_hang() {
+    // Regression for Bugs #31 & #32 (pulp-platform/common_cells cc_lzc.sv):
+    // Constant `2**level - 1 + l` indices on both LHS and RHS of a packed-vector binary tree
+    // must fold statically in `try_eval_const`/`try_eval_i64` (no dynamic Mux blowup, no false loop).
+    let sv = write_temp_sv(
+        "lzc_tree_pow.sv",
+        r#"
+module lzc_tree_pow (
+    input  logic [15:0] in_i,
+    output logic        empty_o
+);
+    logic [15:0] sel_nodes;
+
+    for (genvar level = 0; level < 4; level++) begin : g_levels
+        if (level == 3) begin : g_last
+            for (genvar k = 0; k < 2**level; k++) begin : g_l
+                assign sel_nodes[2**level - 1 + k] = in_i[k*2] | in_i[k*2 + 1];
+            end
+        end else begin : g_mid
+            for (genvar l = 0; l < 2**level; l++) begin : g_l
+                assign sel_nodes[2**level - 1 + l] =
+                    sel_nodes[2**(level + 1) - 1 + l*2] | sel_nodes[2**(level + 1) - 1 + l*2 + 1];
+            end
+        end
+    end
+
+    assign empty_o = ~sel_nodes[0];
+
+    always_comb begin
+        assert(empty_o == (in_i == 16'd0));
+    end
+endmodule
+"#,
+    );
+    let prv = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&prv.stdout);
+    let stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
 
 
 

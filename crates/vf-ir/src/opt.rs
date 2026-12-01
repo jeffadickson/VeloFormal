@@ -25,19 +25,43 @@ pub fn resolve_self_slices(module: &mut Module) {
     }
 
     // Pass 2: cross-signal slice-level dependency splitting.
-    // When a packed array `sig` is assembled as `Concat(slice_k, ..., slice_0)` and another
+    // When a packed array `sig` is assembled as `Concat(slice_k, ..., slice_0)` (or a `Mux` tree
+    // whose branches are `Concat`s/constants with common slice boundaries) and another
     // combinational signal reads `Slice(Signal(sig), hi, lo)` (e.g. round `k` reading round `k-1`
-    // through intermediate wires), split each leaf slice into its own wire `$slice_<name>_<hi>_<lo>`
-    // and forward `Slice(Signal(sig), hi, lo)` to that slice wire across all `module.comb`.
+    // through intermediate wires, or FPU quotient bit-ripple), split each leaf slice into its own
+    // wire `$slice_<name>_<hi>_<lo>` and forward `Slice(Signal(sig), hi, lo)` across `module.comb`.
     let orig_len = module.comb.len();
     for idx in 0..orig_len {
         let sig = module.comb[idx].signal;
         let root = module.comb[idx].value;
-        if !matches!(module.expr(root).kind, ExprKind::Concat(_)) {
-            continue;
-        }
-        let mut leaves: Vec<(u32, u32, ExprId)> = Vec::new();
-        collect_concat_leaves(module, root, 0, &mut leaves);
+        let leaves: Vec<(u32, u32, ExprId)> = match module.expr(root).kind {
+            ExprKind::Concat(_) => {
+                let mut out = Vec::new();
+                collect_concat_leaves(module, root, 0, &mut out);
+                out
+            }
+            ExprKind::Mux { .. } => {
+                // Only check Mux trees if `sig` is actually sliced somewhere in `module.comb`.
+                let is_sliced = module
+                    .comb
+                    .iter()
+                    .any(|c| expr_has_slice_of(module, c.value, sig));
+                if !is_sliced {
+                    continue;
+                }
+                let Some(bounds) = collect_mux_concat_bounds(module, root) else {
+                    continue;
+                };
+                if bounds.len() < 2 {
+                    continue;
+                }
+                bounds
+                    .into_iter()
+                    .map(|(hi, lo)| (hi, lo, slice_through_mux(module, root, hi, lo)))
+                    .collect()
+            }
+            _ => continue,
+        };
         if leaves.len() < 2 {
             continue;
         }
@@ -67,7 +91,7 @@ pub fn resolve_self_slices(module: &mut Module) {
             slice_wire_map.insert((hi, lo), wexpr);
             msb_to_lsb_wires.push(wexpr);
         }
-        // `collect_concat_leaves` collects MSB-first, matching `module.concat`.
+        // `collect_concat_leaves` / `collect_mux_concat_bounds` are MSB-first, matching `module.concat`.
         module.comb[idx].value = module.concat(msb_to_lsb_wires);
 
         let mut cache = HashMap::new();
@@ -80,6 +104,86 @@ pub fn resolve_self_slices(module: &mut Module) {
             module.comb[j].value = next;
         }
     }
+}
+
+/// Collect common `(hi, lo)` MSB-first slice boundaries for a `Mux` tree whose leaves are
+/// `Concat`s and/or `Const`s. Returns `None` if any leaf is neither `Concat` nor `Const` or
+/// if non-const leaves do not share at least 2 common boundaries.
+fn collect_mux_concat_bounds(module: &Module, root: ExprId) -> Option<Vec<(u32, u32)>> {
+    let w = module.width(root);
+    if w < 2 {
+        return None;
+    }
+    let mut stack = vec![root];
+    let mut common_splits: Option<std::collections::BTreeSet<u32>> = None;
+    let mut saw_concat = false;
+    let mut visited = 0usize;
+    while let Some(e) = stack.pop() {
+        visited += 1;
+        if visited > 64 {
+            return None;
+        }
+        match &module.expr(e).kind {
+            ExprKind::Mux {
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+            ExprKind::Const(_) => {}
+            ExprKind::Concat(_) => {
+                saw_concat = true;
+                let mut leaves = Vec::new();
+                collect_concat_leaves(module, e, 0, &mut leaves);
+                // Split points are the low bit positions (excluding 0) between adjacent leaves.
+                let splits: std::collections::BTreeSet<u32> = leaves
+                    .iter()
+                    .map(|&(_, lo, _)| lo)
+                    .filter(|&lo| lo > 0 && lo < w)
+                    .collect();
+                common_splits = Some(match common_splits {
+                    None => splits,
+                    Some(prev) => prev.intersection(&splits).copied().collect(),
+                });
+            }
+            _ => return None,
+        }
+    }
+    if !saw_concat {
+        return None;
+    }
+    let splits = common_splits?;
+    if splits.is_empty() {
+        return None;
+    }
+    // Convert sorted split points into MSB-first `(hi, lo)` ranges.
+    let mut pts: Vec<u32> = Vec::with_capacity(splits.len() + 2);
+    pts.push(0);
+    pts.extend(splits);
+    pts.push(w);
+    let mut bounds: Vec<(u32, u32)> = pts
+        .windows(2)
+        .map(|win| (win[1] - 1, win[0]))
+        .collect();
+    bounds.reverse();
+    Some(bounds)
+}
+
+/// Push `Slice(hi, lo)` through a `Mux` tree so each slice only depends on its own branch slice.
+fn slice_through_mux(module: &mut Module, expr: ExprId, hi: u32, lo: u32) -> ExprId {
+    if let ExprKind::Mux {
+        cond,
+        then_val,
+        else_val,
+    } = module.expr(expr).kind
+    {
+        let t = slice_through_mux(module, then_val, hi, lo);
+        let e = slice_through_mux(module, else_val, hi, lo);
+        return module.mux(cond, t, e);
+    }
+    module.slice(expr, hi, lo)
 }
 
 fn collect_concat_leaves(
