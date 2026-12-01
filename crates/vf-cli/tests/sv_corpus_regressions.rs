@@ -535,5 +535,46 @@ endmodule
     );
 }
 
+#[test]
+fn test_clog2_and_bits_sysfuncs_prove() {
+    let sv = write_temp_sv(
+        "clog2_bits.sv",
+        r#"
+module clog2_bits #(parameter int STRB_WIDTH = 4) (
+    input  logic [3:0] x,
+    output logic [3:0] c_const,
+    output logic [3:0] c_dyn,
+    output logic [7:0] w_bits
+);
+    always_comb begin
+        c_const = $clog2(STRB_WIDTH);
+        c_dyn   = $clog2(x);
+        w_bits  = $bits(x);
+    end
+    always_comb begin
+        assert(c_const == 4'd2);
+        assert(w_bits == 8'd4);
+        if (x == 4'd0 || x == 4'd1) assert(c_dyn == 4'd0);
+        else if (x == 4'd2) assert(c_dyn == 4'd1);
+        else if (x <= 4'd4) assert(c_dyn == 4'd2);
+        else if (x <= 4'd8) assert(c_dyn == 4'd3);
+        else assert(c_dyn == 4'd4);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+
 
 

@@ -3092,6 +3092,37 @@ impl Lowerer {
                 }
                 Ok(self.module.c_bool(false))
             }
+            "$clog2" => {
+                let v = self.lower_expr(&args[0], env)?;
+                if let ExprKind::Const(c) = &self.module.expr(v).kind {
+                    if let Some(n) = c.to_u64() {
+                        let res = if n <= 1 {
+                            0u64
+                        } else {
+                            (64 - (n - 1).leading_zeros()) as u64
+                        };
+                        return Ok(self.module.c_u64(width, res));
+                    }
+                }
+                // Dynamic $clog2(v): highest set bit of (v - 1) plus 1, or 0 if v <= 1.
+                let vw = self.module.width(v);
+                let one_v = self.module.c_u64(vw, 1);
+                let vm1 = self.module.intern(vw, ExprKind::Sub(v, one_v));
+                let mut acc = self.module.c_u64(width, 0);
+                for bit in 0..vw {
+                    let b = self.module.slice(vm1, bit, bit);
+                    let c_val = self.module.c_u64(width, (bit + 1) as u64);
+                    acc = self.module.mux(b, c_val, acc);
+                }
+                let le1 = self.module.intern(1, ExprKind::Ule(v, one_v));
+                let zero = self.module.c_u64(width, 0);
+                Ok(self.module.mux(le1, zero, acc))
+            }
+            "$bits" => {
+                let v = self.lower_expr(&args[0], env)?;
+                let vw = self.module.width(v);
+                Ok(self.module.c_u64(width, vw as u64))
+            }
             other => bail!("unsupported system function call '{other}'"),
         }
     }
