@@ -360,6 +360,7 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
         params: HashMap::new(),
         string_params: HashMap::new(),
         struct_fields: HashMap::new(),
+        local_scope_vars: Vec::new(),
     };
 
     // Pass 1a: collect functions from all elaborated packages
@@ -463,9 +464,31 @@ struct UhdmToAst<'a> {
     params: HashMap<String, (u32, bool, String)>,
     string_params: HashMap<String, String>,
     struct_fields: HashMap<String, HashMap<String, (u32, u32)>>,
+    local_scope_vars: Vec<String>,
 }
 
 impl<'a> UhdmToAst<'a> {
+    fn const_node_signed(&self, id: UhdmNodeId) -> bool {
+        let n = self.db.node(id);
+        if n.get_bool_field("VpiSigned") {
+            return true;
+        }
+        if let Some(ts) = n.get_ref_field("Typespec") {
+            if self.db.node(self.unwrap_typespec(ts)).get_bool_field("VpiSigned") {
+                return true;
+            }
+        }
+        if n.get_int_field("VpiConstType") == Some(VPI_INT_CONST as i64) {
+            return true;
+        }
+        if let Some(dec) = n.get_string_field("VpiDecompile") {
+            if dec.contains("'s") || dec.contains("'S") {
+                return true;
+            }
+        }
+        false
+    }
+
     fn loc_str(&self, id: UhdmNodeId) -> String {
         let n = self.db.node(id);
         if n.file.is_empty() && n.line_no == 0 {
@@ -529,10 +552,11 @@ impl<'a> UhdmToAst<'a> {
             }
         }
         match n.object_type() {
-            UhdmObjectType::IntTypespec | UhdmObjectType::IntegerTypespec => (32, true, Some(31), Some(0)),
-            UhdmObjectType::ShortIntTypespec => (16, true, Some(15), Some(0)),
-            UhdmObjectType::LongIntTypespec => (64, true, Some(63), Some(0)),
-            UhdmObjectType::ByteTypespec => (8, true, Some(7), Some(0)),
+            UhdmObjectType::IntTypespec | UhdmObjectType::IntegerTypespec => (32, signed, Some(31), Some(0)),
+            UhdmObjectType::ShortIntTypespec => (16, signed, Some(15), Some(0)),
+            UhdmObjectType::LongIntTypespec => (64, signed, Some(63), Some(0)),
+            UhdmObjectType::ByteTypespec => (8, signed, Some(7), Some(0)),
+            UhdmObjectType::TimeTypespec => (64, false, Some(63), Some(0)),
             UhdmObjectType::LogicTypespec | UhdmObjectType::BitTypespec => {
                 let ranges = n.get_list_field("Ranges");
                 if ranges.is_empty() {
@@ -832,7 +856,8 @@ impl<'a> UhdmToAst<'a> {
                     if let Some(sval) = vstr.strip_prefix("STRING:") {
                         self.string_params.insert(full, sval.to_string());
                     } else {
-                        let (w, s, bits) = parse_vpi_value_bits(vstr, pn.get_int_field("VpiSize").unwrap_or(32) as u32, pn.get_bool_field("VpiSigned"));
+                        let sz = pn.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
+                        let (w, s, bits) = parse_vpi_value_bits(vstr, sz, self.const_node_signed(pid));
                         self.params.insert(full, (w, s, bits));
                     }
                 }
@@ -848,7 +873,9 @@ impl<'a> UhdmToAst<'a> {
                             self.string_params.insert(full, sval.to_string());
                         } else {
                             let rn = self.db.node(rhs);
-                            let (w, s, bits) = parse_vpi_value_bits(vstr, rn.get_int_field("VpiSize").unwrap_or(32) as u32, rn.get_bool_field("VpiSigned"));
+                            let sz = rn.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
+                            let is_signed = self.const_node_signed(lhs) || self.const_node_signed(rhs);
+                            let (w, s, bits) = parse_vpi_value_bits(vstr, sz, is_signed);
                             self.params.insert(full, (w, s, bits));
                         }
                     }
@@ -1228,10 +1255,11 @@ impl<'a> UhdmToAst<'a> {
                                 value: Box::new(lhs.clone()),
                                 selector: Box::new(Expr::Const {
                                     width: 32,
-                                    signed: false,
+                                    signed: true,
                                     bits: format!("{l_idx:032b}"),
                                     mask_z: None,
                                     mask_xz: None,
+                                    fill_bit: None,
                                 }),
                             };
                             let rhs_elem = Expr::MemSelect {
@@ -1240,10 +1268,11 @@ impl<'a> UhdmToAst<'a> {
                                 value: Box::new(rhs.clone()),
                                 selector: Box::new(Expr::Const {
                                     width: 32,
-                                    signed: false,
+                                    signed: true,
                                     bits: format!("{r_idx:032b}"),
                                     mask_z: None,
                                     mask_xz: None,
+                                    fill_bit: None,
                                 }),
                             };
                             self.assigns.push(ContAssign {
@@ -1263,10 +1292,11 @@ impl<'a> UhdmToAst<'a> {
                         value: Box::new(lhs.clone()),
                         selector: Box::new(Expr::Const {
                             width: 32,
-                            signed: false,
+                            signed: true,
                             bits: format!("{l_idx:032b}"),
                             mask_z: None,
                             mask_xz: None,
+                            fill_bit: None,
                         }),
                     };
                     self.assigns.push(ContAssign {
@@ -1295,10 +1325,11 @@ impl<'a> UhdmToAst<'a> {
                 let lhs = self.lower_expr(lhs_id, prefix);
                 let mut rhs = self.lower_expr(rhs_id, prefix);
                 propagate_context_width(&mut rhs, lhs.width());
-                if rhs.width() > lhs.width() && lhs.width() > 0 {
+                if rhs.width() != lhs.width() && lhs.width() > 0 {
+                    let rhs_signed = rhs.is_signed();
                     rhs = Expr::Conv {
                         width: lhs.width(),
-                        signed: lhs.is_signed(),
+                        signed: rhs_signed,
                         operand: Box::new(rhs),
                     };
                 }
@@ -1416,6 +1447,9 @@ impl<'a> UhdmToAst<'a> {
     }
 
     fn resolve_signal_name(&self, raw_name: &str, prefix: &str) -> String {
+        if self.local_scope_vars.iter().any(|v| v == raw_name) {
+            return raw_name.to_string();
+        }
         let candidate = format!("{prefix}{raw_name}");
         if self.sig_meta.contains_key(&candidate) || self.mem_meta.contains_key(&candidate) {
             return candidate;
@@ -1585,10 +1619,11 @@ impl<'a> UhdmToAst<'a> {
                     }
                 }
                 propagate_context_width(&mut rhs, lhs.width());
-                if rhs.width() > lhs.width() && lhs.width() > 0 {
+                if rhs.width() != lhs.width() && lhs.width() > 0 {
+                    let rhs_signed = rhs.is_signed();
                     rhs = Expr::Conv {
                         width: lhs.width(),
-                        signed: lhs.is_signed(),
+                        signed: rhs_signed,
                         operand: Box::new(rhs),
                     };
                 }
@@ -1613,6 +1648,7 @@ impl<'a> UhdmToAst<'a> {
                         bits: "0".to_string(),
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     });
                 let then = n
                     .get_ref_field("VpiStmt")
@@ -1640,6 +1676,7 @@ impl<'a> UhdmToAst<'a> {
                 let case_kind = match n.get_int_field("VpiCaseType").unwrap_or(VPI_CASE_EXACT as i64) as i32 {
                     VPI_CASE_X => "casex",
                     VPI_CASE_Z => "casez",
+                    VPI_CASE_INSIDE => "inside",
                     _ => "normal",
                 };
                 let expr = n
@@ -1651,7 +1688,9 @@ impl<'a> UhdmToAst<'a> {
                         bits: "0".to_string(),
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     });
+                let sel_w = expr.width();
                 let mut items = Vec::new();
                 let mut default = None;
                 for &ci_id in n.get_list_field("Case_items") {
@@ -1667,7 +1706,11 @@ impl<'a> UhdmToAst<'a> {
                     } else {
                         let exprs = exprs_ids
                             .iter()
-                            .map(|&e| self.lower_expr(e, prefix))
+                            .map(|&e| {
+                                let mut ex = self.lower_expr(e, prefix);
+                                propagate_context_width(&mut ex, sel_w);
+                                ex
+                            })
                             .collect();
                         items.push(CaseItem { exprs, body });
                     }
@@ -1708,7 +1751,34 @@ impl<'a> UhdmToAst<'a> {
                         let lhs = sn.get_ref_field("Lhs")?;
                         let rhs = sn.get_ref_field("Rhs")?;
                         let l = self.lower_expr(lhs, prefix);
-                        let r = self.lower_expr(rhs, prefix);
+                        let mut r = self.lower_expr(rhs, prefix);
+                        if let Some(op_code) = sn.get_int_field("VpiOpType") {
+                            let bin_op = match op_code as i32 {
+                                VPI_ADD_OP => Some("Add"),
+                                VPI_SUB_OP => Some("Subtract"),
+                                VPI_MULT_OP => Some("Multiply"),
+                                VPI_DIV_OP => Some("Divide"),
+                                VPI_MOD_OP => Some("Mod"),
+                                VPI_BIT_AND_OP => Some("BinaryAnd"),
+                                VPI_BIT_OR_OP => Some("BinaryOr"),
+                                VPI_BIT_XOR_OP => Some("BinaryXor"),
+                                VPI_L_SHIFT_OP => Some("LogicalShiftLeft"),
+                                VPI_R_SHIFT_OP => Some("LogicalShiftRight"),
+                                VPI_ARITH_L_SHIFT_OP => Some("ArithmeticShiftLeft"),
+                                VPI_ARITH_R_SHIFT_OP => Some("ArithmeticShiftRight"),
+                                _ => None,
+                            };
+                            if let Some(op) = bin_op {
+                                let w = l.width().max(r.width());
+                                r = Expr::Binary {
+                                    op: op.to_string(),
+                                    width: w,
+                                    signed: l.is_signed() && r.is_signed(),
+                                    left: Box::new(l.clone()),
+                                    right: Box::new(r),
+                                };
+                            }
+                        }
                         Some(Expr::AssignExpr {
                             width: l.width(),
                             signed: l.is_signed(),
@@ -1773,6 +1843,7 @@ impl<'a> UhdmToAst<'a> {
                         bits: "1".to_string(),
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     });
                 let stmt = Stmt::ImmediateAssert {
                     assert_kind: assert_kind.to_string(),
@@ -1986,6 +2057,8 @@ impl<'a> UhdmToAst<'a> {
                     | VPI_S_UNTIL_OP
                     | VPI_UNTIL_WITH_OP
                     | VPI_S_UNTIL_WITH_OP
+                    | VPI_LOG_AND_OP
+                    | VPI_LOG_OR_OP
                         if ops.len() >= 2 =>
                     {
                         let op_name = match op {
@@ -1996,7 +2069,9 @@ impl<'a> UhdmToAst<'a> {
                             VPI_UNTIL_OP => "Until",
                             VPI_S_UNTIL_OP => "SUntil",
                             VPI_UNTIL_WITH_OP => "UntilWith",
-                            _ => "SUntilWith",
+                            VPI_S_UNTIL_WITH_OP => "SUntilWith",
+                            VPI_LOG_AND_OP => "And",
+                            _ => "Or",
                         };
                         let left = self.lower_assertion_expr(ops[0], prefix);
                         let right = self.lower_assertion_expr(ops[1], prefix);
@@ -2012,6 +2087,7 @@ impl<'a> UhdmToAst<'a> {
                     | VPI_S_EVENTUALLY_OP
                     | VPI_NEXTTIME_OP
                     | VPI_S_NEXTTIME_OP
+                    | VPI_NOT_OP
                         if !ops.is_empty() =>
                     {
                         let op_name = match op {
@@ -2020,7 +2096,8 @@ impl<'a> UhdmToAst<'a> {
                             VPI_EVENTUALLY_OP => "Eventually",
                             VPI_S_EVENTUALLY_OP => "SEventually",
                             VPI_NEXTTIME_OP => "Nexttime",
-                            _ => "SNexttime",
+                            VPI_S_NEXTTIME_OP => "SNexttime",
+                            _ => "Not",
                         };
                         let inner = self.lower_assertion_expr(ops[0], prefix);
                         AssertionExpr::Unary {
@@ -2100,7 +2177,13 @@ impl<'a> UhdmToAst<'a> {
             let ops = n.get_list_field("Operands");
             match op {
                 VPI_EVENT_OR_OP => {
-                    let events = ops.iter().map(|&o| self.lower_timing(o, prefix)).collect();
+                    let mut events = Vec::new();
+                    for &o in ops {
+                        match self.lower_timing(o, prefix) {
+                            TimingJson::EventList { events: sub } => events.extend(sub),
+                            other => events.push(other),
+                        }
+                    }
                     return TimingJson::EventList { events };
                 }
                 VPI_POSEDGE_OP => {
@@ -2134,8 +2217,14 @@ impl<'a> UhdmToAst<'a> {
         match n.object_type() {
             UhdmObjectType::Constant => {
                 let vstr = n.get_string_field("VpiValue").unwrap_or("INT:0");
-                let sz = n.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
-                let signed = n.get_bool_field("VpiSigned");
+                let raw_sz = n.get_int_field("VpiSize");
+                let sz = raw_sz.unwrap_or(32).max(1) as u32;
+                let signed = self.const_node_signed(id);
+                let fill_bit = if raw_sz == Some(-1) {
+                    vstr.strip_prefix("SCAL:").and_then(|s| s.trim().chars().next())
+                } else {
+                    None
+                };
                 let (width, is_signed, bits, mask_z, mask_xz) =
                     parse_vpi_value_bits_masked(vstr, sz, signed);
                 Expr::Const {
@@ -2144,6 +2233,7 @@ impl<'a> UhdmToAst<'a> {
                     bits,
                     mask_z,
                     mask_xz,
+                    fill_bit,
                 }
             }
             UhdmObjectType::Parameter => {
@@ -2155,11 +2245,12 @@ impl<'a> UhdmToAst<'a> {
                         bits,
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     };
                 }
                 let vstr = n.get_string_field("VpiValue").unwrap_or("INT:0");
                 let sz = n.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
-                let signed = n.get_bool_field("VpiSigned");
+                let signed = self.const_node_signed(id);
                 let (width, is_signed, bits) = parse_vpi_value_bits(vstr, sz, signed);
                 Expr::Const {
                     width,
@@ -2167,6 +2258,7 @@ impl<'a> UhdmToAst<'a> {
                     bits,
                     mask_z: None,
                     mask_xz: None,
+                    fill_bit: None,
                 }
             }
             UhdmObjectType::RefObj
@@ -2178,20 +2270,28 @@ impl<'a> UhdmToAst<'a> {
             | UhdmObjectType::ByteVar
             | UhdmObjectType::ShortIntVar
             | UhdmObjectType::LongIntVar
+            | UhdmObjectType::TimeVar
             | UhdmObjectType::EnumVar
             | UhdmObjectType::StructVar
             | UhdmObjectType::UnionVar
             | UhdmObjectType::ArrayVar
             | UhdmObjectType::IoDecl => {
                 let raw = n.get_string_field("VpiName").unwrap_or("");
-                if let Some((w, s, bits)) = self.resolve_param(raw, prefix) {
-                    return Expr::Const {
-                        width: w,
-                        signed: s,
-                        bits,
-                        mask_z: None,
-                        mask_xz: None,
-                    };
+                let local_cand = format!("{prefix}{raw}");
+                let is_local_var = self.local_scope_vars.iter().any(|v| v == raw);
+                let is_local_sig = self.sig_meta.contains_key(&local_cand)
+                    || self.mem_meta.contains_key(&local_cand);
+                if !is_local_var && !is_local_sig {
+                    if let Some((w, s, bits)) = self.resolve_param(raw, prefix) {
+                        return Expr::Const {
+                            width: w,
+                            signed: s,
+                            bits,
+                            mask_z: None,
+                            mask_xz: None,
+                            fill_bit: None,
+                        };
+                    }
                 }
                 let name = self.resolve_signal_name(raw, prefix);
                 if let Some(meta) = self.sig_meta.get(&name) {
@@ -2364,6 +2464,7 @@ impl<'a> UhdmToAst<'a> {
                         bits: "0".repeat(32),
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     });
                 if let Expr::Ref { name, .. } = &base_expr {
                     if let Some(mm) = self.mem_meta.get(name) {
@@ -2499,12 +2600,33 @@ impl<'a> UhdmToAst<'a> {
                     .iter()
                     .map(|&a| self.lower_expr(a, prefix))
                     .collect();
-                let fmeta = self
-                    .funcs
-                    .get(&format!("{prefix}{name}"))
-                    .or_else(|| self.funcs.get(&name))
-                    .cloned();
+                let mut fmeta = self.funcs.get(&format!("{prefix}{name}")).cloned();
+                if fmeta.is_none() {
+                    let mut cur = prefix.trim_end_matches('.');
+                    while !cur.is_empty() {
+                        if let Some(dot) = cur.rfind('.') {
+                            cur = &cur[..dot];
+                            if let Some(m) = self.funcs.get(&format!("{cur}.{name}")) {
+                                fmeta = Some(m.clone());
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if fmeta.is_none() {
+                    fmeta = self.funcs.get(&name).cloned();
+                }
                 if let Some(fm) = fmeta {
+                    let saved_len = self.local_scope_vars.len();
+                    self.local_scope_vars.push(name.clone());
+                    for p in &fm.params {
+                        self.local_scope_vars.push(p.clone());
+                    }
+                    for (vname, _, _, _) in &fm.locals {
+                        self.local_scope_vars.push(vname.clone());
+                    }
                     let body_stmt = fm
                         .body
                         .map(|b| self.lower_stmt(b, &fm.scope_prefix))
@@ -2528,6 +2650,7 @@ impl<'a> UhdmToAst<'a> {
                             items: stmts,
                         }
                     };
+                    self.local_scope_vars.truncate(saved_len);
                     Expr::FuncCall {
                         name,
                         width: fm.width,
@@ -2676,11 +2799,21 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             VPI_CAST_OP if !op_ids.is_empty() => {
-                let inner = self.lower_expr(op_ids[0], prefix);
-                let target_w = n.get_int_field("VpiSize").unwrap_or(inner.width() as i64).max(1) as u32;
+                let mut inner = self.lower_expr(op_ids[0], prefix);
+                let raw_sz = n.get_int_field("VpiSize");
+                let target_w = match raw_sz {
+                    Some(sz) if sz > 0 => sz as u32,
+                    _ => inner.width().max(1),
+                };
+                propagate_context_width(&mut inner, target_w);
+                let target_signed = if let Some(ts) = n.get_ref_field("Typespec") {
+                    self.typespec_width_signed_range(ts).1
+                } else {
+                    inner.is_signed()
+                };
                 Expr::Conv {
                     width: target_w,
-                    signed: signed || inner.is_signed(),
+                    signed: target_signed,
                     operand: Box::new(inner),
                 }
             }
@@ -2693,6 +2826,7 @@ impl<'a> UhdmToAst<'a> {
                         bits: "0".repeat(w as usize),
                         mask_z: None,
                         mask_xz: None,
+                        fill_bit: None,
                     }
                 } else if op_ids.len() == 1 {
                     self.lower_expr(op_ids[0], prefix)
@@ -2732,6 +2866,10 @@ impl<'a> UhdmToAst<'a> {
                     VPI_UNARY_NOR_OP => ("BitwiseNor", 1),
                     VPI_UNARY_XOR_OP => ("BitwiseXor", 1),
                     VPI_UNARY_X_NOR_OP => ("BitwiseXnor", 1),
+                    VPI_POST_INC_OP => ("Postincrement", operand.width()),
+                    VPI_PRE_INC_OP => ("Preincrement", operand.width()),
+                    VPI_POST_DEC_OP => ("Postdecrement", operand.width()),
+                    VPI_PRE_DEC_OP => ("Predecrement", operand.width()),
                     _ => ("Plus", operand.width()),
                 };
                 Expr::Unary {
@@ -2755,6 +2893,7 @@ impl<'a> UhdmToAst<'a> {
                             bits: bit.to_string(),
                             mask_z: None,
                             mask_xz: None,
+                            fill_bit: None,
                         };
                     }
                 }
@@ -2829,6 +2968,7 @@ fn is_decl_object_type(ot: UhdmObjectType) -> bool {
             | UhdmObjectType::ByteVar
             | UhdmObjectType::ShortIntVar
             | UhdmObjectType::LongIntVar
+            | UhdmObjectType::TimeVar
             | UhdmObjectType::EnumVar
             | UhdmObjectType::StructVar
             | UhdmObjectType::UnionVar
@@ -2846,6 +2986,39 @@ fn propagate_context_width(expr: &mut Expr, target_width: u32) {
         return;
     }
     match expr {
+        Expr::Const {
+            width,
+            bits,
+            mask_z,
+            mask_xz,
+            fill_bit: Some(ch),
+            ..
+        } => {
+            *width = target_width;
+            let n = target_width as usize;
+            match *ch {
+                '1' => {
+                    *bits = "1".repeat(n);
+                    *mask_z = None;
+                    *mask_xz = None;
+                }
+                'z' | 'Z' | '?' => {
+                    *bits = "0".repeat(n);
+                    *mask_z = Some("0".repeat(n));
+                    *mask_xz = Some("0".repeat(n));
+                }
+                'x' | 'X' => {
+                    *bits = "0".repeat(n);
+                    *mask_z = Some("1".repeat(n));
+                    *mask_xz = Some("0".repeat(n));
+                }
+                _ => {
+                    *bits = "0".repeat(n);
+                    *mask_z = None;
+                    *mask_xz = None;
+                }
+            }
+        }
         Expr::Binary {
             op,
             width,
@@ -2943,6 +3116,58 @@ fn parse_vpi_value_bits_masked(
     let body = body.trim().replace('_', "");
     let w = size_hint.max(1);
     match tag {
+        "SCAL" => {
+            let ch = body.chars().next().unwrap_or('0');
+            let n = w as usize;
+            match ch {
+                '1' => (w, signed, "1".repeat(n), None, None),
+                'z' | 'Z' | '?' => (w, signed, "0".repeat(n), Some("0".repeat(n)), Some("0".repeat(n))),
+                'x' | 'X' => (w, signed, "0".repeat(n), Some("1".repeat(n)), Some("0".repeat(n))),
+                _ => (w, signed, "0".repeat(n), None, None),
+            }
+        }
+        "OCT" => {
+            let mut bits = String::with_capacity(body.len() * 3);
+            let mut mz = String::with_capacity(body.len() * 3);
+            let mut mxz = String::with_capacity(body.len() * 3);
+            let mut has_z = false;
+            let mut has_xz = false;
+            for ch in body.chars() {
+                if matches!(ch, 'z' | 'Z' | '?') {
+                    bits.push_str("000");
+                    mz.push_str("000");
+                    mxz.push_str("000");
+                    has_z = true;
+                    has_xz = true;
+                } else if matches!(ch, 'x' | 'X') {
+                    bits.push_str("000");
+                    mz.push_str("111");
+                    mxz.push_str("000");
+                    has_xz = true;
+                } else {
+                    let digit = ch.to_digit(8).unwrap_or(0);
+                    for b in (0..3).rev() {
+                        bits.push(if ((digit >> b) & 1) != 0 { '1' } else { '0' });
+                    }
+                    mz.push_str("111");
+                    mxz.push_str("111");
+                }
+            }
+            let msb_z = body.chars().next().is_some_and(|c| matches!(c, 'z' | 'Z' | '?'));
+            let msb_x = body.chars().next().is_some_and(|c| matches!(c, 'x' | 'X'));
+            let padded_bits = pad_or_trim_bits(bits, w, '0');
+            let mask_z = if has_z {
+                Some(pad_or_trim_bits(mz, w, if msb_z { '0' } else { '1' }))
+            } else {
+                None
+            };
+            let mask_xz = if has_xz {
+                Some(pad_or_trim_bits(mxz, w, if msb_z || msb_x { '0' } else { '1' }))
+            } else {
+                None
+            };
+            (w, signed, padded_bits, mask_z, mask_xz)
+        }
         "BIN" => {
             let mut bits = String::with_capacity(body.len());
             let mut mz = String::with_capacity(body.len());

@@ -198,7 +198,7 @@ dependencies = [
 [[package]]
 name = "slang-rs"
 version = "0.1.0"
-source = "git+https://github.com/jeffadickson/velosim-frontend.git?branch=main#822cd53531dc79832d7126f90560b43c33b82b55"
+source = "git+https://github.com/jeffadickson/velosim-frontend.git?branch=main#b312bb8592833b5d642aa1b8b3ee695126bfbb2b"
 
 [[package]]
 name = "strsim"

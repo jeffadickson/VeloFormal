@@ -1007,6 +1007,176 @@ endmodule
     );
 }
 
+#[test]
+fn test_static_audit_semantic_correctness_regressions() {
+    // Formal proof regression covering critical Slang & Rust frontend + lower.rs fixes:
+    // 1. Unbased unsized '1 fills all bits (not 8'h01)
+    // 2. Signed constant comparisons (< 0, 8'sh80 < 8'sh01) & signed widening assignment
+    // 3. Non-constant signed'(x), unsigned'(x), and width 16'(x) casts
+    // 4. Octal literal 8'o77 == 8'h3F (not decimal 77)
+    // 5. Early return in SystemVerilog functions (`if (sel) return a; return b;`)
+    // 6. Wildcard mask widening (`!(8'b1111_1000 ==? 4'b1??0)` and `case inside`)
+    // 7. Mixed signed/unsigned widening (`4'sb1111 + 8'd0 == 8'h0F`, NOT `8'hFF`)
+    // 8. `int unsigned` / `byte unsigned` unsigned comparisons + `time` 64-bit width
+    // 9. For-loop compound step (`i += 2`)
+    // 10. Non-zero lower-bound unpacked memory (`mem [4:7]`) reads & writes
+    // 11. Submodule function param/signal shadowing & 3-event sensitivity list
+    let sv = write_temp_sv(
+        "static_audit_regressions.sv",
+        r#"
+module audit_sub (
+    input  logic [7:0] N,
+    input  logic [7:0] x,
+    output logic [7:0] out_n,
+    output logic [7:0] out_fn
+);
+    function automatic logic [7:0] pick(input logic sel, input logic [7:0] x, input logic [7:0] y);
+        if (sel)
+            return x;
+        return y;
+    endfunction
+
+    assign out_n  = N;
+    assign out_fn = pick(1'b1, 8'hA5, 8'h3C);
+endmodule
+
+module static_audit_top #(
+    parameter int N = 99
+) (
+    input  logic              clk,
+    input  logic              rst1,
+    input  logic              rst2,
+    input  logic              sel,
+    input  logic [7:0]        a,
+    input  logic [7:0]        b,
+    input  logic signed [7:0] sa,
+    input  byte unsigned      bu,
+    input  logic [1:0]        addr_off,
+    output logic [7:0]        all_ones,
+    output logic signed [15:0] wide_s,
+    output logic [15:0]       cast16,
+    output logic [7:0]        oct_v,
+    output logic [7:0]        early_ret,
+    output logic [7:0]        step_sum,
+    output logic [7:0]        mem_out,
+    output logic [7:0]        sub_n,
+    output logic [7:0]        sub_fn
+);
+    // 1. Unbased unsized '1
+    assign all_ones = '1;
+    logic [7:0] tern_ones;
+    assign tern_ones = sel ? '1 : '0;
+
+    // 2. Signed widening assignment
+    assign wide_s = sa;
+
+    // 3. Width and sign casts
+    assign cast16 = 16'(a);
+    logic s_lt_zero, u_lt_zero;
+    assign s_lt_zero = signed'(8'h80) < 0;
+    assign u_lt_zero = unsigned'(sa) < 8'd0;
+
+    // 4. Octal literal
+    assign oct_v = 8'o77;
+
+    // 5. Early return in SV function
+    function automatic logic [7:0] early_fn(input logic s, input logic [7:0] x, input logic [7:0] y);
+        if (s)
+            return x;
+        return y;
+    endfunction
+    assign early_ret = early_fn(sel, a, b);
+
+    // 6. Wildcard mask widening (==? and case inside)
+    logic wild_bad_match, wild_good_match;
+    assign wild_bad_match  = (8'b1111_1000 ==? 4'b1??0);
+    assign wild_good_match = (8'b0000_1010 ==? 4'b1??0);
+
+    logic [7:0] case_inside_o;
+    always_comb begin
+        case (a) inside
+            4'b1??0: case_inside_o = 8'h11;
+            default: case_inside_o = 8'h22;
+        endcase
+    end
+
+    // 7. Mixed signed/unsigned widening
+    logic [7:0] mixed_add;
+    assign mixed_add = 4'sb1111 + 8'd0;
+
+    // 8. byte unsigned & time width
+    time t_val;
+    assign t_val = 64'h0123_4567_89AB_CDEF;
+
+    // 9. For-loop compound step i += 2 (0 + 2 + 4 + 6 = 12)
+    always_comb begin
+        step_sum = 8'd0;
+        for (int i = 0; i < 8; i += 2) begin
+            step_sum = step_sum + i[7:0];
+        end
+    end
+
+    // 10. Non-zero lower-bound unpacked memory [4:7]
+    logic [7:0] mem [4:7];
+    always_ff @(posedge clk or posedge rst1 or posedge rst2) begin
+        if (rst1 || rst2) begin
+            mem[4] <= 8'h44;
+            mem[5] <= 8'h55;
+            mem[6] <= 8'h66;
+            mem[7] <= 8'h77;
+        end else begin
+            mem[4 + {30'd0, addr_off}] <= a;
+        end
+    end
+    assign mem_out = mem[4];
+
+    // 11. Submodule shadowing (parent param N=99 must NOT shadow child signal N; child signal x must NOT shadow fn param x)
+    audit_sub u_sub (
+        .N(a),
+        .x(b),
+        .out_n(sub_n),
+        .out_fn(sub_fn)
+    );
+
+    always_comb begin
+        assert(all_ones == 8'hFF);
+        assert((a & '1) == a);
+        assert(tern_ones == (sel ? 8'hFF : 8'h00));
+        assert((sa < 0) == sa[7]);
+        assert(8'sh80 < 8'sh01);
+        assert(wide_s[15] == sa[7]);
+        assert(cast16 == {8'h00, a});
+        assert(s_lt_zero == 1'b1);
+        assert(u_lt_zero == 1'b0);
+        assert(oct_v == 8'h3F);
+        assert(early_ret == (sel ? a : b));
+        assert(!wild_bad_match);
+        assert(wild_good_match);
+        assert(a == 8'b1111_1000 ? (case_inside_o == 8'h22) : 1'b1);
+        assert(mixed_add == 8'h0F);
+        assert(!(bu < 8'd0));
+        assert(t_val[63:32] == 32'h0123_4567);
+        assert(step_sum == 8'd12);
+        assert(sub_n == a);
+        assert(sub_fn == 8'hA5);
+    end
+endmodule
+"#,
+    );
+
+    let out = Command::new(vf_bin())
+        .args(["prove", "--top", "static_audit_top", sv.to_str().unwrap()])
+        .output()
+        .expect("run veloformal prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED on static_audit_top, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+
 
 
 

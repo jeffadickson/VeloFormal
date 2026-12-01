@@ -245,6 +245,8 @@ pub enum Expr {
         mask_z: Option<String>,
         #[serde(default)]
         mask_xz: Option<String>,
+        #[serde(default)]
+        fill_bit: Option<char>,
     },
     Ref {
         name: String,

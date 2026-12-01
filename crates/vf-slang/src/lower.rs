@@ -385,10 +385,23 @@ impl Lowerer {
         }
     }
 
+    fn normalize_mem_addr(&mut self, mem_id: MemId, addr_raw: ExprId, aw: u32) -> ExprId {
+        let lo_idx = self.mem_lo.get(&mem_id).copied().unwrap_or(0);
+        if lo_idx == 0 {
+            addr_raw
+        } else {
+            let rw = self.module.width(addr_raw).max(aw + 1).max(32);
+            let a = self.module.resize(addr_raw, rw, false);
+            let lo_c = self.module.c_u64(rw, lo_idx as i64 as u64);
+            self.module.intern(rw, ExprKind::Sub(a, lo_c))
+        }
+    }
+
     fn record_comb_driver_bits(&mut self, sig: SignalId, hi: u32, lo: u32, reason: &str) {
         if !self.inst.multi_driver_checks {
             return;
         }
+        let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
         let width = self.module.signal(sig).width;
         let is_wide = width > 128 || hi >= 128;
         let bit_mask: u128 = if is_wide {
@@ -585,7 +598,7 @@ impl Lowerer {
                                     }
                                     ("indexed_down", Some(base_idx), _) => {
                                         let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                                        Some((hi, hi + 1 - slice_w))
+                                        Some((hi, hi.saturating_add(1).saturating_sub(slice_w)))
                                     }
                                     _ => None,
                                 };
@@ -622,7 +635,8 @@ impl Lowerer {
                             let dw = mem.data_width;
                             let empty_env = HashMap::new();
                             let addr_raw = self.lower_expr(selector, &empty_env)?;
-                            let addr = self.module.resize(addr_raw, aw, false);
+                            let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
+                            let addr = self.module.resize(addr_norm, aw, false);
                             let data = self.module.resize(rhs, dw, false);
                             let enable = self.module.c_bool(true);
                             self.module.comb_mem_writes.push(MemWrite {
@@ -731,7 +745,7 @@ impl Lowerer {
                     }
                     ("indexed_down", Some(base_idx), _) => {
                         let hi_rel = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let lo_rel = hi_rel + 1 - slice_w;
+                        let lo_rel = hi_rel.saturating_add(1).saturating_sub(slice_w);
                         Some((sig, base_lo + hi_rel, base_lo + lo_rel))
                     }
                     _ => None,
@@ -1427,7 +1441,21 @@ impl Lowerer {
             Stmt::Return { expr } => {
                 if let Some(e) = expr {
                     let v = self.lower_expr(e, env)?;
-                    self.local_exprs.insert("$return".to_string(), v);
+                    if let Some(ret_flag) = self.local_exprs.get("$returned").copied() {
+                        let prev = self.local_exprs.get("$return").copied().unwrap_or(v);
+                        let w = self.module.width(prev).max(self.module.width(v));
+                        let prev_w = self.module.resize(prev, w, e.is_signed());
+                        let v_w = self.module.resize(v, w, e.is_signed());
+                        let merged = self.module.mux(ret_flag, prev_w, v_w);
+                        self.local_exprs.insert("$return".to_string(), merged);
+                        self.local_exprs
+                            .insert("$returned".to_string(), self.module.c_bool(true));
+                    } else {
+                        self.local_exprs.insert("$return".to_string(), v);
+                    }
+                } else if self.local_exprs.contains_key("$returned") {
+                    self.local_exprs
+                        .insert("$returned".to_string(), self.module.c_bool(true));
                 }
                 Ok(())
             }
@@ -1497,7 +1525,7 @@ impl Lowerer {
                 let w = self.module.width(sel).max(bits.width);
                 let sel_w = self.module.resize(sel, w, sel_signed);
                 let val_c = self.module.c_bits(bits.resize_zext(w));
-                let mask_c = self.module.c_bits(mask.resize_zext(w));
+                let mask_c = self.module.c_bits(resize_mask_ones(mask, w));
                 let masked_sel = self.module.intern(w, ExprKind::And(sel_w, mask_c));
                 let masked_val = self.module.intern(w, ExprKind::And(val_c, mask_c));
                 return Ok(self.module.intern(1, ExprKind::Eq(masked_sel, masked_val)));
@@ -1517,10 +1545,15 @@ impl Lowerer {
     ) -> Result<()> {
         match prop {
             AssertionExpr::Clocking { clocking, expr } => {
+                let prev_clk = self.cur_clock;
                 if let TimingJson::SignalEvent { edge, expr: clk } = clocking {
-                    let _ = self.extract_clock_spec(edge, clk);
+                    if let Some(cs) = self.extract_clock_spec(edge, clk) {
+                        self.cur_clock = Some(cs);
+                    }
                 }
-                self.lower_concurrent_assert(assert_kind, expr, guard, env, loc)
+                let res = self.lower_concurrent_assert(assert_kind, expr, guard, env, loc);
+                self.cur_clock = prev_clk;
+                res
             }
             AssertionExpr::StrongWeak { expr } => {
                 self.lower_concurrent_assert(assert_kind, expr, guard, env, loc)
@@ -1590,6 +1623,10 @@ impl Lowerer {
                     let en = self.apply_disable(guard);
                     self.add_property(mapped_kind, c, en, loc);
                     Ok(())
+                }
+                "Nexttime" | "SNexttime" | "NextTime" | "SNextTime" => {
+                    let next_guard = self.make_sva_delay_reg(guard);
+                    self.lower_concurrent_assert(assert_kind, expr, next_guard, env, loc)
                 }
                 "Not" => {
                     let inner = self.lower_assertion_bool(expr, env)?;
@@ -2414,9 +2451,10 @@ impl Lowerer {
                             let depth = mem.depth;
                             let mem_name = mem.name.clone();
                             let addr_raw = self.lower_expr(selector, target)?;
+                            let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
                             if self.inst.oob_memory_checks {
-                                let rw = self.module.width(addr_raw).max(aw + 1);
-                                let addr_ext = self.module.resize(addr_raw, rw, false);
+                                let rw = self.module.width(addr_norm).max(aw + 1);
+                                let addr_ext = self.module.resize(addr_norm, rw, false);
                                 let depth_c = self.module.c_u64(rw, depth as u64);
                                 let in_bounds =
                                     self.module.intern(1, ExprKind::Ult(addr_ext, depth_c));
@@ -2430,7 +2468,7 @@ impl Lowerer {
                                     "",
                                 );
                             }
-                            let addr = self.module.resize(addr_raw, aw, false);
+                            let addr = self.module.resize(addr_norm, aw, false);
                             if let Some(prev) = mem_writes
                                 .iter_mut()
                                 .rev()
@@ -2525,9 +2563,10 @@ impl Lowerer {
                         let depth = mem.depth;
                         let mem_name = mem.name.clone();
                         let addr_raw = self.lower_expr(selector, target)?;
+                        let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
                         if self.inst.oob_memory_checks {
-                            let rw = self.module.width(addr_raw).max(aw + 1);
-                            let addr_ext = self.module.resize(addr_raw, rw, false);
+                            let rw = self.module.width(addr_norm).max(aw + 1);
+                            let addr_ext = self.module.resize(addr_norm, rw, false);
                             let depth_c = self.module.c_u64(rw, depth as u64);
                             let in_bounds = self.module.intern(1, ExprKind::Ult(addr_ext, depth_c));
                             let idx = self.prop_counter;
@@ -2540,7 +2579,7 @@ impl Lowerer {
                                 "",
                             );
                         }
-                        let addr = self.module.resize(addr_raw, aw, false);
+                        let addr = self.module.resize(addr_norm, aw, false);
                         let data = self.module.resize(rhs, dw, false);
                         mem_writes.push(MemWrite {
                             mem: mem_id,
@@ -2634,10 +2673,11 @@ impl Lowerer {
             }
             Expr::Conv {
                 width,
-                signed: _,
+                signed,
                 operand,
             } => {
                 let op_signed = operand.is_signed();
+                let sign_ext = op_signed && *signed;
                 let v = self.lower_expr(operand, env)?;
                 let src_w = self.module.width(v);
                 if self.inst.truncation_checks && src_w > *width {
@@ -2678,7 +2718,7 @@ impl Lowerer {
                         );
                     }
                 }
-                Ok(self.module.resize(v, *width, op_signed))
+                Ok(self.module.resize(v, *width, sign_ext))
             }
             Expr::Unary {
                 op,
@@ -2751,7 +2791,7 @@ impl Lowerer {
                             let w = self.module.width(l).max(bits.width);
                             let lw = self.module.resize(l, w, both_signed);
                             let val_c = self.module.c_bits(bits.resize_zext(w));
-                            let mask_c = self.module.c_bits(mask.resize_zext(w));
+                            let mask_c = self.module.c_bits(resize_mask_ones(mask, w));
                             let masked_l = self.module.intern(w, ExprKind::And(lw, mask_c));
                             let masked_v = self.module.intern(w, ExprKind::And(val_c, mask_c));
                             self.module.intern(1, ExprKind::Eq(masked_l, masked_v))
@@ -2783,8 +2823,8 @@ impl Lowerer {
                     }
                     "Add" | "Subtract" | "Multiply" | "Divide" | "Mod" | "BinaryAnd"
                     | "BinaryOr" | "BinaryXor" | "BinaryXnor" => {
-                        let l = self.module.resize(l, *width, l_signed);
-                        let r = self.module.resize(r, *width, r_signed);
+                        let l = self.module.resize(l, *width, both_signed);
+                        let r = self.module.resize(r, *width, both_signed);
                         if self.inst.div_zero_checks && matches!(op.as_str(), "Divide" | "Mod") {
                             let zero = self.module.c_u64(*width, 0);
                             let nonzero = self.module.intern(1, ExprKind::Ne(r, zero));
@@ -3040,8 +3080,9 @@ impl Lowerer {
                 self.cur_guard = self.module.logic_and(saved_g, not_c);
                 let e = self.lower_expr(else_expr, env)?;
                 self.cur_guard = saved_g;
-                let t = self.module.resize(t, *width, then.is_signed());
-                let e = self.module.resize(e, *width, else_expr.is_signed());
+                let both_signed = then.is_signed() && else_expr.is_signed();
+                let t = self.module.resize(t, *width, both_signed);
+                let e = self.module.resize(e, *width, both_signed);
                 Ok(self.module.mux(c, t, e))
             }
             Expr::Concat {
@@ -3092,9 +3133,11 @@ impl Lowerer {
                 ..
             } => {
                 let base = self.lower_expr(value, env)?;
-                let lo = *bit_offset as u32;
-                let hi = lo + *width - 1;
-                Ok(self.module.slice(base, hi, lo))
+                let base_w = self.module.width(base);
+                let lo = (*bit_offset).max(0) as u32;
+                let fw = (*width).max(1);
+                let hi = lo.saturating_add(fw - 1);
+                Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
             }
             Expr::BitSelect {
                 width,
@@ -3289,9 +3332,10 @@ impl Lowerer {
                         let depth = mem.depth;
                         let mem_name = mem.name.clone();
                         let addr_raw = self.lower_expr(selector, env)?;
+                        let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
                         if self.inst.oob_memory_checks {
-                            let rw = self.module.width(addr_raw).max(aw + 1);
-                            let addr_ext = self.module.resize(addr_raw, rw, false);
+                            let rw = self.module.width(addr_norm).max(aw + 1);
+                            let addr_ext = self.module.resize(addr_norm, rw, false);
                             let depth_c = self.module.c_u64(rw, depth as u64);
                             let in_bounds = self.module.intern(1, ExprKind::Ult(addr_ext, depth_c));
                             let idx = self.prop_counter;
@@ -3305,7 +3349,7 @@ impl Lowerer {
                                 "",
                             );
                         }
-                        let addr = self.module.resize(addr_raw, aw, false);
+                        let addr = self.module.resize(addr_norm, aw, false);
                         return Ok(self
                             .module
                             .intern(dw, ExprKind::MemRead { mem: mem_id, addr }));
@@ -3326,22 +3370,6 @@ impl Lowerer {
             } => {
                 let base = self.lower_expr(value, env)?;
                 let base_w = self.module.width(base);
-                let safe_slice = |module: &mut Module,
-                                  base: ExprId,
-                                  base_w: u32,
-                                  hi: u32,
-                                  lo: u32|
-                 -> ExprId {
-                    let slice_w = hi - lo + 1;
-                    if lo >= base_w {
-                        module.c_u64(slice_w, 0)
-                    } else if hi >= base_w {
-                        let ext = module.resize(base, hi + 1, false);
-                        module.slice(ext, hi, lo)
-                    } else {
-                        module.slice(base, hi, lo)
-                    }
-                };
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
                 match (sel_kind.as_str(), eff_left_const, right_const) {
@@ -3371,13 +3399,17 @@ impl Lowerer {
                     }
                     ("indexed_up", None, _) => {
                         let w = self.module.width(base);
-                        let shift_raw = self.lower_expr(left.as_ref().unwrap(), env)?;
+                        let slice_w = (*width).max(1);
+                        let left_e = left
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("missing dynamic indexed_up base expression"))?;
+                        let shift_raw = self.lower_expr(left_e, env)?;
                         if self.inst.oob_bitselect_checks {
                             let sw = self.module.width(shift_raw);
                             let cmp_w = sw.max(((w as u64).max(1).ilog2() + 3).max(4));
                             let se = self.module.resize(shift_raw, cmp_w, false);
-                            let slice_w = self.module.c_u64(cmp_w, *width as u64);
-                            let end = self.module.intern(cmp_w, ExprKind::Add(se, slice_w));
+                            let slice_wc = self.module.c_u64(cmp_w, slice_w as u64);
+                            let end = self.module.intern(cmp_w, ExprKind::Add(se, slice_wc));
                             let limit = self.module.c_u64(cmp_w, w as u64);
                             let in_bounds = self.module.intern(1, ExprKind::Ule(end, limit));
                             let idx = self.prop_counter;
@@ -3393,16 +3425,20 @@ impl Lowerer {
                         }
                         let shift = self.module.resize(shift_raw, w, false);
                         let shifted = self.module.intern(w, ExprKind::Lshr(base, shift));
-                        Ok(self.module.slice(shifted, *width - 1, 0))
+                        Ok(safe_slice(&mut self.module, shifted, w, slice_w - 1, 0))
                     }
                     ("indexed_down", None, _) => {
                         let w = self.module.width(base);
-                        let hi_raw = self.lower_expr(left.as_ref().unwrap(), env)?;
+                        let slice_w = (*width).max(1);
+                        let left_e = left
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("missing dynamic indexed_down base expression"))?;
+                        let hi_raw = self.lower_expr(left_e, env)?;
                         if self.inst.oob_bitselect_checks {
                             let sw = self.module.width(hi_raw);
                             let cmp_w = sw.max(((w as u64).max(1).ilog2() + 3).max(4));
                             let he = self.module.resize(hi_raw, cmp_w, false);
-                            let min_hi = self.module.c_u64(cmp_w, (*width - 1) as u64);
+                            let min_hi = self.module.c_u64(cmp_w, (slice_w - 1) as u64);
                             let max_hi = self.module.c_u64(cmp_w, (w - 1) as u64);
                             let ge_min = self.module.intern(1, ExprKind::Ule(min_hi, he));
                             let le_max = self.module.intern(1, ExprKind::Ule(he, max_hi));
@@ -3419,10 +3455,10 @@ impl Lowerer {
                             );
                         }
                         let hi_w = self.module.resize(hi_raw, w, false);
-                        let sub_amt = self.module.c_u64(w, (*width - 1) as u64);
+                        let sub_amt = self.module.c_u64(w, (slice_w - 1) as u64);
                         let shift = self.module.intern(w, ExprKind::Sub(hi_w, sub_amt));
                         let shifted = self.module.intern(w, ExprKind::Lshr(base, shift));
-                        Ok(self.module.slice(shifted, *width - 1, 0))
+                        Ok(safe_slice(&mut self.module, shifted, w, slice_w - 1, 0))
                     }
                     _ => bail!("unsupported dynamic range select"),
                 }
@@ -3444,8 +3480,12 @@ impl Lowerer {
                 for (p, v) in params.iter().zip(arg_vals) {
                     self.local_exprs.insert(p.clone(), v);
                 }
-                let zero = self.module.c_u64(*width, 0);
+                let ret_w = (*width).max(1);
+                let zero = self.module.c_u64(ret_w, 0);
                 self.local_exprs.insert(name.clone(), zero);
+                self.local_exprs.insert("$return".to_string(), zero);
+                self.local_exprs
+                    .insert("$returned".to_string(), self.module.c_bool(false));
 
                 let mut fn_env = env.clone();
                 let mut fn_nba = HashMap::new();
@@ -3453,14 +3493,26 @@ impl Lowerer {
                 let en = self.module.c_bool(true);
                 self.lower_stmt(body, en, &mut fn_env, &mut fn_nba, &mut fn_mw, false, None)?;
 
-                let ret = self
+                let returned_flag = self
+                    .local_exprs
+                    .get("$returned")
+                    .copied()
+                    .unwrap_or_else(|| self.module.c_bool(false));
+                let ret_stmt_val = self
                     .local_exprs
                     .get("$return")
-                    .or_else(|| self.local_exprs.get(name))
                     .copied()
                     .unwrap_or(zero);
+                let ret_var_val = self
+                    .local_exprs
+                    .get(name)
+                    .copied()
+                    .unwrap_or(zero);
+                let r_stmt = self.module.resize(ret_stmt_val, ret_w, *signed);
+                let r_var = self.module.resize(ret_var_val, ret_w, *signed);
+                let ret = self.module.mux(returned_flag, r_stmt, r_var);
                 self.local_exprs = saved_locals;
-                Ok(self.module.resize(ret, *width, *signed))
+                Ok(ret)
             }
             Expr::Call {
                 name,
@@ -3518,40 +3570,47 @@ impl Lowerer {
                 Ok(self.module.resize(val, width, signed))
             }
             "$rose" => {
-                let cur = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$rose requires 1 argument"))?;
+                let cur = self.lower_expr(arg0, env)?;
                 let cur_bit = self.module.slice(cur, 0, 0);
                 let prev = self.make_past_reg(cur_bit, None);
                 let not_prev = self.module.not(prev);
                 Ok(self.module.intern(1, ExprKind::And(not_prev, cur_bit)))
             }
             "$fell" => {
-                let cur = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$fell requires 1 argument"))?;
+                let cur = self.lower_expr(arg0, env)?;
                 let cur_bit = self.module.slice(cur, 0, 0);
                 let prev = self.make_past_reg(cur_bit, None);
                 let not_cur = self.module.not(cur_bit);
                 Ok(self.module.intern(1, ExprKind::And(prev, not_cur)))
             }
             "$stable" => {
-                let cur = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$stable requires 1 argument"))?;
+                let cur = self.lower_expr(arg0, env)?;
                 let prev = self.make_past_reg(cur, None);
                 Ok(self.module.eq(cur, prev, false))
             }
             "$changed" => {
-                let cur = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$changed requires 1 argument"))?;
+                let cur = self.lower_expr(arg0, env)?;
                 let prev = self.make_past_reg(cur, None);
                 let eq = self.module.eq(cur, prev, false);
                 Ok(self.module.not(eq))
             }
             "$signed" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$signed requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 Ok(self.module.resize(v, width, true))
             }
             "$unsigned" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$unsigned requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 Ok(self.module.resize(v, width, false))
             }
             "$onehot" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$onehot requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 let w = self.module.width(v);
                 let zero = self.module.c_u64(w, 0);
                 let one = self.module.c_u64(w, 1);
@@ -3562,7 +3621,8 @@ impl Lowerer {
                 Ok(self.module.intern(1, ExprKind::And(nonzero, single)))
             }
             "$onehot0" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$onehot0 requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 let w = self.module.width(v);
                 let zero = self.module.c_u64(w, 0);
                 let one = self.module.c_u64(w, 1);
@@ -3571,7 +3631,8 @@ impl Lowerer {
                 Ok(self.module.intern(1, ExprKind::Eq(masked, zero)))
             }
             "$countones" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$countones requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 let vw = self.module.width(v);
                 let mut acc = self.module.c_u64(width, 0);
                 for bit in 0..vw {
@@ -3588,7 +3649,8 @@ impl Lowerer {
                 Ok(self.module.c_bool(false))
             }
             "$clog2" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$clog2 requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 if let ExprKind::Const(c) = &self.module.expr(v).kind {
                     if let Some(n) = c.to_u64() {
                         let res = if n <= 1 {
@@ -3614,7 +3676,8 @@ impl Lowerer {
                 Ok(self.module.mux(le1, zero, acc))
             }
             "$bits" => {
-                let v = self.lower_expr(&args[0], env)?;
+                let arg0 = args.first().ok_or_else(|| anyhow!("$bits requires 1 argument"))?;
+                let v = self.lower_expr(arg0, env)?;
                 let vw = self.module.width(v);
                 Ok(self.module.c_u64(width, vw as u64))
             }
@@ -3644,7 +3707,7 @@ impl Lowerer {
             Expr::Const { width, signed, bits, .. } => {
                 let c = ConstBits::new(*width, bits.clone());
                 let raw = c.to_u64()?;
-                if *signed && *width < 64 && ((raw >> (*width - 1)) & 1) != 0 {
+                if *signed && *width > 0 && *width < 64 && ((raw >> (*width - 1)) & 1) != 0 {
                     let ext = !((1u64 << *width) - 1);
                     Some((raw | ext) as i64)
                 } else {
@@ -4202,6 +4265,35 @@ fn unwrap_single_stmt(stmt: &Stmt) -> Option<&Stmt> {
     }
 }
 
+fn safe_slice(module: &mut Module, base: ExprId, base_w: u32, hi: u32, lo: u32) -> ExprId {
+    let slice_w = hi.saturating_sub(lo).saturating_add(1);
+    if lo >= base_w {
+        module.c_u64(slice_w, 0)
+    } else if hi >= base_w {
+        let ext = module.resize(base, hi + 1, false);
+        module.slice(ext, hi, lo)
+    } else {
+        module.slice(base, hi, lo)
+    }
+}
+
+/// Widen/narrow a wildcard care-mask (`'1'` = compare, `'0'` = don't-care).
+/// When widening a narrower sized wildcard pattern, IEEE 1800 zero-extends the
+/// pattern's upper bits with concrete `'0'`s, so the upper mask bits must be
+/// `'1'` (must match `'0'`), NOT `'0'` (don't-care).
+fn resize_mask_ones(mask: ConstBits, target_w: u32) -> ConstBits {
+    let w = target_w.max(1) as usize;
+    let s = &mask.bits;
+    let resized = if s.len() == w {
+        s.clone()
+    } else if s.len() > w {
+        s[s.len() - w..].to_string()
+    } else {
+        format!("{}{}", "1".repeat(w - s.len()), s)
+    };
+    ConstBits::new(target_w.max(1), resized)
+}
+
 fn extract_wildcard_const(expr: &Expr, mask_x: bool) -> Option<(ConstBits, ConstBits)> {
     match expr {
         Expr::Const {
@@ -4225,7 +4317,7 @@ fn extract_wildcard_const(expr: &Expr, mask_x: bool) -> Option<(ConstBits, Const
             width, operand, ..
         } => {
             let (b, m) = extract_wildcard_const(operand, mask_x)?;
-            Some((b.resize_zext(*width), m.resize_zext(*width)))
+            Some((b.resize_zext(*width), resize_mask_ones(m, *width)))
         }
         _ => None,
     }
