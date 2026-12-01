@@ -220,22 +220,32 @@ pub fn elaborate_external_uhdm(
             Command::new(bin)
         }
         ExternalUhdmFrontend::Csharp => {
-            let dll = std::env::var("VF_SLANG_CS")
-                .map(PathBuf::from)
-                .ok()
-                .or_else(|| {
-                    find_velosim_root()
-                        .map(|r| r.join("csharp/src/Slang.Cli/bin/Debug/net11.0/slang-cs.dll"))
-                })
-                .filter(|p| p.is_file())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "slang-cs.dll not found; build velosim-frontend/csharp/src/Slang.Cli or set VF_SLANG_CS"
-                    )
-                })?;
-            let mut c = Command::new(resolve_dotnet_bin());
-            c.arg(dll);
-            c
+            let explicit = std::env::var("VF_SLANG_CS").map(PathBuf::from).ok();
+            let candidate = explicit.or_else(|| {
+                let root = find_velosim_root()?;
+                let aot = root.join("csharp/src/Slang.Cli/bin/Release/net11.0/linux-x64/publish/slang-cs-aot");
+                if aot.is_file() {
+                    return Some(aot);
+                }
+                let rel_dll = root.join("csharp/src/Slang.Cli/bin/Release/net11.0/slang-cs.dll");
+                if rel_dll.is_file() {
+                    return Some(rel_dll);
+                }
+                Some(root.join("csharp/src/Slang.Cli/bin/Debug/net11.0/slang-cs.dll"))
+            })
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
+                anyhow!(
+                    "slang-cs-aot / slang-cs.dll not found; publish velosim-frontend/csharp/src/Slang.Cli or set VF_SLANG_CS"
+                )
+            })?;
+            if candidate.extension().and_then(|e| e.to_str()) == Some("dll") {
+                let mut c = Command::new(resolve_dotnet_bin());
+                c.arg(candidate);
+                c
+            } else {
+                Command::new(candidate)
+            }
         }
     };
 
