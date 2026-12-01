@@ -934,6 +934,79 @@ endmodule
     );
 }
 
+#[test]
+fn test_multi_write_shift_reg_mem_smt2_no_exponential_blowup() {
+    // Models SHA-256 W-memory style shift register: 32 conditional writes to one
+    // unpacked array in a single always block. Previously caused O(2^32) SMT2 blowup.
+    let sv = write_temp_sv(
+        "multi_write_mem.sv",
+        r#"
+module multi_write_mem (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        shift_en,
+    input  logic [7:0]  in_val,
+    output logic [7:0]  head_o
+);
+    logic [7:0] mem [0:31];
+    integer i;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (i = 0; i < 32; i = i + 1)
+                mem[i] <= 8'h00;
+        end else if (shift_en) begin
+            for (i = 0; i < 31; i = i + 1)
+                mem[i] <= mem[i + 1];
+            mem[31] <= in_val;
+        end
+    end
+
+    assign head_o = mem[0];
+
+    always @(posedge clk) begin
+        if (rst_n) begin
+            assert(head_o == mem[0]);
+        end
+    end
+endmodule
+"#,
+    );
+
+    // 1. dump-smt2 must finish rapidly and produce linear-size output (not 2^32)
+    let smt = Command::new(vf_bin())
+        .args(["dump-smt2", sv.to_str().unwrap()])
+        .output()
+        .expect("run dump-smt2");
+    assert!(
+        smt.status.success(),
+        "dump-smt2 failed: {}",
+        String::from_utf8_lossy(&smt.stderr)
+    );
+    let smt_out = String::from_utf8_lossy(&smt.stdout);
+    assert!(
+        smt_out.contains("(define-fun m0_w0_s1"),
+        "expected named define-fun for memory write step"
+    );
+    assert!(
+        smt_out.len() < 200_000,
+        "SMT2 output unexpectedly large ({} bytes)",
+        smt_out.len()
+    );
+
+    // 2. prove must succeed with Z3 accepting the define-fun array bindings
+    let prv = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&prv.stdout);
+    let stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
 
 
 
