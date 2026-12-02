@@ -1983,20 +1983,35 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             UhdmObjectType::ForStmt => {
+                let saved_local_vars = self.local_scope_vars.len();
                 let init_stmt_id = n
                     .get_ref_field("VpiForInitStmt")
                     .or_else(|| n.get_list_field("VpiForInitStmts").first().copied());
-                let (loop_var, init) = if let Some(iid) = init_stmt_id {
+                let (raw_lv, iv) = if let Some(iid) = init_stmt_id {
                     let in_node = self.db.node(iid);
-                    let lv = in_node
-                        .get_ref_field("Lhs")
+                    let lhs_id = in_node.get_ref_field("Lhs");
+                    let raw = lhs_id
                         .and_then(|l| self.db.node(l).get_string_field("VpiName"))
-                        .map(|s| self.resolve_signal_name(s, prefix));
+                        .map(|s| s.to_string());
                     let iv = in_node.get_ref_field("Rhs").map(|r| self.lower_expr(r, prefix));
-                    (lv, iv)
+                    if let Some(ref rname) = raw {
+                        let declared_by_for = n.get_list_field("Variables").iter().any(|&vid| {
+                            self.db.node(vid).get_string_field("VpiName") == Some(rname.as_str())
+                        }) || lhs_id
+                            .and_then(|l| self.db.node(l).get_ref_field("Actual_group"))
+                            .and_then(|ag| self.db.node(ag).parent)
+                            == Some(id)
+                            || !self.sig_meta.contains_key(&format!("{prefix}{rname}"));
+                        if declared_by_for {
+                            self.local_scope_vars.push(rname.clone());
+                        }
+                    }
+                    (raw, iv)
                 } else {
                     (None, None)
                 };
+                let loop_var = raw_lv.as_deref().map(|s| self.resolve_signal_name(s, prefix));
+                let init = iv;
                 let stop = n
                     .get_ref_field("VpiCondition")
                     .map(|c| self.lower_expr(c, prefix));
@@ -2051,6 +2066,7 @@ impl<'a> UhdmToAst<'a> {
                     .get_ref_field("VpiStmt")
                     .or_else(|| n.get_ref_field("Stmt"))
                     .map(|s| Box::new(self.lower_stmt(s, prefix)));
+                self.local_scope_vars.truncate(saved_local_vars);
                 Stmt::ForLoop {
                     loc,
                     loop_var,

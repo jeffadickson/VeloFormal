@@ -1538,6 +1538,63 @@ endmodule
     );
 }
 
+#[test]
+fn test_genvar_shadowed_by_procedural_for_loop_var() {
+    let sv = write_temp_sv(
+        "genvar_for_shadow.sv",
+        r#"
+module sub_loop (
+    input  logic [3:0] valid_vec,
+    output logic [3:0] onehot_wen
+);
+    logic found;
+    always_comb begin
+        found = 1'b0;
+        for (int i = 0; i < 4; i++) begin
+            if (!found && valid_vec[i]) begin
+                onehot_wen[i] = 1'b1;
+                found = 1'b1;
+            end else begin
+                onehot_wen[i] = 1'b0;
+            end
+        end
+    end
+endmodule
+
+module top_genvar_for_shadow (
+    input  logic [1:0][3:0] in_vec,
+    output logic [1:0][3:0] out_wen
+);
+    for (genvar i = 0; i < 2; i++) begin : g
+        sub_loop u_sub (
+            .valid_vec (in_vec[i]),
+            .onehot_wen(out_wen[i])
+        );
+    end
+endmodule
+"#,
+    );
+    for fe in ["rust", "cpp", "csharp"] {
+        let out = Command::new(vf_bin())
+            .args([
+                "inspect",
+                "--no-formal",
+                "--frontend",
+                fe,
+                "--top",
+                "top_genvar_for_shadow",
+                sv.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run inspect");
+        assert!(
+            out.status.success(),
+            "[{fe}] expected success on shadowed loop var, got stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 
 
 

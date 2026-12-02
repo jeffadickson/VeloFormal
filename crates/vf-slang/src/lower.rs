@@ -954,6 +954,19 @@ impl Lowerer {
         &mut self,
         events: &[TimingJson],
     ) -> (Option<ClockSpec>, Option<(SignalId, bool)>) {
+        if events.len() == 2 {
+            if let (
+                TimingJson::SignalEvent { edge: e0, expr: x0 },
+                TimingJson::SignalEvent { edge: e1, expr: x1 },
+            ) = (&events[0], &events[1])
+            {
+                if ((e0 == "posedge" && e1 == "negedge") || (e0 == "negedge" && e1 == "posedge"))
+                    && matches!((x0, x1), (Expr::Ref { name: n0, .. }, Expr::Ref { name: n1, .. }) if n0 == n1)
+                {
+                    return (self.extract_clock_spec("edge", x0), None);
+                }
+            }
+        }
         let mut clk = None;
         let mut async_rst = None;
         for (idx, ev) in events.iter().enumerate() {
@@ -1701,144 +1714,160 @@ impl Lowerer {
             },
             AssertionExpr::SeqConcat { elements } => {
                 // Lower sequence `##d0 e0 ##d1 e1 ...` (including `##2 ack`, `##[1:3] done`, and unbounded `##[1:$] ack`).
-                let mut cur_trig = guard;
-                for (i, el) in elements.iter().enumerate() {
-                    let d_min = el.delay_min as usize;
-                    let is_unbounded = el.delay_max.is_none();
-                    let d_max = el.delay_max.unwrap_or(el.delay_min) as usize;
-                    let is_last = i + 1 == elements.len();
-
-                    // Unbounded SVA range delay (`##[d_min:$] target`):
-                    if is_unbounded {
-                        for _ in 0..d_min {
-                            cur_trig = self.make_sva_delay_reg(cur_trig);
-                        }
-                        let target = self.lower_assertion_bool(&el.expr, env)?;
-                        if is_last && assert_kind == "cover" {
-                            // Sticky armed latch: cover hits if `target` holds at ANY cycle >= d_min after trigger.
-                            let arm_name = format!("$sva_unb_cov_{}", self.past_counter);
-                            self.past_counter += 1;
-                            let arm_sig = self.module.add_signal(arm_name, 1, false, SignalKind::Reg);
-                            self.module.signal_mut(arm_sig).init = Some(ConstBits::zero(1));
-                            let arm_e = self.module.sig_expr(arm_sig);
-                            let armed_now = self.module.logic_or(arm_e, cur_trig);
-                            let next_arm = self.apply_disable(armed_now);
-                            self.aux_ffs.push(Ff {
-                                signal: arm_sig,
-                                next: next_arm,
-                                init: Some(ConstBits::zero(1)),
-                                clock: None,
-                                async_reset: None,
-                            });
-                            let en = self.apply_disable(armed_now);
-                            self.add_property("cover", target, en, loc);
-                            return Ok(());
-                        } else if is_last {
-                            // Assert/Assume `a |-> ##[d_min:$] b`: strong eventual response (liveness/fairness)!
-                            let pend_name = format!("$sva_unb_pend_{}", self.past_counter);
-                            self.past_counter += 1;
-                            let pend_sig = self.module.add_signal(pend_name, 1, false, SignalKind::Reg);
-                            self.module.signal_mut(pend_sig).init = Some(ConstBits::zero(1));
-                            let pend_e = self.module.sig_expr(pend_sig);
-                            let active = self.module.logic_or(pend_e, cur_trig);
-                            let not_target = self.module.logic_not(target);
-                            let still_pend_raw = self.module.logic_and(active, not_target);
-                            let still_pend = self.apply_disable(still_pend_raw);
-                            self.aux_ffs.push(Ff {
-                                signal: pend_sig,
-                                next: still_pend,
-                                init: Some(ConstBits::zero(1)),
-                                clock: None,
-                                async_reset: None,
-                            });
-                            let done_or_idle = self.module.logic_not(still_pend);
-                            let one = self.module.c_bool(true);
-                            let mapped = match assert_kind {
-                                "assume" => "fair",
-                                _ => "live",
-                            };
-                            self.add_property(mapped, done_or_idle, one, loc);
-                            return Ok(());
-                        } else {
-                            // Intermediate `##[d_min:$] e_i` in a longer sequence: sticky arm until `e_i` fires.
-                            let arm_name = format!("$sva_unb_mid_{}", self.past_counter);
-                            self.past_counter += 1;
-                            let arm_sig = self.module.add_signal(arm_name, 1, false, SignalKind::Reg);
-                            self.module.signal_mut(arm_sig).init = Some(ConstBits::zero(1));
-                            let arm_e = self.module.sig_expr(arm_sig);
-                            let armed_now = self.module.logic_or(arm_e, cur_trig);
-                            let next_arm = self.apply_disable(armed_now);
-                            self.aux_ffs.push(Ff {
-                                signal: arm_sig,
-                                next: next_arm,
-                                init: Some(ConstBits::zero(1)),
-                                clock: None,
-                                async_reset: None,
-                            });
-                            cur_trig = self.module.logic_and(armed_now, target);
-                            continue;
-                        }
-                    }
-
-                    // Consequent bounded range delay (`##[d_min:d_max] target`):
-                    // In IEEE 1800 SVA, `assert (a |-> ##[M:N] b)` means `b` holds on AT LEAST ONE
-                    // cycle in `[M..=N]` after `a` (not all cycles!).
-                    if is_last && d_min < d_max && assert_kind != "cover" {
-                        let target = self.lower_assertion_bool(&el.expr, env)?;
-                        let mut prev_trig = cur_trig;
-                        let mut prev_met = if d_min == 0 {
-                            target
-                        } else {
-                            self.module.c_bool(false)
-                        };
-                        for slot in 1..=d_max {
-                            let slot_trig = self.make_sva_delay_reg(prev_trig);
-                            let slot_met = self.make_sva_delay_reg(prev_met);
-                            let met_now = if slot >= d_min {
-                                self.module.logic_or(slot_met, target)
-                            } else {
-                                slot_met
-                            };
-                            if slot == d_max {
-                                let en = self.apply_disable(slot_trig);
-                                self.add_property(assert_kind, met_now, en, loc);
-                            } else {
-                                prev_trig = slot_trig;
-                                prev_met = met_now;
+                let prev_clk = self.cur_clock;
+                let res = (|| -> Result<()> {
+                    let mut cur_trig = guard;
+                    for (i, el) in elements.iter().enumerate() {
+                        let d_min = el.delay_min as usize;
+                        let is_unbounded = el.delay_max.is_none();
+                        let d_max = el.delay_max.unwrap_or(el.delay_min) as usize;
+                        let is_last = i + 1 == elements.len();
+                        let inner_expr = match &el.expr {
+                            AssertionExpr::Clocking { clocking, expr } => {
+                                if let TimingJson::SignalEvent { edge, expr: clk } = clocking {
+                                    if let Some(cs) = self.extract_clock_spec(edge, clk) {
+                                        self.cur_clock = Some(cs);
+                                    }
+                                }
+                                expr.as_ref()
                             }
-                        }
-                        return Ok(());
-                    }
+                            other => other,
+                        };
 
-                    if d_min > 0 || d_max > 0 {
-                        if d_min == d_max {
+                        // Unbounded SVA range delay (`##[d_min:$] target`):
+                        if is_unbounded {
                             for _ in 0..d_min {
                                 cur_trig = self.make_sva_delay_reg(cur_trig);
                             }
-                        } else {
-                            let mut shifted = cur_trig;
-                            let mut any = if d_min == 0 {
-                                cur_trig
+                            let target = self.lower_assertion_bool(inner_expr, env)?;
+                            if is_last && assert_kind == "cover" {
+                                // Sticky armed latch: cover hits if `target` holds at ANY cycle >= d_min after trigger.
+                                let arm_name = format!("$sva_unb_cov_{}", self.past_counter);
+                                self.past_counter += 1;
+                                let arm_sig = self.module.add_signal(arm_name, 1, false, SignalKind::Reg);
+                                self.module.signal_mut(arm_sig).init = Some(ConstBits::zero(1));
+                                let arm_e = self.module.sig_expr(arm_sig);
+                                let armed_now = self.module.logic_or(arm_e, cur_trig);
+                                let next_arm = self.apply_disable(armed_now);
+                                self.aux_ffs.push(Ff {
+                                    signal: arm_sig,
+                                    next: next_arm,
+                                    init: Some(ConstBits::zero(1)),
+                                    clock: None,
+                                    async_reset: None,
+                                });
+                                let en = self.apply_disable(armed_now);
+                                self.add_property("cover", target, en, loc);
+                                return Ok(());
+                            } else if is_last {
+                                // Assert/Assume `a |-> ##[d_min:$] b`: strong eventual response (liveness/fairness)!
+                                let pend_name = format!("$sva_unb_pend_{}", self.past_counter);
+                                self.past_counter += 1;
+                                let pend_sig = self.module.add_signal(pend_name, 1, false, SignalKind::Reg);
+                                self.module.signal_mut(pend_sig).init = Some(ConstBits::zero(1));
+                                let pend_e = self.module.sig_expr(pend_sig);
+                                let active = self.module.logic_or(pend_e, cur_trig);
+                                let not_target = self.module.logic_not(target);
+                                let still_pend_raw = self.module.logic_and(active, not_target);
+                                let still_pend = self.apply_disable(still_pend_raw);
+                                self.aux_ffs.push(Ff {
+                                    signal: pend_sig,
+                                    next: still_pend,
+                                    init: Some(ConstBits::zero(1)),
+                                    clock: None,
+                                    async_reset: None,
+                                });
+                                let done_or_idle = self.module.logic_not(still_pend);
+                                let one = self.module.c_bool(true);
+                                let mapped = match assert_kind {
+                                    "assume" => "fair",
+                                    _ => "live",
+                                };
+                                self.add_property(mapped, done_or_idle, one, loc);
+                                return Ok(());
+                            } else {
+                                // Intermediate `##[d_min:$] e_i` in a longer sequence: sticky arm until `e_i` fires.
+                                let arm_name = format!("$sva_unb_mid_{}", self.past_counter);
+                                self.past_counter += 1;
+                                let arm_sig = self.module.add_signal(arm_name, 1, false, SignalKind::Reg);
+                                self.module.signal_mut(arm_sig).init = Some(ConstBits::zero(1));
+                                let arm_e = self.module.sig_expr(arm_sig);
+                                let armed_now = self.module.logic_or(arm_e, cur_trig);
+                                let next_arm = self.apply_disable(armed_now);
+                                self.aux_ffs.push(Ff {
+                                    signal: arm_sig,
+                                    next: next_arm,
+                                    init: Some(ConstBits::zero(1)),
+                                    clock: None,
+                                    async_reset: None,
+                                });
+                                cur_trig = self.module.logic_and(armed_now, target);
+                                continue;
+                            }
+                        }
+
+                        // Consequent bounded range delay (`##[d_min:d_max] target`):
+                        // In IEEE 1800 SVA, `assert (a |-> ##[M:N] b)` means `b` holds on AT LEAST ONE
+                        // cycle in `[M..=N]` after `a` (not all cycles!).
+                        if is_last && d_min < d_max && assert_kind != "cover" {
+                            let target = self.lower_assertion_bool(inner_expr, env)?;
+                            let mut prev_trig = cur_trig;
+                            let mut prev_met = if d_min == 0 {
+                                target
                             } else {
                                 self.module.c_bool(false)
                             };
-                            for step in 1..=d_max {
-                                shifted = self.make_sva_delay_reg(shifted);
-                                if step >= d_min {
-                                    any = self.module.logic_or(any, shifted);
+                            for slot in 1..=d_max {
+                                let slot_trig = self.make_sva_delay_reg(prev_trig);
+                                let slot_met = self.make_sva_delay_reg(prev_met);
+                                let met_now = if slot >= d_min {
+                                    self.module.logic_or(slot_met, target)
+                                } else {
+                                    slot_met
+                                };
+                                if slot == d_max {
+                                    let en = self.apply_disable(slot_trig);
+                                    self.add_property(assert_kind, met_now, en, loc);
+                                } else {
+                                    prev_trig = slot_trig;
+                                    prev_met = met_now;
                                 }
                             }
-                            cur_trig = any;
+                            return Ok(());
+                        }
+
+                        if d_min > 0 || d_max > 0 {
+                            if d_min == d_max {
+                                for _ in 0..d_min {
+                                    cur_trig = self.make_sva_delay_reg(cur_trig);
+                                }
+                            } else {
+                                let mut shifted = cur_trig;
+                                let mut any = if d_min == 0 {
+                                    cur_trig
+                                } else {
+                                    self.module.c_bool(false)
+                                };
+                                for step in 1..=d_max {
+                                    shifted = self.make_sva_delay_reg(shifted);
+                                    if step >= d_min {
+                                        any = self.module.logic_or(any, shifted);
+                                    }
+                                }
+                                cur_trig = any;
+                            }
+                        }
+                        if is_last {
+                            self.lower_concurrent_assert(assert_kind, inner_expr, cur_trig, env, loc)?;
+                        } else {
+                            let cond = self.lower_assertion_bool(inner_expr, env)?;
+                            cur_trig = self.module.logic_and(cur_trig, cond);
                         }
                     }
-                    if is_last {
-                        self.lower_concurrent_assert(assert_kind, &el.expr, cur_trig, env, loc)?;
-                    } else {
-                        let cond = self.lower_assertion_bool(&el.expr, env)?;
-                        cur_trig = self.module.logic_and(cur_trig, cond);
-                    }
-                }
-                Ok(())
+                    Ok(())
+                })();
+                self.cur_clock = prev_clk;
+                res
             }
             _ => bail!("unsupported concurrent assertion expression at {loc}"),
         }
@@ -2036,6 +2065,17 @@ impl Lowerer {
                 let a = self.lower_assertion_bool(left, env)?;
                 let b = self.lower_assertion_bool(right, env)?;
                 Ok(self.module.logic_and(a, b))
+            }
+            AssertionExpr::Clocking { clocking, expr } => {
+                let prev_clk = self.cur_clock;
+                if let TimingJson::SignalEvent { edge, expr: clk } = clocking {
+                    if let Some(cs) = self.extract_clock_spec(edge, clk) {
+                        self.cur_clock = Some(cs);
+                    }
+                }
+                let res = self.lower_assertion_bool(expr, env);
+                self.cur_clock = prev_clk;
+                res
             }
             AssertionExpr::SeqConcat { elements } => {
                 // Sequence match indicator for antecedent `a ##1 b |-> c` and leading `##1 a |-> b`
