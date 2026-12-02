@@ -4092,7 +4092,16 @@ impl Lowerer {
                     "BinaryOr" => l | r,
                     "BinaryXor" => l ^ r,
                     "LogicalShiftLeft" | "ArithmeticShiftLeft" if r < 128 => l.wrapping_shl(r as u32),
-                    "LogicalShiftRight" | "ArithmeticShiftRight" if r < 128 => l.wrapping_shr(r as u32),
+                    "LogicalShiftRight" if r < 128 => l.wrapping_shr(r as u32),
+                    "ArithmeticShiftRight" if r < 128 => {
+                        if signed || left.is_signed() {
+                            let shift = 128 - target_width.clamp(1, 128);
+                            let signed_l = ((l << shift) as i128) >> shift;
+                            (signed_l.wrapping_shr(r as u32)) as u128
+                        } else {
+                            l.wrapping_shr(r as u32)
+                        }
+                    }
                     _ => return None,
                 };
                 Some(ConstBits::from_u128(target_width, val & mask))

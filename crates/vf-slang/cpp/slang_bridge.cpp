@@ -1368,30 +1368,114 @@ public:
                 EvalContext evalCtx(ASTContext(comp.getRoot(), LookupLocation::max));
                 auto lcv = rs.left().eval(evalCtx);
                 auto rcv = rs.right().eval(evalCtx);
+                uint64_t valBits = valTy.isIntegral() ? static_cast<uint64_t>(valTy.getBitWidth()) : 0;
+                ConstantRange range = valTy.isIntegral() ? valTy.getFixedRange() : ConstantRange{0, 0};
+                uint64_t rangeLen = valTy.isIntegral() ? static_cast<uint64_t>(range.width()) : 0;
+                uint64_t elemW = (rangeLen > 0 && valBits > rangeLen && (valBits % rangeLen) == 0)
+                                     ? (valBits / rangeLen)
+                                     : 1;
                 jw.writeProperty("kind"); jw.writeValue(std::string_view("range_select"));
                 jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(width));
                 jw.writeProperty("signed"); jw.writeValue(isSigned);
                 jw.writeProperty("value"); emitExpr(rs.value());
-                std::string selKind = "simple";
-                if (rs.getSelectionKind() == RangeSelectionKind::IndexedUp) selKind = "indexed_up";
-                else if (rs.getSelectionKind() == RangeSelectionKind::IndexedDown) selKind = "indexed_down";
-                jw.writeProperty("sel_kind"); jw.writeValue(selKind);
-                if (lcv.isInteger()) {
-                    jw.writeProperty("left_const");
-                    jw.writeValue(lcv.integer().as<int64_t>().value_or(0));
+                if (elemW > 1) {
+                    auto elemPos = [&](int64_t idx) -> int64_t {
+                        return range.left >= range.right ? (idx - range.right) : (range.right - idx);
+                    };
+                    if (rs.getSelectionKind() == RangeSelectionKind::Simple && lcv.isInteger() && rcv.isInteger()) {
+                        int64_t pl = elemPos(lcv.integer().as<int64_t>().value_or(0));
+                        int64_t pr = elemPos(rcv.integer().as<int64_t>().value_or(0));
+                        int64_t lo_e = std::min(pl, pr);
+                        int64_t hi_e = std::max(pl, pr);
+                        jw.writeProperty("sel_kind"); jw.writeValue(std::string_view("simple"));
+                        jw.writeProperty("left_const"); jw.writeValue((hi_e + 1) * static_cast<int64_t>(elemW) - 1);
+                        jw.writeProperty("right_const"); jw.writeValue(lo_e * static_cast<int64_t>(elemW));
+                    } else if ((rs.getSelectionKind() == RangeSelectionKind::IndexedUp ||
+                                rs.getSelectionKind() == RangeSelectionKind::IndexedDown) &&
+                               lcv.isInteger() && rcv.isInteger()) {
+                        int64_t basePos = elemPos(lcv.integer().as<int64_t>().value_or(0));
+                        int64_t cnt = rcv.integer().as<int64_t>().value_or(1);
+                        bool goesUp = (rs.getSelectionKind() == RangeSelectionKind::IndexedUp) == (range.left >= range.right);
+                        int64_t lo_e = goesUp ? basePos : (basePos - cnt + 1);
+                        int64_t hi_e = goesUp ? (basePos + cnt - 1) : basePos;
+                        jw.writeProperty("sel_kind"); jw.writeValue(std::string_view("simple"));
+                        jw.writeProperty("left_const"); jw.writeValue((hi_e + 1) * static_cast<int64_t>(elemW) - 1);
+                        jw.writeProperty("right_const"); jw.writeValue(lo_e * static_cast<int64_t>(elemW));
+                    } else {
+                        std::string selKind = "simple";
+                        if (rs.getSelectionKind() == RangeSelectionKind::IndexedUp) selKind = "indexed_up";
+                        else if (rs.getSelectionKind() == RangeSelectionKind::IndexedDown) selKind = "indexed_down";
+                        jw.writeProperty("sel_kind"); jw.writeValue(selKind);
+                        auto emitConst32 = [&](int64_t v) {
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("const"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                            jw.writeProperty("signed"); jw.writeValue(true);
+                            jw.writeProperty("bits"); jw.writeValue(svIntToBinary(SVInt(32, static_cast<uint64_t>(v), true), 32));
+                            jw.endObject();
+                        };
+                        jw.writeProperty("left");
+                        auto emitSubRight = [&]() {
+                            if (range.right == 0) {
+                                emitExpr(rs.left());
+                            } else {
+                                jw.startObject();
+                                jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                                jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                                jw.writeProperty("signed"); jw.writeValue(true);
+                                jw.writeProperty("op"); jw.writeValue(std::string_view("Subtract"));
+                                jw.writeProperty("left"); emitExpr(rs.left());
+                                jw.writeProperty("right"); emitConst32(range.right);
+                                jw.endObject();
+                            }
+                        };
+                        auto emitScaled = [&]() {
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                            jw.writeProperty("signed"); jw.writeValue(true);
+                            jw.writeProperty("op"); jw.writeValue(std::string_view("Multiply"));
+                            jw.writeProperty("left"); emitSubRight();
+                            jw.writeProperty("right"); emitConst32(static_cast<int64_t>(elemW));
+                            jw.endObject();
+                        };
+                        if (selKind == "indexed_down") {
+                            jw.startObject();
+                            jw.writeProperty("kind"); jw.writeValue(std::string_view("binary"));
+                            jw.writeProperty("width"); jw.writeValue(static_cast<uint64_t>(32));
+                            jw.writeProperty("signed"); jw.writeValue(true);
+                            jw.writeProperty("op"); jw.writeValue(std::string_view("Add"));
+                            jw.writeProperty("left"); emitScaled();
+                            jw.writeProperty("right"); emitConst32(static_cast<int64_t>(elemW - 1));
+                            jw.endObject();
+                        } else {
+                            emitScaled();
+                        }
+                        jw.writeProperty("right_const"); jw.writeValue(static_cast<int64_t>(width));
+                    }
+                    jw.writeProperty("range_left"); jw.writeValue(static_cast<int64_t>(valBits) - 1);
+                    jw.writeProperty("range_right"); jw.writeValue(static_cast<int64_t>(0));
                 } else {
-                    jw.writeProperty("left"); emitExpr(rs.left());
-                }
-                if (rcv.isInteger()) {
-                    jw.writeProperty("right_const");
-                    jw.writeValue(rcv.integer().as<int64_t>().value_or(0));
-                } else {
-                    jw.writeProperty("right"); emitExpr(rs.right());
-                }
-                if (valTy.isIntegral()) {
-                    auto range = valTy.getFixedRange();
-                    jw.writeProperty("range_left"); jw.writeValue(static_cast<int64_t>(range.left));
-                    jw.writeProperty("range_right"); jw.writeValue(static_cast<int64_t>(range.right));
+                    std::string selKind = "simple";
+                    if (rs.getSelectionKind() == RangeSelectionKind::IndexedUp) selKind = "indexed_up";
+                    else if (rs.getSelectionKind() == RangeSelectionKind::IndexedDown) selKind = "indexed_down";
+                    jw.writeProperty("sel_kind"); jw.writeValue(selKind);
+                    if (lcv.isInteger()) {
+                        jw.writeProperty("left_const");
+                        jw.writeValue(lcv.integer().as<int64_t>().value_or(0));
+                    } else {
+                        jw.writeProperty("left"); emitExpr(rs.left());
+                    }
+                    if (rcv.isInteger()) {
+                        jw.writeProperty("right_const");
+                        jw.writeValue(rcv.integer().as<int64_t>().value_or(0));
+                    } else {
+                        jw.writeProperty("right"); emitExpr(rs.right());
+                    }
+                    if (valTy.isIntegral()) {
+                        jw.writeProperty("range_left"); jw.writeValue(static_cast<int64_t>(range.left));
+                        jw.writeProperty("range_right"); jw.writeValue(static_cast<int64_t>(range.right));
+                    }
                 }
                 break;
             }
