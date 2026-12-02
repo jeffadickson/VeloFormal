@@ -38,7 +38,10 @@ use vf_engine::coverage::{
 };
 use vf_engine::deadend::{check_deadends, DeadEndConfig, DeadEndOutcome};
 use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
-use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
+use vf_engine::kind::{
+    reduce_to_unproved_asserts, run_kinduction, run_kinduction_with_unproved, ProveConfig,
+    ProveOutcome,
+};
 use vf_engine::live::{run_live, run_live_with_engine, LiveConfig, LiveOutcome};
 use vf_engine::native_pdr::{run_native_pdr, NativePdrConfig};
 use vf_engine::pdr::{run_pdr, PdrConfig};
@@ -46,7 +49,7 @@ use vf_engine::portfolio::{parse_case_split, run_case_split, run_portfolio, Port
 use vf_engine::vacuity::{check_vacuity, VacuityConfig, VacuityStatus};
 use vf_ir::passes::{
     abstract_counter, abstract_memory, apply_cutpoint, async2sync, blackbox_instance, clk2fflogic,
-    coi_prune, has_multiple_clocks,
+    coi_prune, has_multiple_clocks, sync_single_clock_props,
 };
 use vf_ir::Module;
 use vf_slang::{compile_to_ir, CompileOptions};
@@ -106,15 +109,18 @@ struct SourceArgs {
     frontend: String,
 }
 
+fn parse_frontend_flag(s: &str) -> vf_slang::Frontend {
+    match s {
+        "vfe" | "vfe-rs" | "rust" => vf_slang::Frontend::VfeRs,
+        "vfe-cpp" | "cpp" => vf_slang::Frontend::VfeCpp,
+        "vfe-cs" | "csharp" => vf_slang::Frontend::VfeCsharp,
+        "slang" => vf_slang::Frontend::Slang,
+        _ => vf_slang::Frontend::Auto,
+    }
+}
+
 impl SourceArgs {
     fn to_compile_options(&self) -> CompileOptions {
-        let frontend = match self.frontend.as_str() {
-            "vfe" | "vfe-rs" | "rust" => vf_slang::Frontend::VfeRs,
-            "vfe-cpp" | "cpp" => vf_slang::Frontend::VfeCpp,
-            "vfe-cs" | "csharp" => vf_slang::Frontend::VfeCsharp,
-            "slang" => vf_slang::Frontend::Slang,
-            _ => vf_slang::Frontend::Auto,
-        };
         CompileOptions {
             files: self.files.clone(),
             top: self.top.clone(),
@@ -122,7 +128,7 @@ impl SourceArgs {
             include_dirs: self.include_dirs.clone(),
             params: self.params.clone(),
             formal_mode: !self.no_formal,
-            frontend,
+            frontend: parse_frontend_flag(self.frontend.as_str()),
         }
     }
 
@@ -134,6 +140,8 @@ impl SourceArgs {
         let mut m = self.compile_raw()?;
         if self.multiclock || has_multiple_clocks(&m) {
             clk2fflogic(&mut m);
+        } else {
+            sync_single_clock_props(&mut m);
         }
         if m.ffs.iter().any(|f| f.async_reset.is_some()) {
             async2sync(&mut m);
@@ -311,6 +319,12 @@ enum Commands {
         /// Write VCD counterexample if designs diverge
         #[arg(long)]
         vcd: Option<PathBuf>,
+        /// Elaboration frontend for gold design
+        #[arg(long, value_parser = ["auto", "vfe", "vfe-rs", "vfe-cpp", "vfe-cs", "rust", "cpp", "csharp", "slang"], default_value = "auto")]
+        gold_frontend: String,
+        /// Elaboration frontend for gate design
+        #[arg(long, value_parser = ["auto", "vfe", "vfe-rs", "vfe-cpp", "vfe-cs", "rust", "cpp", "csharp", "slang"], default_value = "auto")]
+        gate_frontend: String,
     },
     /// Questa PropCheck vacuity check: verify assertion antecedents/guards are actually reachable
     Vacuity {
@@ -890,7 +904,20 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let builder = std::thread::Builder::new()
+        .name("vf-main".into())
+        .stack_size(32 * 1024 * 1024);
+    let res = match builder.spawn(run) {
+        Ok(handle) => match handle.join() {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("veloformal error: worker thread panicked");
+                return ExitCode::from(2);
+            }
+        },
+        Err(_) => run(),
+    };
+    match res {
         Ok(code) => code,
         Err(err) => {
             eprintln!("veloformal error: {err:#}");
@@ -1136,22 +1163,32 @@ fn run() -> Result<ExitCode> {
                         },
                     )?,
                     _ => {
-                        let k_res = run_kinduction(
+                        let (k_res, unproved) = run_kinduction_with_unproved(
                             &module,
                             &ProveConfig {
                                 max_k: depth,
                                 solver: solver.clone(),
                             },
+                            None,
                         )?;
                         match k_res {
-                            ProveOutcome::Unknown { .. } => run_pdr(
-                                &module,
-                                &PdrConfig {
-                                    smt_solver: solver,
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap_or(k_res),
+                            ProveOutcome::Unknown { .. } => {
+                                let pdr_mod = if !unproved.is_empty() {
+                                    std::borrow::Cow::Owned(reduce_to_unproved_asserts(
+                                        &module, &unproved,
+                                    ))
+                                } else {
+                                    std::borrow::Cow::Borrowed(&module)
+                                };
+                                run_pdr(
+                                    &pdr_mod,
+                                    &PdrConfig {
+                                        smt_solver: solver,
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap_or(k_res)
+                            }
                             other => other,
                         }
                     }
@@ -1336,11 +1373,15 @@ fn run() -> Result<ExitCode> {
             depth,
             solver,
             vcd: vcd_path,
+            gold_frontend,
+            gate_frontend,
         } => {
             let mut g_opts = CompileOptions::for_files(gold);
             g_opts.top = gold_top;
+            g_opts.frontend = parse_frontend_flag(&gold_frontend);
             let mut t_opts = CompileOptions::for_files(gate);
             t_opts.top = gate_top;
+            t_opts.frontend = parse_frontend_flag(&gate_frontend);
             let mut gold_mod = compile_to_ir(&g_opts)?;
             let mut gate_mod = compile_to_ir(&t_opts)?;
             if gold_mod.ffs.iter().any(|f| f.async_reset.is_some()) {
@@ -2277,22 +2318,35 @@ fn run() -> Result<ExitCode> {
                             },
                         )?,
                         _ => {
-                            let k = run_kinduction(
+                            let (k_res, unproved) = vf_engine::kind::run_kinduction_with_unproved(
                                 &lowered.module,
                                 &ProveConfig {
                                     max_k: depth,
                                     solver: solver.clone(),
                                 },
+                                None,
                             )?;
-                            match k {
-                                ProveOutcome::Unknown { .. } => run_pdr(
-                                    &lowered.module,
-                                    &PdrConfig {
-                                        smt_solver: solver.clone(),
-                                        ..Default::default()
-                                    },
-                                )
-                                .unwrap_or(k),
+                            match k_res {
+                                ProveOutcome::Unknown { .. } => {
+                                    let pdr_mod = if !unproved.is_empty() {
+                                        std::borrow::Cow::Owned(
+                                            vf_engine::kind::reduce_to_unproved_asserts(
+                                                &lowered.module,
+                                                &unproved,
+                                            ),
+                                        )
+                                    } else {
+                                        std::borrow::Cow::Borrowed(&lowered.module)
+                                    };
+                                    run_pdr(
+                                        &pdr_mod,
+                                        &PdrConfig {
+                                            smt_solver: solver.clone(),
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .unwrap_or(k_res)
+                                }
                                 other => other,
                             }
                         }

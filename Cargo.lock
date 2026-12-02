@@ -341,7 +341,6 @@ dependencies = [
 [[package]]
 name = "vfe-rs"
 version = "0.1.0"
-source = "git+https://github.com/jeffadickson/velosim-frontend.git?branch=main#394c19316e03dc8c67cf8363faf35e87ea44e217"
 
 [[package]]
 name = "windows-link"

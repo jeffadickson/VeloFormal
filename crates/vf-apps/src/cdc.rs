@@ -426,6 +426,8 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
         let mut prepared = raw.clone();
         if vf_ir::passes::has_multiple_clocks(&prepared) {
             vf_ir::passes::clk2fflogic(&mut prepared);
+        } else {
+            vf_ir::passes::sync_single_clock_props(&mut prepared);
         }
         if prepared.ffs.iter().any(|f| f.async_reset.is_some()) {
             vf_ir::passes::async2sync(&mut prepared);

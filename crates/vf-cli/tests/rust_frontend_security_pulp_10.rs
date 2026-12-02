@@ -32,9 +32,17 @@ fn solver() -> &'static str {
     }
 }
 
+fn active_frontend() -> String {
+    std::env::var("VF_FRONTEND").unwrap_or_else(|_| "rust".to_string())
+}
+
+const PULP_SHARED_INC: &str =
+    "examples/27_industry_silicon_formal_benchmarks/04_pulp_common_cells/include";
+
 fn check_vfc_and_cameo(extra_args: &[&str], vfc: &str, cameo: &str, depth: &str) {
+    let fe = active_frontend();
     for spec in [vfc, cameo] {
-        let mut args = vec!["contract", "--frontend", "rust"];
+        let mut args = vec!["contract", "--frontend", &fe];
         args.extend_from_slice(extra_args);
         args.extend_from_slice(&["--spec", spec, "--solver", solver(), "--depth", depth, "--vacuity"]);
         let (code, out) = run_vf(&args);
@@ -77,7 +85,7 @@ fn ex40_05_prim_diff_decode_vfc_cameo_rust_frontend() {
 fn ex40_06_cc_edge_detect_vfc_cameo_rust_frontend() {
     let d = "examples/40_rust_frontend_security_pulp_10/06_cc_edge_detect";
     let inc = "examples/40_rust_frontend_security_pulp_10/include";
-    check_vfc_and_cameo(&["-I", inc, &format!("{d}/tc_sync.sv"), &format!("{d}/cc_sync_wedge.sv"), &format!("{d}/cc_edge_detect.sv"), "--top", "cc_edge_detect"], &format!("{d}/cc_edge_detect.vfc"), &format!("{d}/cc_edge_detect.cameo"), "8");
+    check_vfc_and_cameo(&["-I", inc, "-I", PULP_SHARED_INC, &format!("{d}/tc_sync.sv"), &format!("{d}/cc_sync_wedge.sv"), &format!("{d}/cc_edge_detect.sv"), "--top", "cc_edge_detect"], &format!("{d}/cc_edge_detect.vfc"), &format!("{d}/cc_edge_detect.cameo"), "8");
 }
 
 #[test]
@@ -90,19 +98,19 @@ fn ex40_07_cc_heaviside_vfc_cameo_rust_frontend() {
 fn ex40_08_cc_lfsr_8bit_vfc_cameo_rust_frontend() {
     let d = "examples/40_rust_frontend_security_pulp_10/08_cc_lfsr_8bit";
     let inc = "examples/40_rust_frontend_security_pulp_10/include";
-    check_vfc_and_cameo(&["-I", inc, "-D", "COMMON_CELLS_ASSERTS_OFF", &format!("{d}/cc_lfsr_8bit.sv"), "--top", "cc_lfsr_8bit"], &format!("{d}/cc_lfsr_8bit.vfc"), &format!("{d}/cc_lfsr_8bit.cameo"), "8");
+    check_vfc_and_cameo(&["-I", inc, "-I", PULP_SHARED_INC, "-D", "COMMON_CELLS_ASSERTS_OFF", &format!("{d}/cc_lfsr_8bit.sv"), "--top", "cc_lfsr_8bit"], &format!("{d}/cc_lfsr_8bit.vfc"), &format!("{d}/cc_lfsr_8bit.cameo"), "8");
 }
 
 #[test]
 fn ex40_09_cc_lfsr_16bit_vfc_cameo_rust_frontend() {
     let d = "examples/40_rust_frontend_security_pulp_10/09_cc_lfsr_16bit";
     let inc = "examples/40_rust_frontend_security_pulp_10/include";
-    check_vfc_and_cameo(&["-I", inc, "-D", "COMMON_CELLS_ASSERTS_OFF", "-G", "Width=8", &format!("{d}/cc_lfsr_16bit.sv"), "--top", "cc_lfsr_16bit"], &format!("{d}/cc_lfsr_16bit.vfc"), &format!("{d}/cc_lfsr_16bit.cameo"), "8");
+    check_vfc_and_cameo(&["-I", inc, "-I", PULP_SHARED_INC, "-D", "COMMON_CELLS_ASSERTS_OFF", "-G", "Width=8", &format!("{d}/cc_lfsr_16bit.sv"), "--top", "cc_lfsr_16bit"], &format!("{d}/cc_lfsr_16bit.vfc"), &format!("{d}/cc_lfsr_16bit.cameo"), "8");
 }
 
 #[test]
 fn ex40_10_cc_fall_through_reg_vfc_cameo_rust_frontend() {
     let d = "examples/40_rust_frontend_security_pulp_10/10_cc_fall_through_reg";
     let inc = "examples/40_rust_frontend_security_pulp_10/include";
-    check_vfc_and_cameo(&["-I", inc, "-D", "COMMON_CELLS_ASSERTS_OFF", &format!("{d}/cc_pkg.sv"), &format!("{d}/cc_fifo.sv"), &format!("{d}/cc_fall_through_register.sv"), "--top", "cc_fall_through_register"], &format!("{d}/cc_fall_through_register.vfc"), &format!("{d}/cc_fall_through_register.cameo"), "8");
+    check_vfc_and_cameo(&["-I", inc, "-I", PULP_SHARED_INC, "-D", "COMMON_CELLS_ASSERTS_OFF", &format!("{d}/cc_pkg.sv"), &format!("{d}/cc_fifo.sv"), &format!("{d}/cc_fall_through_register.sv"), "--top", "cc_fall_through_register"], &format!("{d}/cc_fall_through_register.vfc"), &format!("{d}/cc_fall_through_register.cameo"), "8");
 }

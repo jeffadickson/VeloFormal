@@ -259,7 +259,10 @@ fn test_interactive_html_waveform_and_backtrace_debugger() {
 fn test_mcp_vip_and_compose_tools() {
     let root = repo_root();
     let dir = root.join("examples/24_hierarchical_compose");
-    let mcp_bin = vf_bin().parent().unwrap().join("vf-mcp");
+    let mcp_bin = vf_bin()
+        .parent()
+        .unwrap()
+        .join(if cfg!(windows) { "vf-mcp.exe" } else { "vf-mcp" });
     if !mcp_bin.exists() {
         let status = Command::new("cargo")
             .args(["build", "-p", "vf-mcp"])

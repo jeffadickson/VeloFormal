@@ -8,10 +8,16 @@ pub fn resolve_self_slices(module: &mut Module) {
     for idx in 0..module.comb.len() {
         let sig = module.comb[idx].signal;
         let width = module.signal(sig).width;
+        let start_exprs = module.exprs.len();
         // Repeatedly extract bit-slices of `sig` from its current expression and substitute.
         for _ in 0..=width {
             let root = module.comb[idx].value;
-            let bit_map = extract_bit_slices(module, root);
+            let mut bit_map = extract_bit_slices(module, root);
+            // Only substitute `(hi, lo) -> rep` when `rep` itself does not depend on any
+            // overlapping bit-range of `sig` (otherwise substitution duplicates self-refs exponentially).
+            bit_map.retain(|&(hi, lo), &mut rep| {
+                !expr_references_sig_range(module, rep, sig, hi, lo)
+            });
             if bit_map.is_empty() {
                 break;
             }
@@ -21,6 +27,9 @@ pub fn resolve_self_slices(module: &mut Module) {
                 break;
             }
             module.comb[idx].value = replaced;
+            if module.exprs.len().saturating_sub(start_exprs) > 32768 {
+                break;
+            }
         }
     }
 
@@ -192,17 +201,56 @@ fn collect_concat_leaves(
     lsb_offset: u32,
     out: &mut Vec<(u32, u32, ExprId)>,
 ) {
-    let w = module.width(expr);
-    if let ExprKind::Concat(parts) = &module.expr(expr).kind {
-        let mut cur_hi = lsb_offset + w;
-        for &p in parts {
-            let pw = module.width(p);
-            cur_hi -= pw;
-            collect_concat_leaves(module, p, cur_hi, out);
+    let mut stack = vec![(expr, lsb_offset)];
+    while let Some((cur, off)) = stack.pop() {
+        let w = module.width(cur);
+        if let ExprKind::Concat(parts) = &module.expr(cur).kind {
+            let mut cur_hi = off + w;
+            let mut children = Vec::with_capacity(parts.len());
+            for &p in parts {
+                let pw = module.width(p);
+                cur_hi -= pw;
+                children.push((p, cur_hi));
+            }
+            for ch in children.into_iter().rev() {
+                stack.push(ch);
+            }
+        } else {
+            out.push((off + w - 1, off, cur));
         }
-    } else {
-        out.push((lsb_offset + w - 1, lsb_offset, expr));
     }
+}
+
+fn expr_references_sig_range(
+    module: &Module,
+    root: ExprId,
+    target: SignalId,
+    hi: u32,
+    lo: u32,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match &module.expr(id).kind {
+            ExprKind::Signal(s) if *s == target => return true,
+            ExprKind::Slice {
+                expr: inner,
+                hi: s_hi,
+                lo: s_lo,
+            } if matches!(module.expr(*inner).kind, ExprKind::Signal(s) if s == target) => {
+                if *s_hi >= lo && *s_lo <= hi {
+                    return true;
+                }
+            }
+            other => {
+                for_each_child(other, |c| stack.push(c));
+            }
+        }
+    }
+    false
 }
 
 fn expr_has_slice_of(module: &Module, root: ExprId, target: SignalId) -> bool {
@@ -290,14 +338,17 @@ fn collect_slices(
     lsb_offset: u32,
     map: &mut HashMap<(u32, u32), ExprId>,
 ) {
-    let w = module.width(expr);
-    map.insert((lsb_offset + w - 1, lsb_offset), expr);
-    if let ExprKind::Concat(parts) = &module.expr(expr).kind {
-        let mut cur_hi = lsb_offset + w;
-        for &p in parts {
-            let pw = module.width(p);
-            cur_hi -= pw;
-            collect_slices(module, p, cur_hi, map);
+    let mut stack = vec![(expr, lsb_offset)];
+    while let Some((cur, off)) = stack.pop() {
+        let w = module.width(cur);
+        map.insert((off + w - 1, off), cur);
+        if let ExprKind::Concat(parts) = &module.expr(cur).kind {
+            let mut cur_hi = off + w;
+            for &p in parts {
+                let pw = module.width(p);
+                cur_hi -= pw;
+                stack.push((p, cur_hi));
+            }
         }
     }
 }
@@ -999,5 +1050,58 @@ fn apply_signal_subst(module: &mut Module, subst: &HashMap<SignalId, ExprId>) {
     for p in &mut module.properties {
         p.cond = remap[p.cond.0];
         p.en = remap[p.en.0];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CombAssign, SignalKind};
+
+    #[test]
+    fn resolve_self_slices_ignores_overlapping_self_refs_without_blowup() {
+        let mut m = Module::new("self_slice_guard");
+        let in_a = m.add_signal("in_a", 8, false, SignalKind::Input);
+        let sig = m.add_signal("w", 16, false, SignalKind::Wire);
+        let sig_e = m.sig_expr(sig);
+        let in_e = m.sig_expr(in_a);
+        let hi_self = m.slice(sig_e, 15, 8);
+        let lo_self = m.slice(sig_e, 7, 0);
+        let hi_expr = m.intern(8, ExprKind::Or(hi_self, in_e));
+        let lo_expr = m.intern(8, ExprKind::Or(lo_self, in_e));
+        let root = m.concat(vec![hi_expr, lo_expr]);
+        m.comb.push(CombAssign {
+            signal: sig,
+            value: root,
+        });
+        let before = m.exprs.len();
+        resolve_self_slices(&mut m);
+        assert!(
+            m.exprs.len() <= before + 64,
+            "self-referential slices must not blow up expression arena: before={before} after={}",
+            m.exprs.len()
+        );
+    }
+
+    #[test]
+    fn resolve_self_slices_forwards_disjoint_slices() {
+        let mut m = Module::new("disjoint_slice_fwd");
+        let in_a = m.add_signal("in_a", 8, false, SignalKind::Input);
+        let sig = m.add_signal("w", 16, false, SignalKind::Wire);
+        let sig_e = m.sig_expr(sig);
+        let in_e = m.sig_expr(in_a);
+        let lo_ref = m.slice(sig_e, 7, 0);
+        let not_in = m.not(in_e);
+        let hi_part = m.intern(8, ExprKind::Xor(lo_ref, not_in));
+        let root = m.concat(vec![hi_part, in_e]);
+        m.comb.push(CombAssign {
+            signal: sig,
+            value: root,
+        });
+        resolve_self_slices(&mut m);
+        assert!(
+            !expr_references_sig_range(&m, m.comb[0].value, sig, 15, 0),
+            "disjoint slice reference should be eliminated"
+        );
     }
 }

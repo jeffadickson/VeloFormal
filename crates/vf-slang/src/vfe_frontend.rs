@@ -111,6 +111,10 @@ pub fn elaborate_vfe_rs(opts: &CompileOptions) -> Result<ElaboratedDesign> {
     }
 
     let tree_refs: Vec<&SyntaxTree> = trees.iter().collect();
+    if trees.iter().any(|t| t.diagnostics().has_errors()) {
+        let diag_msg: String = trees.iter().map(|t| t.format_diagnostics()).collect();
+        bail!("vfe-rs parse failed:\n{}", diag_msg.trim());
+    }
     let db = UhdmElaborator::elaborate(&tree_refs, &eopts);
     if !db.elaboration_errors().is_empty() {
         bail!(
@@ -210,27 +214,39 @@ pub fn elaborate_external_uhdm(
     let mut cmd = match backend {
         ExternalUhdmFrontend::Cpp => {
             let bin = std::env::var("VFE_CPP")
+                .or_else(|_| std::env::var("VF_SLANG_CPP"))
                 .map(PathBuf::from)
                 .ok()
-                .or_else(|| find_velosim_root().map(|r| r.join("cpp/build/vfe-cpp")))
+                .or_else(|| {
+                    let r = find_velosim_root()?;
+                    let candidates = [
+                        r.join("cpp/build/vfe-cpp.exe"),
+                        r.join("cpp/build/Release/vfe-cpp.exe"),
+                        r.join("cpp/build/vfe-cpp"),
+                    ];
+                    candidates.into_iter().find(|p| p.is_file())
+                })
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| PathBuf::from("vfe-cpp"));
             Command::new(bin)
         }
         ExternalUhdmFrontend::Csharp => {
-            let explicit = std::env::var("VFE_CS").map(PathBuf::from).ok();
+            let explicit = std::env::var("VFE_CS")
+                .or_else(|_| std::env::var("VF_SLANG_CS"))
+                .map(PathBuf::from)
+                .ok();
             let candidate = explicit
                 .or_else(|| {
                     let root = find_velosim_root()?;
-                    let aot = root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/linux-x64/publish/vfe-cs-aot");
-                    if aot.is_file() {
-                        return Some(aot);
-                    }
-                    let rel_dll = root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/vfe-cs.dll");
-                    if rel_dll.is_file() {
-                        return Some(rel_dll);
-                    }
-                    Some(root.join("csharp/src/Vfe.Cli/bin/Debug/net11.0/vfe-cs.dll"))
+                    let candidates = [
+                        root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/win-x64/publish/vfe-cs-aot.exe"),
+                        root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/win-x64/publish/slang-cs-aot.exe"),
+                        root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/win-x64/publish/vfe-cs.exe"),
+                        root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/linux-x64/publish/vfe-cs-aot"),
+                        root.join("csharp/src/Vfe.Cli/bin/Release/net11.0/vfe-cs.dll"),
+                        root.join("csharp/src/Vfe.Cli/bin/Debug/net11.0/vfe-cs.dll"),
+                    ];
+                    candidates.into_iter().find(|p| p.is_file())
                 })
                 .filter(|p| p.is_file())
                 .ok_or_else(|| {
@@ -259,15 +275,18 @@ pub fn elaborate_external_uhdm(
         cmd.arg(format!("-D{d}"));
     }
     for inc in &opts.include_dirs {
-        cmd.arg("-I").arg(inc);
+        cmd.arg("-I")
+            .arg(crate::strip_win_verbatim(inc.to_string_lossy().into_owned()));
     }
     for inc in &extra_inc_dirs {
-        cmd.arg("-I").arg(inc);
+        cmd.arg("-I")
+            .arg(crate::strip_win_verbatim(inc.to_string_lossy().into_owned()));
     }
     for f in &opts.files {
         if let Some(p) = f.parent() {
             if !p.as_os_str().is_empty() {
-                cmd.arg("-I").arg(p);
+                cmd.arg("-I")
+                    .arg(crate::strip_win_verbatim(p.to_string_lossy().into_owned()));
             }
         }
     }
@@ -282,7 +301,7 @@ pub fn elaborate_external_uhdm(
         }
     }
     for f in &resolved_files {
-        cmd.arg(f);
+        cmd.arg(crate::strip_win_verbatim(f.to_string_lossy().into_owned()));
     }
 
     let output = cmd.output().map_err(|e| {
@@ -373,10 +392,62 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
         local_array_meta: Vec::new(),
     };
 
-    // Pass 1a: collect functions from all elaborated packages
+    // Pass 1a: collect functions from all elaborated packages and compilation-unit ($unit) scope
+    let design_node = db.node(design_id);
+    for &fid in design_node.get_list_field("Task_funcs") {
+        let fn_node = db.node(fid);
+        if fn_node.object_type() == UhdmObjectType::Function {
+            if let Some(fname) = fn_node.get_string_field("VpiName") {
+                let (w, s) = fn_node
+                    .get_ref_field("Return")
+                    .map(|r| {
+                        let (rw, rs, _, _) = conv.decl_width_signed_range(r);
+                        (rw, rs)
+                    })
+                    .unwrap_or((32, false));
+                let params: Vec<String> = fn_node
+                    .get_list_field("Io_decls")
+                    .iter()
+                    .filter_map(|&io| {
+                        let pname = db.node(io).get_string_field("VpiName")?.to_string();
+                        conv.record_struct_fields(&pname, io);
+                        Some(pname)
+                    })
+                    .collect();
+                let locals: Vec<(String, u32, bool, Option<UhdmNodeId>)> = fn_node
+                    .get_list_field("Variables")
+                    .iter()
+                    .filter_map(|&vid| {
+                        let vn = db.node(vid);
+                        let vname = vn.get_string_field("VpiName")?.to_string();
+                        conv.record_struct_fields(&vname, vid);
+                        let (vw, vs, _, _) = conv.decl_width_signed_range(vid);
+                        let vinit = vn.get_ref_field("Expr");
+                        Some((vname, vw.max(1), vs, vinit))
+                    })
+                    .collect();
+                let body = fn_node.get_ref_field("Stmt");
+                let meta = FuncMeta {
+                    width: w,
+                    signed: s,
+                    params,
+                    locals,
+                    body,
+                    scope_prefix: String::new(),
+                };
+                conv.funcs.entry(fname.to_string()).or_insert(meta);
+            }
+        }
+    }
     for &pkg_id in db.node(design_id).get_list_field("AllPackages") {
         let pkg = db.node(pkg_id);
         let pkg_name = pkg.get_string_field("VpiName").unwrap_or("").to_string();
+        let pkg_prefix = if pkg_name.is_empty() {
+            String::new()
+        } else {
+            format!("{pkg_name}.")
+        };
+        conv.collect_scope_params(pkg_id, &pkg_prefix, if pkg_name.is_empty() { None } else { Some(&pkg_name) });
         for &fid in pkg.get_list_field("Task_funcs") {
             let fn_node = db.node(fid);
             if fn_node.object_type() == UhdmObjectType::Function {
@@ -416,7 +487,7 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
                         params,
                         locals,
                         body,
-                        scope_prefix: String::new(),
+                        scope_prefix: pkg_prefix.clone(),
                     };
                     if !pkg_name.is_empty() {
                         conv.funcs.insert(format!("{pkg_name}::{fname}"), meta.clone());
@@ -712,6 +783,29 @@ impl<'a> UhdmToAst<'a> {
         }
         let ts_id = self.unwrap_typespec(raw_ts_id);
         let ts = self.db.node(ts_id);
+        if ts.object_type() == UhdmObjectType::UnionTypespec {
+            for &mid in ts.get_list_field("Members") {
+                let mn = self.db.node(mid);
+                let mname = mn.get_string_field("VpiName").unwrap_or("").to_string();
+                let mts = mn.get_ref_field("Typespec");
+                let mw = mts
+                    .map(|t| self.typespec_width_signed_range(t).0)
+                    .unwrap_or(1)
+                    .max(1);
+                if !mname.is_empty() {
+                    let key = if field_prefix.is_empty() {
+                        mname
+                    } else {
+                        format!("{field_prefix}.{mname}")
+                    };
+                    fmap.insert(key.clone(), (base_lo + mw - 1, base_lo));
+                    if let Some(sub_ts) = mts {
+                        self.collect_struct_fields_rec(sub_ts, &key, base_lo, fmap, depth + 1);
+                    }
+                }
+            }
+            return;
+        }
         if ts.object_type() != UhdmObjectType::StructTypespec {
             return;
         }
@@ -822,8 +916,8 @@ impl<'a> UhdmToAst<'a> {
                     existing.attrs.push(a);
                 }
             }
-            if !is_net {
-                existing.is_net = false;
+            if is_net {
+                existing.is_net = true;
             }
             let meta = self.sig_meta.entry(full_name).or_insert(SigMeta {
                 width: w,
@@ -863,21 +957,28 @@ impl<'a> UhdmToAst<'a> {
         });
     }
 
-    fn collect_decls_scope(&mut self, scope_id: UhdmNodeId, prefix: &str, is_top: bool) {
+    fn collect_scope_params(&mut self, scope_id: UhdmNodeId, prefix: &str, pkg_name: Option<&str>) {
         let node = self.db.node(scope_id);
 
         // Parameters (for constant lookup if referenced by name)
         for &pid in node.get_list_field("Parameters") {
             let pn = self.db.node(pid);
             if let Some(pname) = pn.get_string_field("VpiName") {
-                let full = format!("{prefix}{pname}");
                 if let Some(vstr) = pn.get_string_field("VpiValue") {
                     if let Some(sval) = vstr.strip_prefix("STRING:") {
-                        self.string_params.insert(full, sval.to_string());
+                        if let Some(pkg) = pkg_name {
+                            self.string_params.insert(format!("{pkg}::{pname}"), sval.to_string());
+                            self.string_params.entry(pname.to_string()).or_insert_with(|| sval.to_string());
+                        }
+                        self.string_params.insert(format!("{prefix}{pname}"), sval.to_string());
                     } else {
                         let sz = pn.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
-                        let (w, s, bits) = parse_vpi_value_bits(vstr, sz, self.const_node_signed(pid));
-                        self.params.insert(full, (w, s, bits));
+                        let val = parse_vpi_value_bits(vstr, sz, self.const_node_signed(pid));
+                        if let Some(pkg) = pkg_name {
+                            self.params.insert(format!("{pkg}::{pname}"), val.clone());
+                            self.params.entry(pname.to_string()).or_insert_with(|| val.clone());
+                        }
+                        self.params.insert(format!("{prefix}{pname}"), val);
                     }
                 }
             }
@@ -887,20 +988,32 @@ impl<'a> UhdmToAst<'a> {
             if let (Some(lhs), Some(rhs)) = (pan.get_ref_field("Lhs"), pan.get_ref_field("Rhs")) {
                 if let Some(pname) = self.db.node(lhs).get_string_field("VpiName") {
                     if let Some(vstr) = self.db.node(rhs).get_string_field("VpiValue") {
-                        let full = format!("{prefix}{pname}");
                         if let Some(sval) = vstr.strip_prefix("STRING:") {
-                            self.string_params.insert(full, sval.to_string());
+                            if let Some(pkg) = pkg_name {
+                                self.string_params.insert(format!("{pkg}::{pname}"), sval.to_string());
+                                self.string_params.entry(pname.to_string()).or_insert_with(|| sval.to_string());
+                            }
+                            self.string_params.insert(format!("{prefix}{pname}"), sval.to_string());
                         } else {
                             let rn = self.db.node(rhs);
                             let sz = rn.get_int_field("VpiSize").unwrap_or(32).max(1) as u32;
                             let is_signed = self.const_node_signed(lhs) || self.const_node_signed(rhs);
-                            let (w, s, bits) = parse_vpi_value_bits(vstr, sz, is_signed);
-                            self.params.insert(full, (w, s, bits));
+                            let val = parse_vpi_value_bits(vstr, sz, is_signed);
+                            if let Some(pkg) = pkg_name {
+                                self.params.insert(format!("{pkg}::{pname}"), val.clone());
+                                self.params.entry(pname.to_string()).or_insert_with(|| val.clone());
+                            }
+                            self.params.insert(format!("{prefix}{pname}"), val);
                         }
                     }
                 }
             }
         }
+    }
+
+    fn collect_decls_scope(&mut self, scope_id: UhdmNodeId, prefix: &str, is_top: bool) {
+        self.collect_scope_params(scope_id, prefix, None);
+        let node = self.db.node(scope_id);
 
         // Module Ports (UhdmElaborator stores ANSI/non-ANSI module ports in `Ports`)
         for &port_id in node.get_list_field("Ports") {
@@ -912,8 +1025,9 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             if let Some(name) = pn.get_string_field("VpiName") {
+                let raw_dir = pn.get_int_field("VpiDirection").unwrap_or(0) as i32;
                 let dir = if is_top {
-                    match pn.get_int_field("VpiDirection").unwrap_or(0) as i32 {
+                    match raw_dir {
                         VPI_INPUT => "input",
                         VPI_OUTPUT => "output",
                         VPI_INOUT => "inout",
@@ -940,7 +1054,7 @@ impl<'a> UhdmToAst<'a> {
                     dir.to_string(),
                     None,
                     attrs,
-                    false,
+                    matches!(raw_dir, VPI_INPUT | VPI_INOUT),
                     rl,
                     rr,
                 );
@@ -951,8 +1065,9 @@ impl<'a> UhdmToAst<'a> {
         for &io_id in node.get_list_field("Io_decls") {
             let ion = self.db.node(io_id);
             if let Some(name) = ion.get_string_field("VpiName") {
+                let raw_dir = ion.get_int_field("VpiDirection").unwrap_or(0) as i32;
                 let dir = if is_top {
-                    match ion.get_int_field("VpiDirection").unwrap_or(0) as i32 {
+                    match raw_dir {
                         VPI_INPUT => "input",
                         VPI_OUTPUT => "output",
                         VPI_INOUT => "inout",
@@ -972,7 +1087,7 @@ impl<'a> UhdmToAst<'a> {
                     dir.to_string(),
                     None,
                     attrs,
-                    false,
+                    matches!(raw_dir, VPI_INPUT | VPI_INOUT),
                     rl,
                     rr,
                 );
@@ -1170,10 +1285,12 @@ impl<'a> UhdmToAst<'a> {
                             continue;
                         }
                         if let Some(name) = vn.get_string_field("VpiName") {
+                            let full = format!("{bprefix}{name}");
                             let (w, s, rl, rr) = self.decl_width_signed_range(vid);
                             let attrs = self.extract_attrs(vid);
+                            self.record_struct_fields(&full, vid);
                             self.register_signal(
-                                format!("{bprefix}{name}"),
+                                full,
                                 w,
                                 s,
                                 "internal".to_string(),
@@ -1307,6 +1424,24 @@ impl<'a> UhdmToAst<'a> {
                 }
                 for i in 0..lhs_mm.depth {
                     let l_idx = (lhs_mm.low_index + i as i32) as u32;
+                    let elem_rhs = if rhs.width() >= lhs_mm.depth * lhs_mm.data_width && lhs_mm.depth > 1 {
+                        let lo = (i as u32) * lhs_mm.data_width;
+                        let hi = lo + lhs_mm.data_width - 1;
+                        Expr::RangeSelect {
+                            width: lhs_mm.data_width,
+                            signed: rhs.is_signed(),
+                            value: Box::new(rhs.clone()),
+                            sel_kind: "simple".to_string(),
+                            left_const: Some(hi as i64),
+                            right_const: Some(lo as i64),
+                            left: None,
+                            right: None,
+                            range_left: Some((rhs.width() as i64) - 1),
+                            range_right: Some(0),
+                        }
+                    } else {
+                        rhs.clone()
+                    };
                     let lhs_elem = Expr::MemSelect {
                         width: lhs_mm.data_width,
                         signed: lhs_mm.signed,
@@ -1322,10 +1457,57 @@ impl<'a> UhdmToAst<'a> {
                     };
                     self.assigns.push(ContAssign {
                         lhs: lhs_elem,
-                        rhs: rhs.clone(),
+                        rhs: elem_rhs,
                         loc: loc.clone(),
                     });
                 }
+                return;
+            }
+        }
+        if let Expr::Ref { name: ref rhs_name, .. } = rhs {
+            if let Some(rhs_mm) = self.mem_meta.get(rhs_name).cloned() {
+                let total_w = rhs_mm.depth * rhs_mm.data_width;
+                let elems: Vec<Expr> = (0..rhs_mm.depth)
+                    .rev()
+                    .map(|i| {
+                        let r_idx = (rhs_mm.low_index + i as i32) as u32;
+                        Expr::MemSelect {
+                            width: rhs_mm.data_width,
+                            signed: rhs_mm.signed,
+                            value: Box::new(rhs.clone()),
+                            selector: Box::new(Expr::Const {
+                                width: 32,
+                                signed: true,
+                                bits: format!("{r_idx:032b}"),
+                                mask_z: None,
+                                mask_xz: None,
+                                fill_bit: None,
+                            }),
+                        }
+                    })
+                    .collect();
+                let mut packed_rhs = if elems.len() == 1 {
+                    elems.into_iter().next().unwrap()
+                } else {
+                    Expr::Concat {
+                        width: total_w.max(1),
+                        signed: false,
+                        operands: elems,
+                    }
+                };
+                let lhs_w = lhs.width();
+                if packed_rhs.width() != lhs_w && lhs_w > 0 {
+                    packed_rhs = Expr::Conv {
+                        width: lhs_w,
+                        signed: rhs_mm.signed,
+                        operand: Box::new(packed_rhs),
+                    };
+                }
+                self.assigns.push(ContAssign {
+                    lhs,
+                    rhs: packed_rhs,
+                    loc,
+                });
                 return;
             }
         }
@@ -1530,6 +1712,11 @@ impl<'a> UhdmToAst<'a> {
                 };
                 let saved_local_vars = self.local_scope_vars.len();
                 let saved_local_arrays = self.local_array_meta.len();
+                let mut saved_local_structs: Vec<(
+                    String,
+                    Option<HashMap<String, (u32, u32)>>,
+                    Option<SigMeta>,
+                )> = Vec::new();
                 let mut items = Vec::new();
                 for &vid in n.get_list_field("Variables") {
                     let vn = self.db.node(vid);
@@ -1577,6 +1764,21 @@ impl<'a> UhdmToAst<'a> {
                             propagate_context_width(&mut e, w);
                             e
                         });
+                        saved_local_structs.push((
+                            vname.to_string(),
+                            self.struct_fields.get(vname).cloned(),
+                            self.sig_meta.get(vname).cloned(),
+                        ));
+                        self.record_struct_fields(vname, vid);
+                        self.sig_meta.insert(
+                            vname.to_string(),
+                            SigMeta {
+                                width: w.max(1),
+                                signed,
+                                range_left: Some((w.max(1) as i64) - 1),
+                                range_right: Some(0),
+                            },
+                        );
                         self.local_scope_vars.push(vname.to_string());
                         items.push(Stmt::VarDecl {
                             name: vname.to_string(),
@@ -1591,6 +1793,18 @@ impl<'a> UhdmToAst<'a> {
                 }
                 self.local_scope_vars.truncate(saved_local_vars);
                 self.local_array_meta.truncate(saved_local_arrays);
+                for (nm, prev_fields, prev_meta) in saved_local_structs.into_iter().rev() {
+                    if let Some(f) = prev_fields {
+                        self.struct_fields.insert(nm.clone(), f);
+                    } else {
+                        self.struct_fields.remove(&nm);
+                    }
+                    if let Some(m) = prev_meta {
+                        self.sig_meta.insert(nm, m);
+                    } else {
+                        self.sig_meta.remove(&nm);
+                    }
+                }
                 Stmt::Block { label, items }
             }
             UhdmObjectType::EventControl => {
@@ -1907,6 +2121,10 @@ impl<'a> UhdmToAst<'a> {
             | UhdmObjectType::Assume
             | UhdmObjectType::Cover
             | UhdmObjectType::Restrict => self.lower_concurrent_assert(id, prefix),
+            UhdmObjectType::SysTaskCall
+            | UhdmObjectType::SysFuncCall
+            | UhdmObjectType::TaskCall
+            | UhdmObjectType::MethodTaskCall => Stmt::Empty,
             _ => Stmt::Unsupported { loc },
         }
     }
@@ -1942,7 +2160,7 @@ impl<'a> UhdmToAst<'a> {
         }
     }
 
-    fn eval_sva_bound(&mut self, id: UhdmNodeId) -> Option<u64> {
+    fn eval_sva_bound(&mut self, id: UhdmNodeId, prefix: &str) -> Option<u64> {
         let n = self.db.node(id);
         if n.object_type() == UhdmObjectType::Constant {
             if n.get_string_field("VpiDecompile") == Some("$")
@@ -1951,22 +2169,23 @@ impl<'a> UhdmToAst<'a> {
                 return None;
             }
         }
-        self.eval_const_i64(id).map(|v| v.max(0) as u64)
+        self.eval_const_i64_in_scope(id, prefix)
+            .map(|v| v.max(0) as u64)
     }
 
-    fn extract_sva_range(&mut self, id: UhdmNodeId) -> (u64, Option<u64>) {
+    fn extract_sva_range(&mut self, id: UhdmNodeId, prefix: &str) -> (u64, Option<u64>) {
         let n = self.db.node(id);
         if n.object_type() == UhdmObjectType::Range {
             let lo = n
                 .get_ref_field("Left_expr")
-                .and_then(|l| self.eval_sva_bound(l))
+                .and_then(|l| self.eval_sva_bound(l, prefix))
                 .unwrap_or(0);
             let hi = n
                 .get_ref_field("Right_expr")
-                .and_then(|r| self.eval_sva_bound(r));
+                .and_then(|r| self.eval_sva_bound(r, prefix));
             return (lo, hi);
         }
-        let v = self.eval_sva_bound(id).unwrap_or(0);
+        let v = self.eval_sva_bound(id, prefix).unwrap_or(0);
         (v, Some(v))
     }
 
@@ -1994,7 +2213,7 @@ impl<'a> UhdmToAst<'a> {
                         expr: lhs_expr,
                     });
                 }
-                let (d_min, d_max) = self.extract_sva_range(rng_id);
+                let (d_min, d_max) = self.extract_sva_range(rng_id, prefix);
                 let rhs_expr = self.lower_assertion_expr(rhs_id, prefix);
                 out.push(SeqElement {
                     delay_min: d_min,
@@ -2004,7 +2223,7 @@ impl<'a> UhdmToAst<'a> {
                 return;
             } else if ops.len() == 2 {
                 // Leading `##[lo:hi] rhs`
-                let (d_min, d_max) = self.extract_sva_range(ops[0]);
+                let (d_min, d_max) = self.extract_sva_range(ops[0], prefix);
                 let rhs_expr = self.lower_assertion_expr(ops[1], prefix);
                 out.push(SeqElement {
                     delay_min: d_min,
@@ -2180,7 +2399,7 @@ impl<'a> UhdmToAst<'a> {
                             VPI_NON_CONSEC_REPEAT_OP => "nonconsecutive",
                             _ => "consecutive",
                         };
-                        let (min, max) = self.extract_sva_range(ops[1]);
+                        let (min, max) = self.extract_sva_range(ops[1], prefix);
                         let rep = SeqRepetition {
                             kind: kind.to_string(),
                             min,
@@ -2321,21 +2540,8 @@ impl<'a> UhdmToAst<'a> {
             | UhdmObjectType::ArrayVar
             | UhdmObjectType::IoDecl => {
                 let raw = n.get_string_field("VpiName").unwrap_or("");
-                let local_cand = format!("{prefix}{raw}");
-                let is_local_var = self.local_scope_vars.iter().any(|v| v == raw);
-                let is_local_sig = self.sig_meta.contains_key(&local_cand)
-                    || self.mem_meta.contains_key(&local_cand);
-                if !is_local_var && !is_local_sig {
-                    if let Some((w, s, bits)) = self.resolve_param(raw, prefix) {
-                        return Expr::Const {
-                            width: w,
-                            signed: s,
-                            bits,
-                            mask_z: None,
-                            mask_xz: None,
-                            fill_bit: None,
-                        };
-                    }
+                if let Some(c_expr) = self.try_resolve_nonlocal_param_expr(raw, prefix) {
+                    return c_expr;
                 }
                 let name = self.resolve_signal_name(raw, prefix);
                 if let Some(mm) = self.lookup_local_array(&name) {
@@ -2486,6 +2692,8 @@ impl<'a> UhdmToAst<'a> {
                     } else {
                         self.lower_expr(ag, prefix)
                     }
+                } else if let Some(c_expr) = self.try_resolve_nonlocal_param_expr(raw_name, prefix) {
+                    c_expr
                 } else {
                     let resolved = self.resolve_signal_name(raw_name, prefix);
                     if let Some(mm) = self
@@ -2642,7 +2850,7 @@ impl<'a> UhdmToAst<'a> {
                     "$past" => args.first().map(|a| a.width()).unwrap_or(1),
                     "$rose" | "$fell" | "$stable" | "$changed" | "$initstate" | "$onehot"
                     | "$onehot0" | "$isunknown" => 1,
-                    "$clog2" | "$bits" | "$countones" => 32,
+                    "$clog2" | "$bits" | "$countones" | "$countbits" => 32,
                     _ => n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32,
                 };
                 Expr::Call {
@@ -2739,6 +2947,26 @@ impl<'a> UhdmToAst<'a> {
         }
     }
 
+    fn try_resolve_nonlocal_param_expr(&self, raw_name: &str, prefix: &str) -> Option<Expr> {
+        let local_cand = format!("{prefix}{raw_name}");
+        let is_local_var = self.local_scope_vars.iter().any(|v| v == raw_name);
+        let is_local_sig = self.sig_meta.contains_key(&local_cand)
+            || self.mem_meta.contains_key(&local_cand);
+        if !is_local_var && !is_local_sig {
+            if let Some((w, s, bits)) = self.resolve_param(raw_name, prefix) {
+                return Some(Expr::Const {
+                    width: w.max(1),
+                    signed: s,
+                    bits,
+                    mask_z: None,
+                    mask_xz: None,
+                    fill_bit: None,
+                });
+            }
+        }
+        None
+    }
+
     fn lower_select_base(&mut self, id: UhdmNodeId, raw_name: &str, prefix: &str) -> Expr {
         let n = self.db.node(id);
         if let Some(ag) = n.get_ref_field("Actual_group") {
@@ -2762,6 +2990,9 @@ impl<'a> UhdmToAst<'a> {
             }
             return self.lower_expr(ag, prefix);
         }
+        if let Some(c_expr) = self.try_resolve_nonlocal_param_expr(raw_name, prefix) {
+            return c_expr;
+        }
         let resolved = self.resolve_signal_name(raw_name, prefix);
         let meta = self.sig_meta.get(&resolved).cloned().unwrap_or(SigMeta {
             width: 32,
@@ -2779,15 +3010,100 @@ impl<'a> UhdmToAst<'a> {
     fn eval_const_i64_in_scope(&self, id: UhdmNodeId, prefix: &str) -> Option<i64> {
         let n = self.db.node(id);
         match n.object_type() {
+            UhdmObjectType::Constant => {
+                let v = n.get_string_field("VpiValue")?;
+                parse_vpi_value_i64(v)
+            }
             UhdmObjectType::Parameter | UhdmObjectType::RefObj => {
-                let raw = n.get_string_field("VpiName")?;
-                if let Some((_, _, bits)) = self.resolve_param(raw, prefix) {
-                    return i64::from_str_radix(&bits, 2).ok();
+                if let Some(raw) = n.get_string_field("VpiName") {
+                    if let Some((_, _, bits)) = self.resolve_param(raw, prefix) {
+                        return i64::from_str_radix(&bits, 2).ok();
+                    }
                 }
                 if let Some(v) = n.get_string_field("VpiValue") {
-                    return parse_vpi_value_i64(v);
+                    if let Some(parsed) = parse_vpi_value_i64(v) {
+                        return Some(parsed);
+                    }
+                }
+                if let Some(ag) = n.get_ref_field("Actual_group") {
+                    if ag != id {
+                        if let Some(val) = self.eval_const_i64_in_scope(ag, prefix) {
+                            return Some(val);
+                        }
+                    }
+                }
+                if let Some(ex) = n.get_ref_field("Expr") {
+                    if ex != id {
+                        return self.eval_const_i64_in_scope(ex, prefix);
+                    }
                 }
                 None
+            }
+            UhdmObjectType::Operation => {
+                let op = n.get_int_field("VpiOpType").unwrap_or(0) as i32;
+                let ops = n.get_list_field("Operands");
+                if ops.len() == 1 {
+                    let a = self.eval_const_i64_in_scope(ops[0], prefix)?;
+                    match op {
+                        VPI_MINUS_OP => Some(a.wrapping_neg()),
+                        VPI_PLUS_OP => Some(a),
+                        VPI_BIT_NEG_OP => Some(!a),
+                        VPI_NOT_OP => Some(i64::from(a == 0)),
+                        _ => None,
+                    }
+                } else if ops.len() == 2 {
+                    let a = self.eval_const_i64_in_scope(ops[0], prefix)?;
+                    let b = self.eval_const_i64_in_scope(ops[1], prefix)?;
+                    match op {
+                        VPI_ADD_OP => Some(a.wrapping_add(b)),
+                        VPI_SUB_OP => Some(a.wrapping_sub(b)),
+                        VPI_MULT_OP => Some(a.wrapping_mul(b)),
+                        VPI_DIV_OP if b != 0 => Some(a / b),
+                        VPI_MOD_OP if b != 0 => Some(a % b),
+                        VPI_L_SHIFT_OP => Some(a.wrapping_shl(b as u32)),
+                        VPI_R_SHIFT_OP => Some(((a as u64).wrapping_shr(b as u32)) as i64),
+                        VPI_BIT_AND_OP => Some(a & b),
+                        VPI_BIT_OR_OP => Some(a | b),
+                        VPI_BIT_XOR_OP => Some(a ^ b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            UhdmObjectType::PartSelect => {
+                let base_id = n.get_ref_field("Actual_group")?;
+                let base = self.eval_const_i64_in_scope(base_id, prefix)? as u64;
+                let l = self.eval_const_i64_in_scope(n.get_ref_field("Left_range")?, prefix)?;
+                let r = self.eval_const_i64_in_scope(n.get_ref_field("Right_range")?, prefix)?;
+                let lo = l.min(r) as u32;
+                let w = ((l - r).unsigned_abs() as u32) + 1;
+                if lo >= 64 || w == 0 {
+                    return Some(0);
+                }
+                let shifted = base >> lo;
+                let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                Some((shifted & mask) as i64)
+            }
+            UhdmObjectType::IndexedPartSelect => {
+                let base_id = n.get_ref_field("Actual_group")?;
+                let base = self.eval_const_i64_in_scope(base_id, prefix)? as u64;
+                let b = self.eval_const_i64_in_scope(n.get_ref_field("Base_expr")?, prefix)?;
+                let w = self.eval_const_i64_in_scope(n.get_ref_field("Width_expr")?, prefix)?;
+                if w <= 0 {
+                    return Some(0);
+                }
+                let ty = n
+                    .get_int_field("VpiIndexedPartSelectType")
+                    .unwrap_or(VPI_POS_INDEXED as i64) as i32;
+                let lo = if ty == VPI_NEG_INDEXED { b - w + 1 } else { b };
+                if lo < 0 || lo >= 64 {
+                    return Some(0);
+                }
+                let w = w as u32;
+                let shifted = base >> (lo as u32);
+                let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                Some((shifted & mask) as i64)
             }
             _ => self.eval_const_i64(id),
         }

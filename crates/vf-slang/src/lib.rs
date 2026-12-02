@@ -81,6 +81,10 @@ pub fn elaborate_json(_opts: &CompileOptions) -> Result<(String, String)> {
     )
 }
 
+pub(crate) fn strip_win_verbatim(s: String) -> String {
+    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+}
+
 #[cfg(feature = "cpp-slang")]
 pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
     let mut temp_files: Vec<PathBuf> = Vec::new();
@@ -116,6 +120,7 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
 
     let mut args = Vec::new();
     args.push("veloformal".to_string());
+    args.push("--allow-use-before-declare".to_string());
     if resolved_files.len() > 1 {
         args.push("--single-unit".to_string());
     }
@@ -127,7 +132,7 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
     }
     for inc in opts.include_dirs.iter().chain(extra_inc_dirs.iter()) {
         args.push("-I".to_string());
-        args.push(inc.to_string_lossy().into_owned());
+        args.push(strip_win_verbatim(inc.to_string_lossy().into_owned()));
     }
     for p in &opts.params {
         args.push("-G".to_string());
@@ -138,7 +143,7 @@ pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
         args.push(top.clone());
     }
     for f in &resolved_files {
-        args.push(f.to_string_lossy().into_owned());
+        args.push(strip_win_verbatim(f.to_string_lossy().into_owned()));
     }
 
     let c_args: Vec<CString> = args

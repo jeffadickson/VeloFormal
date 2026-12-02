@@ -13,4 +13,4 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vf-ir = { path = "../vf-ir" }
-vfe = { package = "vfe-rs", git = "https://github.com/jeffadickson/velosim-frontend.git", branch = "main" }
+vfe = { package = "vfe-rs", path = "../../../velosim-frontend/rust" }

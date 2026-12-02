@@ -252,10 +252,9 @@ pub fn run_btor_cancellable(
         return Ok(ProveOutcome::Proved { k: 0 });
     }
 
-    if lower.lines().any(|l| l.trim() == "sat" || l.trim().starts_with("b0"))
-        || lower.contains("falsified")
-    {
-        let bmc_depth = parse_btor_witness_depth(&combined).unwrap_or(cfg.depth) + 1;
+    if lower.lines().any(|l| l.trim() == "sat") || lower.contains("falsified") {
+        let witness_depth = parse_btor_witness_depth(&combined);
+        let bmc_depth = witness_depth.unwrap_or(cfg.depth) + 1;
         if let Ok(BmcOutcome::Fail {
             property,
             step,
@@ -275,17 +274,19 @@ pub fn run_btor_cancellable(
                 trace,
             });
         }
-        let prop = m
-            .properties
-            .iter()
-            .find(|p| p.kind == PropertyKind::Assert)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "assert_0".into());
-        return Ok(ProveOutcome::Fail {
-            property: prop,
-            step: bmc_depth.saturating_sub(1),
-            trace: Vec::new(),
-        });
+        if witness_depth.is_some() {
+            let prop = m
+                .properties
+                .iter()
+                .find(|p| p.kind == PropertyKind::Assert)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "assert_0".into());
+            return Ok(ProveOutcome::Fail {
+                property: prop,
+                step: bmc_depth.saturating_sub(1),
+                trace: Vec::new(),
+            });
+        }
     }
 
     Ok(ProveOutcome::Unknown { max_k: cfg.depth })

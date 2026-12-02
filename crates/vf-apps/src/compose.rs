@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use vf_dsl::{lower_contract_to_ir, lower_contract_to_ir_for_instance, ContractRole};
 use vf_engine::kind::ProveOutcome;
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
-use vf_ir::passes::{async2sync, blackbox_instance, clk2fflogic, has_multiple_clocks};
+use vf_ir::passes::{
+    async2sync, blackbox_instance, clk2fflogic, has_multiple_clocks, sync_single_clock_props,
+};
 use vf_ir::Module;
 use vf_slang::{compile_to_ir, CompileOptions};
 use vf_smt::solver::TraceFrame;
@@ -90,7 +92,23 @@ pub fn parse_sub_arg(raw: &str) -> Result<SubmoduleSpec> {
     let (inst, rest) = raw
         .split_once('=')
         .ok_or_else(|| anyhow!("invalid --sub '{raw}': expected `instance=rtl.sv:spec.vfc`"))?;
-    let parts: Vec<&str> = rest.split(':').collect();
+    let raw_parts: Vec<&str> = rest.split(':').collect();
+    let mut parts: Vec<String> = Vec::with_capacity(raw_parts.len());
+    let mut i = 0;
+    while i < raw_parts.len() {
+        let seg = raw_parts[i];
+        if seg.len() == 1
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+            && i + 1 < raw_parts.len()
+            && (raw_parts[i + 1].starts_with('\\') || raw_parts[i + 1].starts_with('/'))
+        {
+            parts.push(format!("{seg}:{}", raw_parts[i + 1]));
+            i += 2;
+        } else {
+            parts.push(seg.to_string());
+            i += 1;
+        }
+    }
     match parts.as_slice() {
         [rtl, spec] => Ok(SubmoduleSpec {
             instance: inst.trim().to_string(),
@@ -119,6 +137,8 @@ pub fn parse_sub_arg(raw: &str) -> Result<SubmoduleSpec> {
 fn prepare_ir(mut m: Module) -> Module {
     if has_multiple_clocks(&m) {
         clk2fflogic(&mut m);
+    } else {
+        sync_single_clock_props(&mut m);
     }
     if m.ffs.iter().any(|f| f.async_reset.is_some()) {
         async2sync(&mut m);

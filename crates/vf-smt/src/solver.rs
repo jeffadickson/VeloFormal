@@ -83,20 +83,39 @@ pub fn resolve_solver_bin(solver_bin: &str) -> String {
     if p.components().count() > 1 {
         return solver_bin.to_string();
     }
+    let with_exe: Option<String> = if cfg!(windows) && !solver_bin.ends_with(".exe") {
+        Some(format!("{solver_bin}.exe"))
+    } else {
+        None
+    };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(solver_bin);
             if cand.is_file() {
                 return cand.to_string_lossy().into_owned();
             }
+            if let Some(ref exe) = with_exe {
+                let cand_exe = dir.join(exe);
+                if cand_exe.is_file() {
+                    return cand_exe.to_string_lossy().into_owned();
+                }
+            }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let local = std::path::PathBuf::from(home)
+        let local = std::path::PathBuf::from(&home)
             .join(".local/bin")
             .join(solver_bin);
         if local.is_file() {
             return local.to_string_lossy().into_owned();
+        }
+        if let Some(ref exe) = with_exe {
+            let local_exe = std::path::PathBuf::from(&home)
+                .join(".local/bin")
+                .join(exe);
+            if local_exe.is_file() {
+                return local_exe.to_string_lossy().into_owned();
+            }
         }
     }
     solver_bin.to_string()
@@ -145,7 +164,7 @@ impl SmtSolver {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("failed to spawn SMT solver '{solver_bin}'"))?;
 

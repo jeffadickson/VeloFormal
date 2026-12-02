@@ -1,4 +1,5 @@
 /target
+/target-cpp-slang
 **/*.rs.bk
 *.vcd
 *.btor2

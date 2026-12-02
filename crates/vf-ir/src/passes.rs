@@ -241,23 +241,45 @@ fn subst_bin_sig(
 /// each register only on its declared clock edge (`posedge` = `!past(clk) && clk`,
 /// `negedge` = `past(clk) && !clk`).
 pub fn clk2fflogic(m: &mut Module) {
-    // Collect distinct clock signals used across FFs, memory writes, and clocked properties.
-    let mut clk_sigs: HashSet<SignalId> = HashSet::new();
+    // Collect distinct clock signals used across FFs, memory writes, and clocked properties,
+    // normalizing hierarchical clock port aliases to their root signals up front.
+    let mut raw_clks: Vec<SignalId> = Vec::new();
     for ff in &m.ffs {
         if let Some(c) = ff.clock {
-            clk_sigs.insert(c.signal);
+            raw_clks.push(c.signal);
         }
     }
     for mw in &m.mem_writes {
         if let Some(c) = mw.clock {
-            clk_sigs.insert(c.signal);
+            raw_clks.push(c.signal);
         }
     }
     for c in m.prop_clocks.values() {
-        clk_sigs.insert(c.signal);
+        raw_clks.push(c.signal);
+    }
+    let mut alias_map: HashMap<SignalId, SignalId> = HashMap::new();
+    let mut clk_sigs: HashSet<SignalId> = HashSet::new();
+    for sig in raw_clks {
+        let root = *alias_map
+            .entry(sig)
+            .or_insert_with(|| resolve_signal_alias(m, sig));
+        clk_sigs.insert(root);
     }
     if clk_sigs.is_empty() {
         return;
+    }
+    for ff in &mut m.ffs {
+        if let Some(c) = &mut ff.clock {
+            c.signal = alias_map[&c.signal];
+        }
+    }
+    for mw in &mut m.mem_writes {
+        if let Some(c) = &mut mw.clock {
+            c.signal = alias_map[&c.signal];
+        }
+    }
+    for c in m.prop_clocks.values_mut() {
+        c.signal = alias_map[&c.signal];
     }
 
     // Gate edge detection with `!initstate` so cycle 0 never fires a spurious edge before `d_reg` samples.
@@ -427,25 +449,83 @@ pub fn resolve_signal_alias(m: &Module, mut sig: SignalId) -> SignalId {
 }
 
 pub fn has_multiple_clocks(m: &Module) -> bool {
-    let mut clocks: HashSet<ClockSpec> = HashSet::new();
+    let mut seq_clocks: HashSet<ClockSpec> = HashSet::new();
     for ff in &m.ffs {
         if let Some(mut c) = ff.clock {
             c.signal = resolve_signal_alias(m, c.signal);
-            clocks.insert(c);
+            seq_clocks.insert(c);
         }
     }
     for mw in &m.mem_writes {
         if let Some(mut c) = mw.clock {
             c.signal = resolve_signal_alias(m, c.signal);
-            clocks.insert(c);
+            seq_clocks.insert(c);
         }
     }
-    for &c_orig in m.prop_clocks.values() {
-        let mut c = c_orig;
-        c.signal = resolve_signal_alias(m, c.signal);
-        clocks.insert(c);
+    if seq_clocks.len() > 1 {
+        return true;
     }
-    clocks.len() > 1
+    let mut all_clocks = seq_clocks.clone();
+    let single_seq = seq_clocks.iter().next().copied();
+    for prop in &m.properties {
+        if let Some(&c_orig) = m.prop_clocks.get(&prop.name) {
+            let mut c = c_orig;
+            c.signal = resolve_signal_alias(m, c.signal);
+            if let Some(sc) = single_seq {
+                if prop.kind == crate::PropertyKind::Assume
+                    && c.signal == sc.signal
+                    && c.edge != sc.edge
+                {
+                    continue;
+                }
+            }
+            all_clocks.insert(c);
+        }
+    }
+    all_clocks.len() > 1
+}
+
+/// In single-clock synchronous mode (when `clk2fflogic` is not run), every formal step
+/// represents the module's sole sequential clock edge. Disable opposite-edge assumptions
+/// on that same clock signal so they are not falsely evaluated at the active clock edge.
+pub fn sync_single_clock_props(m: &mut Module) {
+    if m.prop_clocks.is_empty() {
+        return;
+    }
+    let mut seq_clocks: HashSet<ClockSpec> = HashSet::new();
+    for ff in &m.ffs {
+        if let Some(mut c) = ff.clock {
+            c.signal = resolve_signal_alias(m, c.signal);
+            seq_clocks.insert(c);
+        }
+    }
+    for mw in &m.mem_writes {
+        if let Some(mut c) = mw.clock {
+            c.signal = resolve_signal_alias(m, c.signal);
+            seq_clocks.insert(c);
+        }
+    }
+    let prop_clocks = std::mem::take(&mut m.prop_clocks);
+    if seq_clocks.len() == 1 {
+        let sc = *seq_clocks.iter().next().unwrap();
+        let zero_b = m.c_bool(false);
+        let resolved: HashMap<String, ClockSpec> = prop_clocks
+            .into_iter()
+            .map(|(k, mut c)| {
+                c.signal = resolve_signal_alias(m, c.signal);
+                (k, c)
+            })
+            .collect();
+        for prop in &mut m.properties {
+            if prop.kind == crate::PropertyKind::Assume {
+                if let Some(&c) = resolved.get(&prop.name) {
+                    if c.signal == sc.signal && c.edge != sc.edge {
+                        prop.en = zero_b;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Cone-of-Influence (COI) reduction pass: prune combinational assigns, flip-flops, and

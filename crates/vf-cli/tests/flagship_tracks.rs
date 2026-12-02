@@ -147,7 +147,11 @@ fn track2_proof_core_and_formal_mutation_testing() {
 fn track3_vf_lsp_stdio_jsonrpc_diagnostics_hover_and_formatting() {
     // Build/locate vf-lsp binary from the same target directory as veloformal.
     let vf_bin = PathBuf::from(env!("CARGO_BIN_EXE_veloformal"));
-    let lsp_bin = vf_bin.with_file_name("vf-lsp");
+    let lsp_bin = vf_bin.with_file_name(if cfg!(windows) {
+        "vf-lsp.exe"
+    } else {
+        "vf-lsp"
+    });
     if !lsp_bin.exists() {
         let status = Command::new("cargo")
             .current_dir(repo_root())

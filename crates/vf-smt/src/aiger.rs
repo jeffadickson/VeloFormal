@@ -380,12 +380,108 @@ impl<'a> BitBlaster<'a> {
     }
 
     fn build(&mut self) -> Result<()> {
+        let comb_map: HashMap<SignalId, ExprId> =
+            self.m.comb.iter().map(|c| (c.signal, c.value)).collect();
         let ff_map: HashMap<SignalId, &vf_ir::Ff> =
             self.m.ffs.iter().map(|f| (f.signal, f)).collect();
         let comb_sigs: HashSet<SignalId> = self.m.comb.iter().map(|c| c.signal).collect();
 
+        // Collect backward COI over `Assume` and `Assert` properties so dead FFs/memories
+        // (including unused memories > 256 words or already-pruned logic) are skipped cleanly.
+        let mut needed_sigs: HashSet<SignalId> = HashSet::new();
+        let mut needed_mems: HashSet<MemId> = HashSet::new();
+        let mut work_exprs: Vec<ExprId> = Vec::new();
+        let mut visited_exprs: HashSet<ExprId> = HashSet::new();
+        for p in &self.m.properties {
+            if matches!(p.kind, PropertyKind::Assume | PropertyKind::Assert) {
+                work_exprs.push(p.en);
+                work_exprs.push(p.cond);
+            }
+        }
+        while let Some(e) = work_exprs.pop() {
+            if !visited_exprs.insert(e) {
+                continue;
+            }
+            match &self.m.expr(e).kind {
+                ExprKind::Const(_) => {}
+                ExprKind::Signal(s) => {
+                    if needed_sigs.insert(*s) {
+                        if let Some(&val) = comb_map.get(s) {
+                            work_exprs.push(val);
+                        }
+                        if let Some(ff) = ff_map.get(s) {
+                            work_exprs.push(ff.next);
+                            if let Some(ar) = &ff.async_reset {
+                                work_exprs.push(ar.cond);
+                                work_exprs.push(ar.reset_val);
+                            }
+                        }
+                    }
+                }
+                ExprKind::MemRead { mem, addr } => {
+                    work_exprs.push(*addr);
+                    if needed_mems.insert(*mem) {
+                        for mw in self
+                            .m
+                            .mem_writes
+                            .iter()
+                            .chain(self.m.comb_mem_writes.iter())
+                            .filter(|w| w.mem == *mem)
+                        {
+                            work_exprs.push(mw.addr);
+                            work_exprs.push(mw.data);
+                            work_exprs.push(mw.enable);
+                        }
+                    }
+                }
+                ExprKind::Not(a)
+                | ExprKind::Neg(a)
+                | ExprKind::RedAnd(a)
+                | ExprKind::RedOr(a)
+                | ExprKind::RedXor(a)
+                | ExprKind::Slice { expr: a, .. }
+                | ExprKind::Zext { expr: a, .. }
+                | ExprKind::Sext { expr: a, .. } => work_exprs.push(*a),
+                ExprKind::Add(a, b)
+                | ExprKind::Sub(a, b)
+                | ExprKind::Mul(a, b)
+                | ExprKind::UDiv(a, b)
+                | ExprKind::SDiv(a, b)
+                | ExprKind::UMod(a, b)
+                | ExprKind::SMod(a, b)
+                | ExprKind::And(a, b)
+                | ExprKind::Or(a, b)
+                | ExprKind::Xor(a, b)
+                | ExprKind::Shl(a, b)
+                | ExprKind::Lshr(a, b)
+                | ExprKind::Ashr(a, b)
+                | ExprKind::Eq(a, b)
+                | ExprKind::Ne(a, b)
+                | ExprKind::Ult(a, b)
+                | ExprKind::Ule(a, b)
+                | ExprKind::Slt(a, b)
+                | ExprKind::Sle(a, b) => {
+                    work_exprs.push(*a);
+                    work_exprs.push(*b);
+                }
+                ExprKind::Mux {
+                    cond,
+                    then_val,
+                    else_val,
+                } => {
+                    work_exprs.push(*cond);
+                    work_exprs.push(*then_val);
+                    work_exprs.push(*else_val);
+                }
+                ExprKind::Concat(parts) => work_exprs.extend(parts.iter().copied()),
+            }
+        }
+
         // 1. Allocate primary inputs and state latches (LSB-first vectors of `Lit`).
         for s in &self.m.signals {
+            if !needed_sigs.contains(&s.id) {
+                continue;
+            }
             if let Some(ff) = ff_map.get(&s.id) {
                 let mut eff_bits = Vec::with_capacity(s.width as usize);
                 let mut latches = Vec::with_capacity(s.width as usize);
@@ -425,6 +521,9 @@ impl<'a> BitBlaster<'a> {
 
         // 2. Bit-blast bounded memories (up to depth 256) into latch arrays.
         for mem in &self.m.memories {
+            if !needed_mems.contains(&mem.id) {
+                continue;
+            }
             if mem.depth > 256 {
                 bail!(
                     "memory '{}' has depth {} > 256 (too large for AIGER bit-blasting; use smtbmc)",
@@ -462,12 +561,18 @@ impl<'a> BitBlaster<'a> {
 
         // 3. Bit-blast combinational assigns in topological order.
         for ca in &self.m.comb {
+            if !needed_sigs.contains(&ca.signal) {
+                continue;
+            }
             let bits = self.blast_expr(ca.value)?;
             self.sig_bits.insert(ca.signal, bits);
         }
 
         // 4. Connect flip-flop next-state logic.
         for ff in &self.m.ffs {
+            if !needed_sigs.contains(&ff.signal) {
+                continue;
+            }
             let next_bits = self.blast_expr(ff.next)?;
             let latches = self.ff_latches[&ff.signal].clone();
             for ((lidx, inv), &nlit) in latches.into_iter().zip(next_bits.iter()) {
@@ -478,6 +583,9 @@ impl<'a> BitBlaster<'a> {
 
         // 5. Connect bit-blasted memory write ports.
         for mem in &self.m.memories {
+            if !needed_mems.contains(&mem.id) {
+                continue;
+            }
             let mut cur_words = self.mem_bits[&mem.id].clone();
             for mw in self.m.mem_writes.iter().filter(|w| w.mem == mem.id) {
                 let addr_bits = self.blast_expr(mw.addr)?;

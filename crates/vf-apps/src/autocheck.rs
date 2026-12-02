@@ -224,6 +224,8 @@ pub fn run_autocheck(
 
     if vf_ir::passes::has_multiple_clocks(&m) {
         vf_ir::passes::clk2fflogic(&mut m);
+    } else {
+        vf_ir::passes::sync_single_clock_props(&mut m);
     }
     if m.ffs.iter().any(|f| f.async_reset.is_some()) {
         vf_ir::passes::async2sync(&mut m);

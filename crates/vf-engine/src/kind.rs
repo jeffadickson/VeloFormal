@@ -52,20 +52,49 @@ pub fn run_kinduction_cancellable(
     cfg: &ProveConfig,
     cancel: Option<Arc<CancelToken>>,
 ) -> Result<ProveOutcome> {
+    run_kinduction_with_unproved(m, cfg, cancel).map(|(out, _)| out)
+}
+
+/// Run k-induction and, when returning `Unknown`, also report the property indices
+/// in `m.properties` that were not yet proved at the final induction depth.
+pub fn run_kinduction_with_unproved(
+    m: &Module,
+    cfg: &ProveConfig,
+    cancel: Option<Arc<CancelToken>>,
+) -> Result<(ProveOutcome, Vec<usize>)> {
     match run_kinduction_inner(m, cfg, cancel.clone()) {
         Ok(out) => Ok(out),
         Err(_) if cancel.as_ref().is_some_and(|c| c.is_cancelled()) => {
-            Ok(ProveOutcome::Unknown { max_k: 0 })
+            Ok((ProveOutcome::Unknown { max_k: 0 }, Vec::new()))
         }
         Err(e) => Err(e),
     }
+}
+
+/// Clone `m`, retaining only `Assume` properties and the still-unproved `Assert` properties
+/// indexed by `unproved`, then run `coi_prune` to isolate the unproved safety obligations.
+pub fn reduce_to_unproved_asserts(m: &Module, unproved: &[usize]) -> Module {
+    let keep_set: std::collections::HashSet<usize> = unproved.iter().copied().collect();
+    let mut reduced = m.clone();
+    reduced.properties = m
+        .properties
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match p.kind {
+            PropertyKind::Assume => Some(p.clone()),
+            PropertyKind::Assert if keep_set.contains(&i) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    vf_ir::passes::coi_prune(&mut reduced);
+    reduced
 }
 
 fn run_kinduction_inner(
     m: &Module,
     cfg: &ProveConfig,
     cancel: Option<Arc<CancelToken>>,
-) -> Result<ProveOutcome> {
+) -> Result<(ProveOutcome, Vec<usize>)> {
     let assert_indices: Vec<usize> = m
         .properties
         .iter()
@@ -75,10 +104,10 @@ fn run_kinduction_inner(
         .collect();
 
     if assert_indices.is_empty() {
-        return Ok(ProveOutcome::Proved { k: 0 });
+        return Ok((ProveOutcome::Proved { k: 0 }, Vec::new()));
     }
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-        return Ok(ProveOutcome::Unknown { max_k: 0 });
+        return Ok((ProveOutcome::Unknown { max_k: 0 }, Vec::new()));
     }
 
     let mut base = SmtSolver::spawn_with_cancel(&cfg.solver, cancel.clone())?;
@@ -91,7 +120,7 @@ fn run_kinduction_inner(
 
     for k in 0..cfg.max_k {
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Ok(ProveOutcome::Unknown { max_k: k });
+            return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
         }
         // --- 1. Base case at step k ---
         base.send(&smt2::encode_step(m, k, k == 0, k.checked_sub(1)))?;
@@ -112,20 +141,23 @@ fn run_kinduction_inner(
                 let trace = base.extract_trace(m, k + 1)?;
                 base.pop()?;
                 let failed = find_failing_assertion(&mut base, m, &assert_indices, k)?;
-                return Ok(ProveOutcome::Fail {
-                    property: failed,
-                    step: k,
-                    trace,
-                });
+                return Ok((
+                    ProveOutcome::Fail {
+                        property: failed,
+                        step: k,
+                        trace,
+                    },
+                    Vec::new(),
+                ));
             }
             SatResult::Unknown => {
                 base.pop()?;
-                return Ok(ProveOutcome::Unknown { max_k: k });
+                return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
             }
             SatResult::Unsat => {
                 base.pop()?;
                 if k == 0 && base.check_sat()? == SatResult::Unsat {
-                    return Ok(ProveOutcome::AssumptionsUnsat { step: 0 });
+                    return Ok((ProveOutcome::AssumptionsUnsat { step: 0 }, Vec::new()));
                 }
                 // Assertions hold at step k in base case; we can assume them to speed up later steps.
                 base.send(&smt2::encode_asserts_hold(m, k))?;
@@ -133,7 +165,7 @@ fn run_kinduction_inner(
         }
 
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Ok(ProveOutcome::Unknown { max_k: k });
+            return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
         }
 
         // --- 2. Inductive step at step k ---
@@ -170,24 +202,47 @@ fn run_kinduction_inner(
         ind.send(&format!("(assert {ind_disj})\n"))?;
 
         let ind_res = ind.check_sat()?;
-        ind.pop()?;
 
         match ind_res {
             SatResult::Unsat => {
+                ind.pop()?;
                 // Both base case (0..=k) and inductive step (k) succeeded -> UNBOUNDED PROOF!
-                return Ok(ProveOutcome::Proved { k });
+                return Ok((ProveOutcome::Proved { k }, Vec::new()));
             }
             SatResult::Sat => {
+                if k + 1 == cfg.max_k {
+                    let mut still_unproved = Vec::new();
+                    for (&idx, fail) in assert_indices.iter().zip(ind_fails.iter()) {
+                        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            ind.pop()?;
+                            return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
+                        }
+                        ind.push()?;
+                        ind.send(&format!("(assert {fail})\n"))?;
+                        let r = ind.check_sat()?;
+                        ind.pop()?;
+                        if r != SatResult::Unsat {
+                            still_unproved.push(idx);
+                        }
+                    }
+                    ind.pop()?;
+                    if still_unproved.is_empty() {
+                        return Ok((ProveOutcome::Proved { k }, Vec::new()));
+                    }
+                    return Ok((ProveOutcome::Unknown { max_k: cfg.max_k }, still_unproved));
+                }
+                ind.pop()?;
                 // Inductive hypothesis: assert that all assertions hold at step k before moving to k+1.
                 ind.send(&smt2::encode_asserts_hold(m, k))?;
             }
             SatResult::Unknown => {
-                return Ok(ProveOutcome::Unknown { max_k: k });
+                ind.pop()?;
+                return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
             }
         }
     }
 
-    Ok(ProveOutcome::Unknown { max_k: cfg.max_k })
+    Ok((ProveOutcome::Unknown { max_k: cfg.max_k }, Vec::new()))
 }
 
 fn disjunction(clauses: &[String]) -> String {

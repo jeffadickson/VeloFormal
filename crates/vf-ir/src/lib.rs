@@ -3,7 +3,7 @@ pub mod opt;
 pub mod passes;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignalId(pub usize);
@@ -785,8 +785,7 @@ impl Module {
         self.concat(parts)
     }
 
-    /// Ensure combinational definitions are topologically sorted (no forward ref issues in SMT2/BTOR2).
-    pub fn topo_sort_comb(&mut self) -> Result<(), String> {
+    fn topo_sort_comb_once(&mut self) -> Result<(), String> {
         let comb_map: HashMap<SignalId, usize> = self
             .comb
             .iter()
@@ -837,10 +836,123 @@ impl Module {
         Ok(())
     }
 
+    fn collect_cyclic_comb_signals(&self) -> HashSet<SignalId> {
+        let comb_map: HashMap<SignalId, usize> = self
+            .comb
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.signal, i))
+            .collect();
+        let n = self.comb.len();
+        let mut state = vec![0u8; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut cyclic = HashSet::new();
+
+        fn dfs_cycles(
+            idx: usize,
+            module: &Module,
+            comb_map: &HashMap<SignalId, usize>,
+            state: &mut [u8],
+            stack: &mut Vec<usize>,
+            cyclic: &mut HashSet<SignalId>,
+        ) {
+            state[idx] = 1;
+            stack.push(idx);
+            let mut deps = Vec::new();
+            collect_signals(module, module.comb[idx].value, &mut deps);
+            for sig in deps {
+                if let Some(&dep_idx) = comb_map.get(&sig) {
+                    if state[dep_idx] == 1 {
+                        if let Some(pos) = stack.iter().position(|&k| k == dep_idx) {
+                            for &k in &stack[pos..] {
+                                cyclic.insert(module.comb[k].signal);
+                            }
+                        }
+                    } else if state[dep_idx] == 0 {
+                        dfs_cycles(dep_idx, module, comb_map, state, stack, cyclic);
+                    }
+                }
+            }
+            stack.pop();
+            state[idx] = 2;
+        }
+
+        for i in 0..n {
+            if state[i] == 0 {
+                dfs_cycles(i, self, &comb_map, &mut state, &mut stack, &mut cyclic);
+            }
+        }
+        cyclic
+    }
+
+    /// Resolve false signal-level cycles caused by disjoint bit slicing across split-vector
+    /// assignments (e.g. `end_addr_r[31:3]` uses `ldst_dual_r` while `ldst_dual_r` reads `end_addr_r[2]`).
+    fn resolve_false_slice_comb_loops(&mut self) -> bool {
+        let orig_comb = self.comb.clone();
+        let start_exprs = self.exprs.len();
+        let mut any_changed = false;
+
+        for _ in 0..8 {
+            let cyclic = self.collect_cyclic_comb_signals();
+            if cyclic.is_empty() {
+                return any_changed;
+            }
+            let comb_rhs: HashMap<SignalId, ExprId> =
+                self.comb.iter().map(|c| (c.signal, c.value)).collect();
+            let mut round_changed = false;
+            let mut new_vals = Vec::with_capacity(self.comb.len());
+            let mut rw_cache: HashMap<ExprId, ExprId> = HashMap::new();
+            for idx in 0..self.comb.len() {
+                let sig = self.comb[idx].signal;
+                let cur_val = self.comb[idx].value;
+                let mut visiting = HashSet::new();
+                let new_v = rewrite_cyclic_slices_in_expr(
+                    self,
+                    cur_val,
+                    &cyclic,
+                    &comb_rhs,
+                    &mut visiting,
+                    &mut rw_cache,
+                );
+                if new_v != cur_val {
+                    round_changed = true;
+                }
+                new_vals.push((sig, new_v));
+            }
+            if !round_changed {
+                break;
+            }
+            for (ca, (_, nv)) in self.comb.iter_mut().zip(new_vals) {
+                ca.value = nv;
+            }
+            any_changed = true;
+            if self.exprs.len().saturating_sub(start_exprs) > 131_072 {
+                break;
+            }
+        }
+
+        if self.collect_cyclic_comb_signals().is_empty() {
+            true
+        } else {
+            self.comb = orig_comb;
+            false
+        }
+    }
+
+    /// Ensure combinational definitions are topologically sorted (no forward ref issues in SMT2/BTOR2).
+    pub fn topo_sort_comb(&mut self) -> Result<(), String> {
+        if self.topo_sort_comb_once().is_ok() {
+            return Ok(());
+        }
+        let _ = self.resolve_false_slice_comb_loops();
+        self.topo_sort_comb_once()
+    }
+
     /// Detect all combinational feedback loops, break each cycle by removing one cyclic
     /// `CombAssign` back-edge, and return the signal-name paths (e.g. `["a", "b", "a"]`)
     /// so AutoCheck can report every loop cleanly while still verifying the rest of the RTL.
     pub fn break_comb_loops(&mut self) -> Vec<Vec<String>> {
+        let _ = self.resolve_false_slice_comb_loops();
         let mut loops = Vec::new();
         loop {
             let comb_map: HashMap<SignalId, usize> = self
@@ -971,5 +1083,373 @@ pub fn collect_signals(module: &Module, expr: ExprId, out: &mut Vec<SignalId>) {
                 }
             }
         }
+    }
+}
+
+fn project_slice(
+    m: &mut Module,
+    expr: ExprId,
+    hi: u32,
+    lo: u32,
+    comb_rhs: &HashMap<SignalId, ExprId>,
+    visiting: &mut HashSet<SignalId>,
+    depth: usize,
+) -> Option<ExprId> {
+    if depth > 32 || lo > hi {
+        return None;
+    }
+    let w = m.width(expr);
+    if hi >= w {
+        return None;
+    }
+    let kind = m.expr(expr).kind.clone();
+    match kind {
+        ExprKind::Const(_) => Some(m.slice(expr, hi, lo)),
+        ExprKind::Signal(s) => {
+            if visiting.contains(&s) {
+                return None;
+            }
+            let rhs = *comb_rhs.get(&s)?;
+            visiting.insert(s);
+            let res = project_slice(m, rhs, hi, lo, comb_rhs, visiting, depth + 1);
+            visiting.remove(&s);
+            if res.is_some() {
+                res
+            } else if hi - lo + 1 == w && !matches!(m.expr(rhs).kind, ExprKind::Signal(_)) {
+                None
+            } else if matches!(m.expr(rhs).kind, ExprKind::Signal(_)) {
+                let mut deps = Vec::new();
+                collect_signals(m, rhs, &mut deps);
+                if deps.len() == 1 && !visiting.contains(&deps[0]) {
+                    Some(m.slice(rhs, hi, lo))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        ExprKind::Slice {
+            expr: inner,
+            lo: inner_lo,
+            ..
+        } => {
+            let new_lo = inner_lo + lo;
+            let new_hi = inner_lo + hi;
+            if let Some(sub) = project_slice(m, inner, new_hi, new_lo, comb_rhs, visiting, depth + 1)
+            {
+                Some(sub)
+            } else {
+                Some(m.slice(inner, new_hi, new_lo))
+            }
+        }
+        ExprKind::Concat(parts) => {
+            let total_parts = parts.len();
+            let mut cur_hi = w;
+            let mut selected = Vec::new();
+            let mut any_sub_projected = false;
+            for p in parts {
+                let pw = m.width(p);
+                let cur_lo = cur_hi - pw;
+                let part_hi = cur_hi - 1;
+                if part_hi >= lo && cur_lo <= hi {
+                    let o_hi = part_hi.min(hi) - cur_lo;
+                    let o_lo = cur_lo.max(lo) - cur_lo;
+                    if let Some(sub) =
+                        project_slice(m, p, o_hi, o_lo, comb_rhs, visiting, depth + 1)
+                    {
+                        any_sub_projected = true;
+                        selected.push(sub);
+                    } else {
+                        selected.push(m.slice(p, o_hi, o_lo));
+                    }
+                }
+                cur_hi = cur_lo;
+            }
+            if selected.is_empty() {
+                return None;
+            }
+            if selected.len() < total_parts || any_sub_projected {
+                Some(m.concat(selected))
+            } else {
+                None
+            }
+        }
+        ExprKind::Zext { expr: inner, .. } => {
+            let iw = m.width(inner);
+            if hi < iw {
+                Some(
+                    project_slice(m, inner, hi, lo, comb_rhs, visiting, depth + 1)
+                        .unwrap_or_else(|| m.slice(inner, hi, lo)),
+                )
+            } else if lo >= iw {
+                Some(m.c_u64(hi - lo + 1, 0))
+            } else {
+                let hi_zeros = m.c_u64(hi - iw + 1, 0);
+                let low_part = project_slice(m, inner, iw - 1, lo, comb_rhs, visiting, depth + 1)
+                    .unwrap_or_else(|| m.slice(inner, iw - 1, lo));
+                Some(m.concat(vec![hi_zeros, low_part]))
+            }
+        }
+        ExprKind::Sext { expr: inner, .. } => {
+            let iw = m.width(inner);
+            if hi < iw {
+                Some(
+                    project_slice(m, inner, hi, lo, comb_rhs, visiting, depth + 1)
+                        .unwrap_or_else(|| m.slice(inner, hi, lo)),
+                )
+            } else {
+                None
+            }
+        }
+        ExprKind::Not(a) => {
+            project_slice(m, a, hi, lo, comb_rhs, visiting, depth + 1)
+                .map(|pa| m.intern(hi - lo + 1, ExprKind::Not(pa)))
+        }
+        ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Xor(a, b) => {
+            let pa = project_slice(m, a, hi, lo, comb_rhs, visiting, depth + 1);
+            let pb = project_slice(m, b, hi, lo, comb_rhs, visiting, depth + 1);
+            if pa.is_none() && pb.is_none() {
+                None
+            } else {
+                let sa = pa.unwrap_or_else(|| m.slice(a, hi, lo));
+                let sb = pb.unwrap_or_else(|| m.slice(b, hi, lo));
+                let sw = hi - lo + 1;
+                let res_k = match kind {
+                    ExprKind::And(_, _) => ExprKind::And(sa, sb),
+                    ExprKind::Or(_, _) => ExprKind::Or(sa, sb),
+                    _ => ExprKind::Xor(sa, sb),
+                };
+                Some(m.intern(sw, res_k))
+            }
+        }
+        ExprKind::Mux {
+            cond,
+            then_val,
+            else_val,
+        } if hi - lo + 1 < w => {
+            let pt = project_slice(m, then_val, hi, lo, comb_rhs, visiting, depth + 1);
+            let pe = project_slice(m, else_val, hi, lo, comb_rhs, visiting, depth + 1);
+            let t_sub = pt.unwrap_or_else(|| m.slice(then_val, hi, lo));
+            let e_sub = pe.unwrap_or_else(|| m.slice(else_val, hi, lo));
+            if t_sub == e_sub {
+                Some(t_sub)
+            } else if pt.is_some() || pe.is_some() {
+                Some(m.mux(cond, t_sub, e_sub))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_cyclic_slices_in_expr(
+    m: &mut Module,
+    expr: ExprId,
+    cyclic: &HashSet<SignalId>,
+    comb_rhs: &HashMap<SignalId, ExprId>,
+    visiting: &mut HashSet<SignalId>,
+    cache: &mut HashMap<ExprId, ExprId>,
+) -> ExprId {
+    if let Some(&cached) = cache.get(&expr) {
+        return cached;
+    }
+    let node = m.expr(expr).clone();
+    let w = node.width;
+    let res = match node.kind {
+        ExprKind::Const(_) | ExprKind::Signal(_) => expr,
+        ExprKind::Slice {
+            expr: inner,
+            hi,
+            lo,
+        } => {
+            let inner_rw =
+                rewrite_cyclic_slices_in_expr(m, inner, cyclic, comb_rhs, visiting, cache);
+            if let ExprKind::Signal(s) = m.expr(inner_rw).kind {
+                if cyclic.contains(&s) {
+                    if let Some(proj) =
+                        project_slice(m, inner_rw, hi, lo, comb_rhs, visiting, 0)
+                    {
+                        cache.insert(expr, proj);
+                        return proj;
+                    }
+                }
+            }
+            if inner_rw == inner {
+                expr
+            } else {
+                m.slice(inner_rw, hi, lo)
+            }
+        }
+        ExprKind::Not(a) => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Not(na)) }
+        }
+        ExprKind::Neg(a) => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::Neg(na)) }
+        }
+        ExprKind::RedAnd(a) => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedAnd(na)) }
+        }
+        ExprKind::RedOr(a) => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedOr(na)) }
+        }
+        ExprKind::RedXor(a) => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a { expr } else { m.intern(w, ExprKind::RedXor(na)) }
+        }
+        ExprKind::Zext { expr: a, width: tw } => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a {
+                expr
+            } else {
+                m.intern(w, ExprKind::Zext { expr: na, width: tw })
+            }
+        }
+        ExprKind::Sext { expr: a, width: tw } => {
+            let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+            if na == a {
+                expr
+            } else {
+                m.intern(w, ExprKind::Sext { expr: na, width: tw })
+            }
+        }
+        ExprKind::MemRead { mem, addr } => {
+            let na = rewrite_cyclic_slices_in_expr(m, addr, cyclic, comb_rhs, visiting, cache);
+            if na == addr {
+                expr
+            } else {
+                m.intern(w, ExprKind::MemRead { mem, addr: na })
+            }
+        }
+        ExprKind::Mux {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let nc = rewrite_cyclic_slices_in_expr(m, cond, cyclic, comb_rhs, visiting, cache);
+            let nt =
+                rewrite_cyclic_slices_in_expr(m, then_val, cyclic, comb_rhs, visiting, cache);
+            let ne =
+                rewrite_cyclic_slices_in_expr(m, else_val, cyclic, comb_rhs, visiting, cache);
+            if nc == cond && nt == then_val && ne == else_val {
+                expr
+            } else {
+                m.mux(nc, nt, ne)
+            }
+        }
+        ExprKind::Concat(parts) => {
+            let mut changed = false;
+            let mut np = Vec::with_capacity(parts.len());
+            for p in parts {
+                let r = rewrite_cyclic_slices_in_expr(m, p, cyclic, comb_rhs, visiting, cache);
+                if r != p {
+                    changed = true;
+                }
+                np.push(r);
+            }
+            if !changed { expr } else { m.concat(np) }
+        }
+        ExprKind::Add(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Add),
+        ExprKind::Sub(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Sub),
+        ExprKind::Mul(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Mul),
+        ExprKind::UDiv(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::UDiv),
+        ExprKind::SDiv(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::SDiv),
+        ExprKind::UMod(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::UMod),
+        ExprKind::SMod(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::SMod),
+        ExprKind::And(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::And),
+        ExprKind::Or(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Or),
+        ExprKind::Xor(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Xor),
+        ExprKind::Shl(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Shl),
+        ExprKind::Lshr(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Lshr),
+        ExprKind::Ashr(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Ashr),
+        ExprKind::Eq(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Eq),
+        ExprKind::Ne(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Ne),
+        ExprKind::Ult(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Ult),
+        ExprKind::Ule(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Ule),
+        ExprKind::Slt(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Slt),
+        ExprKind::Sle(a, b) => rw_bin(m, expr, w, a, b, cyclic, comb_rhs, visiting, cache, ExprKind::Sle),
+    };
+    cache.insert(expr, res);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rw_bin(
+    m: &mut Module,
+    orig: ExprId,
+    w: u32,
+    a: ExprId,
+    b: ExprId,
+    cyclic: &HashSet<SignalId>,
+    comb_rhs: &HashMap<SignalId, ExprId>,
+    visiting: &mut HashSet<SignalId>,
+    cache: &mut HashMap<ExprId, ExprId>,
+    ctor: fn(ExprId, ExprId) -> ExprKind,
+) -> ExprId {
+    let na = rewrite_cyclic_slices_in_expr(m, a, cyclic, comb_rhs, visiting, cache);
+    let nb = rewrite_cyclic_slices_in_expr(m, b, cyclic, comb_rhs, visiting, cache);
+    if na == a && nb == b {
+        orig
+    } else {
+        m.intern(w, ctor(na, nb))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_disjoint_split_vector_false_comb_loop() {
+        let mut m = Module::default();
+        let lsu_addr = m.add_signal("lsu_addr_r", 32, false, SignalKind::Input);
+        let pre_hi = m.add_signal("end_addr_pre_r_hi", 29, false, SignalKind::Input);
+        let lo_ff = m.add_signal("end_addr_lo_rff", 3, false, SignalKind::Reg);
+        let end_addr = m.add_signal("end_addr_r", 32, false, SignalKind::Wire);
+        let ldst_dual = m.add_signal("ldst_dual_r", 1, false, SignalKind::Wire);
+
+        let dual_e = m.sig_expr(ldst_dual);
+        let pre_hi_e = m.sig_expr(pre_hi);
+        let lsu_e = m.sig_expr(lsu_addr);
+        let lsu_hi = m.slice(lsu_e, 31, 3);
+        let end_hi = m.mux(dual_e, pre_hi_e, lsu_hi);
+        let lo_e = m.sig_expr(lo_ff);
+        let end_val = m.concat(vec![end_hi, lo_e]);
+        m.comb.push(CombAssign {
+            signal: end_addr,
+            value: end_val,
+        });
+
+        let end_e = m.sig_expr(end_addr);
+        let lsu_b2 = m.slice(lsu_e, 2, 2);
+        let end_b2 = m.slice(end_e, 2, 2);
+        let dual_val = m.intern(1, ExprKind::Ne(lsu_b2, end_b2));
+        m.comb.push(CombAssign {
+            signal: ldst_dual,
+            value: dual_val,
+        });
+
+        assert!(
+            m.topo_sort_comb().is_ok(),
+            "disjoint [31:3] vs [2:0] feedback should resolve cleanly"
+        );
+    }
+
+    #[test]
+    fn preserves_real_single_bit_comb_loop_error() {
+        let mut m = Module::default();
+        let a = m.add_signal("a", 1, false, SignalKind::Wire);
+        let ae = m.sig_expr(a);
+        let not_a = m.not(ae);
+        m.comb.push(CombAssign {
+            signal: a,
+            value: not_a,
+        });
+        assert!(m.topo_sort_comb().is_err());
     }
 }

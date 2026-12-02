@@ -14,9 +14,12 @@ use vf_apps::xcheck::{run_xcheck, XCheckConfig, XStatus};
 use vf_dsl::{lower_contract_to_ir, ContractRole};
 use vf_engine::deadend::{check_deadends, DeadEndConfig, DeadEndOutcome};
 use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
-use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
+use vf_engine::kind::{
+    reduce_to_unproved_asserts, run_kinduction, run_kinduction_with_unproved, ProveConfig,
+    ProveOutcome,
+};
 use vf_engine::pdr::{run_pdr, PdrConfig};
-use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks};
+use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks, sync_single_clock_props};
 use vf_ir::Module;
 use vf_slang::{compile_to_ir, CompileOptions};
 
@@ -75,6 +78,8 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
     let prepare = |mut m: Module| -> Module {
         if has_multiple_clocks(&m) {
             clk2fflogic(&mut m);
+        } else {
+            sync_single_clock_props(&mut m);
         }
         if m.ffs.iter().any(|f| f.async_reset.is_some()) {
             async2sync(&mut m);
@@ -537,16 +542,22 @@ fn prove_module(m: &Module, depth: usize, engine: &str) -> Result<ProveOutcome> 
             },
         ),
         _ => {
-            let k = run_kinduction(
+            let (k, unproved) = run_kinduction_with_unproved(
                 m,
                 &ProveConfig {
                     max_k: depth,
                     solver: "z3".into(),
                 },
+                None,
             )?;
             match k {
                 ProveOutcome::Unknown { .. } => {
-                    Ok(run_pdr(m, &PdrConfig::default()).unwrap_or(k))
+                    let pdr_mod = if !unproved.is_empty() {
+                        std::borrow::Cow::Owned(reduce_to_unproved_asserts(m, &unproved))
+                    } else {
+                        std::borrow::Cow::Borrowed(m)
+                    };
+                    Ok(run_pdr(&pdr_mod, &PdrConfig::default()).unwrap_or(k))
                 }
                 other => Ok(other),
             }

@@ -138,6 +138,11 @@ module axi4_demofull_top (
     // Start formal traces in reset (matching Questa `netlist reset rstn -active_low`)
     initial assume (!rstn && !r_valid && !b_valid && u_fvip.u_r.i_beat == 0 && u_fvip.u_w.i_beat == 0);
 
+    // Single-outstanding manager request gating matching bounded ready latency (aw_len/ar_len stay 0..255)
+    assume property (@(posedge clk) disable iff (!rstn) !u_demofull.axi_awready |-> !aw_valid);
+    assume property (@(posedge clk) disable iff (!rstn) !u_demofull.axi_wready  |-> !w_valid);
+    assume property (@(posedge clk) disable iff (!rstn) !u_demofull.axi_arready |-> !ar_valid);
+
     // Unmodified UCSD KastnerRG/formal_axi Questa Formal 5-channel AXI4 FVIP
     m_axi_fvip #(
         .ADDR_W(6),

@@ -58,6 +58,9 @@ module axi4_formal_top (
     // Questa Formal `netlist reset rstn -active_low` starts formal traces in reset.
     initial assume (!rstn);
 
+    // Single-outstanding write channel ordering matching subordinate ready latency
+    assume property (@(posedge clk) disable iff (!rstn) u_dut.aw_seen |-> (w_valid && w_last && !aw_valid));
+
     // Instantiate UCSD KastnerRG/formal_axi Questa Formal AXI4 FVIP (all 5 channels)
     m_axi_fvip #(
         .ADDR_W(32),

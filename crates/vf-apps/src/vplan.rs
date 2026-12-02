@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use vf_dsl::{lower_contract_to_ir, ContractRole};
 use vf_engine::kind::ProveOutcome;
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
-use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks};
+use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks, sync_single_clock_props};
 use vf_slang::{compile_to_ir, CompileOptions};
 
 use crate::agent::{run_trust_audit, TrustAuditConfig};
@@ -257,6 +257,8 @@ pub fn run_vplan(plan: &VerificationPlan, base_dir: &Path) -> Result<Verificatio
                 let mut base = compile_to_ir(&opts)?;
                 if has_multiple_clocks(&base) {
                     clk2fflogic(&mut base);
+                } else {
+                    sync_single_clock_props(&mut base);
                 }
                 if base.ffs.iter().any(|f| f.async_reset.is_some()) {
                     async2sync(&mut base);
@@ -296,6 +298,8 @@ pub fn run_vplan(plan: &VerificationPlan, base_dir: &Path) -> Result<Verificatio
                 let mut base = compile_to_ir(&opts)?;
                 if has_multiple_clocks(&base) {
                     clk2fflogic(&mut base);
+                } else {
+                    sync_single_clock_props(&mut base);
                 }
                 if base.ffs.iter().any(|f| f.async_reset.is_some()) {
                     async2sync(&mut base);

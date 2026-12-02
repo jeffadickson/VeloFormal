@@ -9,7 +9,9 @@ use vf_engine::cover::{run_cover, CoverConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
 use vf_engine::live::{run_live, LiveConfig, LiveOutcome};
 use vf_engine::pdr::{run_pdr, PdrConfig};
-use vf_ir::passes::{async2sync, chformal, clk2fflogic, has_multiple_clocks, ChformalAction};
+use vf_ir::passes::{
+    async2sync, chformal, clk2fflogic, has_multiple_clocks, sync_single_clock_props, ChformalAction,
+};
 use vf_ir::{Module, PropertyKind};
 use vf_slang::{compile_to_ir, CompileOptions};
 use vf_smt::vcd;
@@ -382,6 +384,8 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
     }
     if (cfg.multiclock || has_multiple_clocks(&module)) && !applied_clk2ff {
         clk2fflogic(&mut module);
+    } else if !applied_clk2ff {
+        sync_single_clock_props(&mut module);
     }
     // Automatically run `async2sync` if any FF has an async reset so synchronous engines see it immediately.
     if module.ffs.iter().any(|f| f.async_reset.is_some()) {

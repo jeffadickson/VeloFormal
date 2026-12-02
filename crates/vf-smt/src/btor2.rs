@@ -17,6 +17,8 @@ struct BtorBuilder<'a> {
     sig_nodes: HashMap<SignalId, usize>,
     mem_nodes: HashMap<MemId, usize>,
     expr_nodes: HashMap<ExprId, usize>,
+    comb_map: HashMap<SignalId, ExprId>,
+    visiting_sigs: HashSet<SignalId>,
 }
 
 impl<'a> BtorBuilder<'a> {
@@ -30,6 +32,8 @@ impl<'a> BtorBuilder<'a> {
             sig_nodes: HashMap::new(),
             mem_nodes: HashMap::new(),
             expr_nodes: HashMap::new(),
+            comb_map: HashMap::new(),
+            visiting_sigs: HashSet::new(),
         }
     }
 
@@ -74,6 +78,19 @@ impl<'a> BtorBuilder<'a> {
         let ff_sigs: HashSet<SignalId> = self.m.ffs.iter().map(|f| f.signal).collect();
         let comb_sigs: HashSet<SignalId> = self.m.comb.iter().map(|c| c.signal).collect();
 
+        // 0. Pre-emit all FF init constants before declaring any `state` nodes
+        // (btor2parser / pono requires `state_id > init_val_id`).
+        let mut ff_init_nodes: HashMap<(u32, String), usize> = HashMap::new();
+        for ff in &self.m.ffs {
+            if let Some(init) = &ff.init {
+                let key = (init.width, init.bits.clone());
+                if !ff_init_nodes.contains_key(&key) {
+                    let cid = self.emit_const(init);
+                    ff_init_nodes.insert(key, cid);
+                }
+            }
+        }
+
         // 1. Declare inputs and state registers (including AnyConst as self-holding states).
         for s in &self.m.signals {
             if ff_sigs.contains(&s.id) || s.kind == SignalKind::AnyConst {
@@ -101,10 +118,12 @@ impl<'a> BtorBuilder<'a> {
             self.mem_nodes.insert(mem.id, id);
         }
 
-        // 3. Emit combinational definitions in topological order.
+        // 3. Emit combinational definitions in topological order (on-demand via resolve_signal).
         for ca in &self.m.comb {
-            let val = self.emit_expr(ca.value);
-            self.sig_nodes.insert(ca.signal, val);
+            self.comb_map.insert(ca.signal, ca.value);
+        }
+        for ca in &self.m.comb {
+            let _ = self.resolve_signal(ca.signal);
         }
 
         // 4. Emit FF init and next nodes.
@@ -112,7 +131,7 @@ impl<'a> BtorBuilder<'a> {
             let state_id = self.sig_nodes[&ff.signal];
             let sort = self.bv_sort(self.m.signal(ff.signal).width);
             if let Some(init) = &ff.init {
-                let c = self.emit_const(init);
+                let c = ff_init_nodes[&(init.width, init.bits.clone())];
                 let iid = self.alloc();
                 let _ = writeln!(self.out, "{iid} init {sort} {state_id} {c}");
             }
@@ -185,6 +204,34 @@ impl<'a> BtorBuilder<'a> {
         std::mem::take(&mut self.out)
     }
 
+    fn resolve_signal(&mut self, s: SignalId) -> usize {
+        if let Some(&id) = self.sig_nodes.get(&s) {
+            return id;
+        }
+        if !self.visiting_sigs.contains(&s) {
+            if let Some(&rhs) = self.comb_map.get(&s) {
+                self.visiting_sigs.insert(s);
+                let val = self.emit_expr(rhs);
+                self.visiting_sigs.remove(&s);
+                if let Some(&cycle_in) = self.sig_nodes.get(&s) {
+                    let s1 = self.bv_sort(1);
+                    let eq = self.alloc();
+                    let _ = writeln!(self.out, "{eq} eq {s1} {cycle_in} {val}");
+                    let cid = self.alloc();
+                    let _ = writeln!(self.out, "{cid} constraint {eq}");
+                    return cycle_in;
+                }
+                self.sig_nodes.insert(s, val);
+                return val;
+            }
+        }
+        let sort = self.bv_sort(self.m.signal(s).width);
+        let id = self.alloc();
+        let _ = writeln!(self.out, "{id} input {sort} {}", self.m.signal(s).name);
+        self.sig_nodes.insert(s, id);
+        id
+    }
+
     fn emit_expr(&mut self, id: ExprId) -> usize {
         if let Some(&n) = self.expr_nodes.get(&id) {
             return n;
@@ -193,7 +240,7 @@ impl<'a> BtorBuilder<'a> {
         let sort = self.bv_sort(w);
         let res = match &self.m.expr(id).kind {
             ExprKind::Const(c) => self.emit_const(c),
-            ExprKind::Signal(s) => self.sig_nodes[s],
+            ExprKind::Signal(s) => self.resolve_signal(*s),
             ExprKind::Not(a) => {
                 let a = self.emit_expr(*a);
                 let n = self.alloc();

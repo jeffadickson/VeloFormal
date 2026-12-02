@@ -32,9 +32,14 @@ fn solver() -> &'static str {
     }
 }
 
+fn active_frontend() -> String {
+    std::env::var("VF_FRONTEND").unwrap_or_else(|_| "rust".to_string())
+}
+
 fn check_vfc_and_cameo(extra_args: &[&str], vfc: &str, cameo: &str, depth: &str) {
+    let fe = active_frontend();
     for spec in [vfc, cameo] {
-        let mut args = vec!["contract", "--frontend", "rust", "--no-formal"];
+        let mut args = vec!["contract", "--frontend", &fe, "--no-formal"];
         args.extend_from_slice(extra_args);
         args.extend_from_slice(&["--spec", spec, "--solver", solver(), "--depth", depth, "--vacuity"]);
         let (code, out) = run_vf(&args);
@@ -46,8 +51,9 @@ fn check_vfc_and_cameo(extra_args: &[&str], vfc: &str, cameo: &str, depth: &str)
 #[test]
 fn ex39_01_axilsingle_native_vfc_cameo_rust_frontend() {
     let d = "examples/39_rust_frontend_interconnect_10/01_axilsingle";
+    let fe = active_frontend();
     let (code, out) = run_vf(&[
-        "prove", "--frontend", "rust", "--solver", solver(), "--engine", "k-induction", "--depth", "15",
+        "prove", "--frontend", &fe, "--solver", solver(), "--engine", "k-induction", "--depth", "15",
         "-D", "FORMAL", &format!("{d}/axilsingle.v"), &format!("{d}/skidbuffer.v"), &format!("{d}/sfifo.v"), &format!("{d}/faxil_slave.v"), &format!("{d}/faxil_master.v"),
         "--top", "axilsingle",
     ]);
@@ -59,8 +65,9 @@ fn ex39_01_axilsingle_native_vfc_cameo_rust_frontend() {
 #[test]
 fn ex39_02_axildouble_native_vfc_cameo_rust_frontend() {
     let d = "examples/39_rust_frontend_interconnect_10/02_axildouble";
+    let fe = active_frontend();
     let (code, out) = run_vf(&[
-        "prove", "--frontend", "rust", "--solver", solver(), "--engine", "k-induction", "--depth", "15",
+        "prove", "--frontend", &fe, "--solver", solver(), "--engine", "k-induction", "--depth", "15",
         "-D", "FORMAL", &format!("{d}/axildouble.v"), &format!("{d}/skidbuffer.v"), &format!("{d}/sfifo.v"), &format!("{d}/addrdecode.v"), &format!("{d}/faxil_slave.v"), &format!("{d}/faxil_master.v"),
         "--top", "axildouble",
     ]);
@@ -72,8 +79,9 @@ fn ex39_02_axildouble_native_vfc_cameo_rust_frontend() {
 #[test]
 fn ex39_03_axil2axis_native_vfc_cameo_rust_frontend() {
     let d = "examples/39_rust_frontend_interconnect_10/03_axil2axis";
+    let fe = active_frontend();
     let (code, out) = run_vf(&[
-        "prove", "--frontend", "rust", "--solver", solver(), "--engine", "k-induction", "--depth", "15",
+        "prove", "--frontend", &fe, "--solver", solver(), "--engine", "k-induction", "--depth", "15",
         "-D", "FORMAL", "-G", "LGFIFO=3",
         &format!("{d}/axil2axis.v"), &format!("{d}/skidbuffer.v"), &format!("{d}/sfifo.v"), &format!("{d}/faxil_slave.v"),
         "--top", "axil2axis",
@@ -86,8 +94,9 @@ fn ex39_03_axil2axis_native_vfc_cameo_rust_frontend() {
 #[test]
 fn ex39_04_axisrandom_native_vfc_cameo_rust_frontend() {
     let d = "examples/39_rust_frontend_interconnect_10/04_axisrandom";
+    let fe = active_frontend();
     let (code, out) = run_vf(&[
-        "prove", "--frontend", "rust", "--solver", solver(), "--engine", "k-induction", "--depth", "12",
+        "prove", "--frontend", &fe, "--solver", solver(), "--engine", "k-induction", "--depth", "12",
         "-D", "FORMAL", &format!("{d}/axisrandom.v"), "--top", "axisrandom",
     ]);
     assert_eq!(code, 0, "native axisrandom failed:\n{out}");
@@ -104,8 +113,9 @@ fn ex39_05_axisgfsm_vfc_cameo_rust_frontend() {
 #[test]
 fn ex39_06_axissafety_native_vfc_cameo_rust_frontend() {
     let d = "examples/39_rust_frontend_interconnect_10/06_axissafety";
+    let fe = active_frontend();
     let (code, out) = run_vf(&[
-        "prove", "--frontend", "rust", "--solver", solver(), "--engine", "k-induction", "--depth", "15",
+        "prove", "--frontend", &fe, "--solver", solver(), "--engine", "k-induction", "--depth", "15",
         "-D", "FORMAL", &format!("{d}/axissafety.v"), "--top", "axissafety",
     ]);
     assert_eq!(code, 0, "native axissafety failed:\n{out}");

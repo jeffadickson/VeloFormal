@@ -430,6 +430,7 @@ impl Lowerer {
 
     fn lower_comb_lhs(&mut self, lhs: &Expr, rhs: ExprId) -> Result<()> {
         match lhs {
+            Expr::Const { .. } => Ok(()),
             Expr::Ref { name, width, .. } => {
                 let sig = self
                     .module
@@ -719,6 +720,7 @@ impl Lowerer {
                 left_const,
                 right_const,
                 left,
+                right,
                 range_left,
                 range_right,
                 ..
@@ -726,11 +728,13 @@ impl Lowerer {
                 let (sig, _base_hi, base_lo) = self.resolve_const_lhs_slice(value)?;
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                let eff_right_const = right_const
+                    .or_else(|| right.as_ref().and_then(|e| self.try_eval_i64(e)));
                 let slice_w = (*width).max(1);
-                match (sel_kind.as_str(), eff_left_const, right_const) {
+                match (sel_kind.as_str(), eff_left_const, eff_right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi_rel = self.normalize_bit_index(l, *range_left, *range_right);
-                        let lo_rel = self.normalize_bit_index(*r, *range_left, *range_right);
+                        let lo_rel = self.normalize_bit_index(r, *range_left, *range_right);
                         let (hi_rel, lo_rel) = if hi_rel >= lo_rel {
                             (hi_rel, lo_rel)
                         } else {
@@ -1908,7 +1912,7 @@ impl Lowerer {
                     signal: cnt_sig,
                     next: next_cnt,
                     init: Some(ConstBits::zero(cnt_w)),
-                    clock: None,
+                    clock: self.cur_clock,
                     async_reset: None,
                 });
 
@@ -1948,7 +1952,7 @@ impl Lowerer {
             signal: act_sig,
             next: next_act,
             init: Some(ConstBits::zero(1)),
-            clock: None,
+            clock: self.cur_clock,
             async_reset: None,
         });
 
@@ -2088,7 +2092,7 @@ impl Lowerer {
                     signal: cnt_sig,
                     next: next_cnt,
                     init: Some(ConstBits::zero(cnt_w)),
-                    clock: None,
+                    clock: self.cur_clock,
                     async_reset: None,
                 });
 
@@ -2406,6 +2410,7 @@ impl Lowerer {
                 left_const,
                 right_const,
                 left,
+                right,
                 range_left,
                 range_right,
                 ..
@@ -2413,6 +2418,8 @@ impl Lowerer {
                 let slice_w = (*width).max(1);
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
+                let eff_right_const = right_const
+                    .or_else(|| right.as_ref().and_then(|e| self.try_eval_i64(e)));
                 // Byte-enable memory slice write: `if (we[i]) mem[addr][hi:lo] <= data[hi:lo]`
                 // Splice directly onto any pending write to the same `(mem_id, addr)` so multiple
                 // conditional byte-enable writes in the same cycle don't overwrite each other.
@@ -2423,10 +2430,10 @@ impl Lowerer {
                 } = value.as_ref()
                 {
                     let const_bounds: Option<(u32, u32)> =
-                        match (sel_kind.as_str(), eff_left_const, right_const) {
+                        match (sel_kind.as_str(), eff_left_const, eff_right_const) {
                             ("simple", Some(l), Some(r)) => {
                                 let hi = self.normalize_bit_index(l, *range_left, *range_right);
-                                let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                                let lo = self.normalize_bit_index(r, *range_left, *range_right);
                                 Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
                             }
                             ("indexed_up", Some(base_idx), _) => {
@@ -2496,10 +2503,10 @@ impl Lowerer {
                 }
                 let base = self.lower_lhs_base(value, target, is_nba)?;
                 let w = self.module.width(base);
-                let updated_opt = match (sel_kind.as_str(), eff_left_const, right_const) {
+                let updated_opt = match (sel_kind.as_str(), eff_left_const, eff_right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(l, *range_left, *range_right);
-                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                        let lo = self.normalize_bit_index(r, *range_left, *range_right);
                         let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
                         Some(self.module.update_slice(base, hi, lo, rhs))
                     }
@@ -2641,11 +2648,12 @@ impl Lowerer {
         range_left: Option<i64>,
         range_right: Option<i64>,
     ) -> u32 {
-        match (range_left, range_right) {
-            (Some(l), Some(r)) if l >= r => (idx - r) as u32,
-            (Some(_l), Some(r)) => (r - idx) as u32,
-            _ => idx as u32,
-        }
+        let raw = match (range_left, range_right) {
+            (Some(l), Some(r)) if l >= r => idx.saturating_sub(r),
+            (Some(_l), Some(r)) => r.saturating_sub(idx),
+            _ => idx,
+        };
+        raw.clamp(0, 65535) as u32
     }
 
     fn get_or_create_initstate(&mut self) -> ExprId {
@@ -3434,6 +3442,7 @@ impl Lowerer {
                 left_const,
                 right_const,
                 left,
+                right,
                 range_left,
                 range_right,
                 ..
@@ -3442,16 +3451,18 @@ impl Lowerer {
                 let base_w = self.module.width(base);
                 let eff_left_const = left_const
                     .or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)));
-                match (sel_kind.as_str(), eff_left_const, right_const) {
+                let eff_right_const = right_const
+                    .or_else(|| right.as_ref().and_then(|e| self.try_eval_i64(e)));
+                match (sel_kind.as_str(), eff_left_const, eff_right_const) {
                     ("simple", Some(l), Some(r)) => {
                         let hi = self.normalize_bit_index(l, *range_left, *range_right);
-                        let lo = self.normalize_bit_index(*r, *range_left, *range_right);
+                        let lo = self.normalize_bit_index(r, *range_left, *range_right);
                         let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
                         Ok(safe_slice(&mut self.module, base, base_w, hi, lo))
                     }
                     ("indexed_up", Some(base_idx), _) => {
                         let lo = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let slice_w = right_const
+                        let slice_w = eff_right_const
                             .map(|w| w as u32)
                             .unwrap_or((*width).max(1))
                             .max(1);
@@ -3460,7 +3471,7 @@ impl Lowerer {
                     }
                     ("indexed_down", Some(base_idx), _) => {
                         let hi = self.normalize_bit_index(base_idx, *range_left, *range_right);
-                        let slice_w = right_const
+                        let slice_w = eff_right_const
                             .map(|w| w as u32)
                             .unwrap_or((*width).max(1))
                             .max(1);
@@ -3712,6 +3723,52 @@ impl Lowerer {
                 }
                 Ok(acc)
             }
+            "$countbits" => {
+                let arg0 = args
+                    .first()
+                    .ok_or_else(|| anyhow!("$countbits requires at least 2 arguments"))?;
+                if args.len() < 2 {
+                    bail!("$countbits requires at least 2 arguments");
+                }
+                let v = self.lower_expr(arg0, env)?;
+                let vw = self.module.width(v);
+                let mut match_zero = false;
+                let mut match_one = false;
+                let mut dyn_controls = Vec::new();
+                for ctrl in &args[1..] {
+                    if let Some(val) = self.try_eval_i64(ctrl) {
+                        if (val & 1) == 0 {
+                            match_zero = true;
+                        } else {
+                            match_one = true;
+                        }
+                    } else {
+                        let ce = self.lower_expr(ctrl, env)?;
+                        dyn_controls.push(self.module.slice(ce, 0, 0));
+                    }
+                }
+                if match_zero && match_one {
+                    return Ok(self.module.c_u64(width, vw as u64));
+                }
+                let mut acc = self.module.c_u64(width, 0);
+                for bit in 0..vw {
+                    let b = self.module.slice(v, bit, bit);
+                    let mut hit = if match_one {
+                        b
+                    } else if match_zero {
+                        self.module.not(b)
+                    } else {
+                        self.module.c_bool(false)
+                    };
+                    for &dc in &dyn_controls {
+                        let eq_dc = self.module.eq(b, dc, false);
+                        hit = self.module.logic_or(hit, eq_dc);
+                    }
+                    let hz = self.module.resize(hit, width, false);
+                    acc = self.module.intern(width, ExprKind::Add(acc, hz));
+                }
+                Ok(acc)
+            }
             "$isunknown" => {
                 if let Some(arg) = args.first() {
                     let _ = self.lower_expr(arg, env)?;
@@ -3772,19 +3829,134 @@ impl Lowerer {
         }
     }
 
+    fn bits_to_i64(c: &ConstBits, signed: bool) -> Option<i64> {
+        let raw = c.to_u64()?;
+        if signed && c.width > 0 && c.width < 64 && ((raw >> (c.width - 1)) & 1) != 0 {
+            let ext = !((1u64 << c.width) - 1);
+            Some((raw | ext) as i64)
+        } else {
+            Some(raw as i64)
+        }
+    }
+
+    fn slice_bits_lsb(parent: &str, lo: usize, fw: usize) -> Option<String> {
+        let plen = parent.len();
+        let mut out = String::with_capacity(fw);
+        let pb = parent.as_bytes();
+        for i in (0..fw).rev() {
+            let bit_idx = lo + i;
+            let ch = if bit_idx < plen {
+                pb[plen - 1 - bit_idx] as char
+            } else {
+                '0'
+            };
+            out.push(ch);
+        }
+        Some(out)
+    }
+
+    fn eval_const_bits_raw(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Const { bits, .. } => {
+                if bits.bytes().all(|b| b == b'0' || b == b'1') {
+                    Some(bits.clone())
+                } else {
+                    None
+                }
+            }
+            Expr::Ref { name, .. } => {
+                let &eid = self.local_exprs.get(name)?;
+                match &self.module.expr(eid).kind {
+                    ExprKind::Const(c) => {
+                        let bits = &c.bits;
+                        if bits.bytes().all(|b| b == b'0' || b == b'1') {
+                            Some(bits.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::FieldSelect {
+                width,
+                bit_offset,
+                value,
+                ..
+            } => {
+                let parent = self.eval_const_bits_raw(value)?;
+                Self::slice_bits_lsb(&parent, *bit_offset as usize, (*width).max(1) as usize)
+            }
+            Expr::RangeSelect {
+                sel_kind,
+                left_const,
+                right_const,
+                left,
+                right,
+                range_left,
+                range_right,
+                value,
+                ..
+            } if sel_kind == "simple" => {
+                let parent = self.eval_const_bits_raw(value)?;
+                let l = (*left_const).or_else(|| left.as_ref().and_then(|e| self.try_eval_i64(e)))?;
+                let r = (*right_const).or_else(|| right.as_ref().and_then(|e| self.try_eval_i64(e)))?;
+                let hi_r = self.normalize_bit_index(l, *range_left, *range_right);
+                let lo_r = self.normalize_bit_index(r, *range_left, *range_right);
+                let (hi, lo) = if hi_r >= lo_r { (hi_r, lo_r) } else { (lo_r, hi_r) };
+                Self::slice_bits_lsb(&parent, lo as usize, (hi - lo + 1) as usize)
+            }
+            Expr::Conv { width, operand, .. } => {
+                let bits = self.eval_const_bits_raw(operand)?;
+                let target = (*width).max(1) as usize;
+                Some(if bits.len() >= target {
+                    bits[bits.len() - target..].to_string()
+                } else {
+                    format!("{}{}", "0".repeat(target - bits.len()), bits)
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn try_eval_i64(&self, expr: &Expr) -> Option<i64> {
         match expr {
             Expr::Const { width, signed, bits, .. } => {
                 let c = ConstBits::new(*width, bits.clone());
-                let raw = c.to_u64()?;
-                if *signed && *width > 0 && *width < 64 && ((raw >> (*width - 1)) & 1) != 0 {
-                    let ext = !((1u64 << *width) - 1);
-                    Some((raw | ext) as i64)
+                Self::bits_to_i64(&c, *signed)
+            }
+            Expr::Ref { name, signed, .. } => {
+                if let Some(v) = self.const_locals.get(name).copied() {
+                    return Some(v);
+                }
+                if let Some(&eid) = self.local_exprs.get(name) {
+                    if let ExprKind::Const(c) = &self.module.expr(eid).kind {
+                        return Self::bits_to_i64(c, *signed);
+                    }
+                }
+                None
+            }
+            Expr::FieldSelect { signed, .. } | Expr::RangeSelect { signed, .. } => {
+                let bits = self.eval_const_bits_raw(expr)?;
+                if bits.is_empty() {
+                    return None;
+                }
+                let c = ConstBits::new(bits.len() as u32, bits);
+                Self::bits_to_i64(&c, *signed)
+            }
+            Expr::Ternary {
+                cond,
+                then,
+                else_expr,
+                ..
+            } => {
+                let c = self.try_eval_i64(cond)?;
+                if c != 0 {
+                    self.try_eval_i64(then)
                 } else {
-                    Some(raw as i64)
+                    self.try_eval_i64(else_expr)
                 }
             }
-            Expr::Ref { name, .. } => self.const_locals.get(name).copied(),
             Expr::Conv { operand, .. } => self.try_eval_i64(operand),
             Expr::Unary { op, operand, .. } => {
                 let v = self.try_eval_i64(operand)?;
@@ -3844,10 +4016,46 @@ impl Lowerer {
                     c.resize_zext(target_width)
                 })
             }
-            Expr::Ref { name, .. } => self
-                .const_locals
-                .get(name)
-                .map(|&v| ConstBits::from_i64(target_width, v)),
+            Expr::Ref { name, .. } => {
+                if let Some(&v) = self.const_locals.get(name) {
+                    return Some(ConstBits::from_i64(target_width, v));
+                }
+                if let Some(&eid) = self.local_exprs.get(name) {
+                    if let ExprKind::Const(c) = &self.module.expr(eid).kind {
+                        return Some(if signed {
+                            c.resize_sext(target_width)
+                        } else {
+                            c.resize_zext(target_width)
+                        });
+                    }
+                }
+                None
+            }
+            Expr::FieldSelect { .. } | Expr::RangeSelect { .. } => {
+                let bits = self.eval_const_bits_raw(expr)?;
+                if bits.is_empty() {
+                    return None;
+                }
+                let c = ConstBits::new(bits.len() as u32, bits);
+                Some(if signed {
+                    c.resize_sext(target_width)
+                } else {
+                    c.resize_zext(target_width)
+                })
+            }
+            Expr::Ternary {
+                cond,
+                then,
+                else_expr,
+                ..
+            } => {
+                let c = self.try_eval_i64(cond)?;
+                if c != 0 {
+                    self.try_eval_const(then, target_width, signed)
+                } else {
+                    self.try_eval_const(else_expr, target_width, signed)
+                }
+            }
             Expr::Conv { operand, .. } => {
                 self.try_eval_const(operand, target_width, operand.is_signed())
             }
@@ -4350,6 +4558,8 @@ fn unwrap_single_stmt(stmt: &Stmt) -> Option<&Stmt> {
 }
 
 fn safe_slice(module: &mut Module, base: ExprId, base_w: u32, hi: u32, lo: u32) -> ExprId {
+    let hi = hi.min(65535);
+    let lo = lo.min(hi);
     let slice_w = hi.saturating_sub(lo).saturating_add(1);
     if lo >= base_w {
         module.c_u64(slice_w, 0)
@@ -4588,4 +4798,758 @@ pub fn lower_to_ir_with_options(
     inst: InstrumentOptions,
 ) -> Result<Module> {
     Lowerer::new(&design.module, inst).lower_design(design)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::*;
+
+    fn c_bits(width: u32, signed: bool, bits: &str) -> Expr {
+        Expr::Const {
+            width,
+            signed,
+            bits: bits.to_string(),
+            mask_z: None,
+            mask_xz: None,
+            fill_bit: None,
+        }
+    }
+
+    fn sig_ref(name: &str, width: u32, signed: bool) -> Expr {
+        Expr::Ref {
+            name: name.to_string(),
+            width,
+            signed,
+        }
+    }
+
+    fn bin(op: &str, width: u32, signed: bool, left: Expr, right: Expr) -> Expr {
+        Expr::Binary {
+            op: op.to_string(),
+            width,
+            signed,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+
+    fn un(op: &str, width: u32, signed: bool, operand: Expr) -> Expr {
+        Expr::Unary {
+            op: op.to_string(),
+            width,
+            signed,
+            operand: Box::new(operand),
+        }
+    }
+
+    fn sys(name: &str, width: u32, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            name: name.to_string(),
+            width,
+            signed: false,
+            args,
+        }
+    }
+
+    fn assert_exhaustive_ast_tags(expr: &Expr, stmt: &Stmt, aexpr: &AssertionExpr, timing: &TimingJson) {
+        let _ = match expr {
+            Expr::Const { .. } => "Const",
+            Expr::Ref { .. } => "Ref",
+            Expr::Conv { .. } => "Conv",
+            Expr::Unary { .. } => "Unary",
+            Expr::Binary { .. } => "Binary",
+            Expr::Inside { .. } => "Inside",
+            Expr::ValueRange { .. } => "ValueRange",
+            Expr::Streaming { .. } => "Streaming",
+            Expr::AssignExpr { .. } => "AssignExpr",
+            Expr::Ternary { .. } => "Ternary",
+            Expr::Concat { .. } => "Concat",
+            Expr::Replicate { .. } => "Replicate",
+            Expr::BitSelect { .. } => "BitSelect",
+            Expr::MemSelect { .. } => "MemSelect",
+            Expr::RangeSelect { .. } => "RangeSelect",
+            Expr::FieldSelect { .. } => "FieldSelect",
+            Expr::FuncCall { .. } => "FuncCall",
+            Expr::Call { .. } => "Call",
+            Expr::ConstArray { .. } => "ConstArray",
+            Expr::Unsupported { .. } => "Unsupported",
+        };
+        let _ = match stmt {
+            Stmt::Empty => "Empty",
+            Stmt::Block { .. } => "Block",
+            Stmt::Timed { .. } => "Timed",
+            Stmt::Assign { .. } => "Assign",
+            Stmt::Nba { .. } => "Nba",
+            Stmt::ExprStmt { .. } => "ExprStmt",
+            Stmt::If { .. } => "If",
+            Stmt::Case { .. } => "Case",
+            Stmt::ImmediateAssert { .. } => "ImmediateAssert",
+            Stmt::ConcurrentAssert { .. } => "ConcurrentAssert",
+            Stmt::ForLoop { .. } => "ForLoop",
+            Stmt::RepeatLoop { .. } => "RepeatLoop",
+            Stmt::Return { .. } => "Return",
+            Stmt::VarDecl { .. } => "VarDecl",
+            Stmt::Unsupported { .. } => "Unsupported",
+        };
+        let _ = match aexpr {
+            AssertionExpr::Simple { .. } => "Simple",
+            AssertionExpr::SeqWithMatch { .. } => "SeqWithMatch",
+            AssertionExpr::FirstMatch { .. } => "FirstMatch",
+            AssertionExpr::Conditional { .. } => "Conditional",
+            AssertionExpr::Clocking { .. } => "Clocking",
+            AssertionExpr::DisableIff { .. } => "DisableIff",
+            AssertionExpr::Unary { .. } => "Unary",
+            AssertionExpr::Binary { .. } => "Binary",
+            AssertionExpr::SeqConcat { .. } => "SeqConcat",
+            AssertionExpr::StrongWeak { .. } => "StrongWeak",
+            AssertionExpr::Unsupported => "Unsupported",
+        };
+        let _ = match timing {
+            TimingJson::Implicit => "Implicit",
+            TimingJson::SignalEvent { .. } => "SignalEvent",
+            TimingJson::EventList { .. } => "EventList",
+            TimingJson::Other => "Other",
+        };
+    }
+
+    #[test]
+    fn complete_expr_and_operator_lowering_coverage() {
+        let a = sig_ref("a", 8, false);
+        let b = sig_ref("b", 8, false);
+        let sa = sig_ref("sa", 8, true);
+        let sb = sig_ref("sb", 8, true);
+
+        let unary_ops = [
+            "Plus",
+            "Minus",
+            "BitwiseNot",
+            "LogicalNot",
+            "BitwiseAnd",
+            "BitwiseNand",
+            "BitwiseOr",
+            "BitwiseNor",
+            "BitwiseXor",
+            "BitwiseXnor",
+        ];
+        let mut exprs: Vec<Expr> = unary_ops
+            .iter()
+            .map(|op| {
+                let w = if op.starts_with("Bitwise") || *op == "LogicalNot" {
+                    if *op == "BitwiseNot" { 8 } else { 1 }
+                } else {
+                    8
+                };
+                un(op, w, false, a.clone())
+            })
+            .collect();
+
+        for op in [
+            "Add",
+            "Subtract",
+            "Multiply",
+            "Divide",
+            "Mod",
+            "BinaryAnd",
+            "BinaryOr",
+            "BinaryXor",
+            "BinaryXnor",
+            "LogicalAnd",
+            "LogicalOr",
+            "LogicalImplication",
+            "LogicalEquivalence",
+            "Equality",
+            "CaseEquality",
+            "Inequality",
+            "CaseInequality",
+            "WildcardEquality",
+            "WildcardInequality",
+            "LessThan",
+            "LessThanEqual",
+            "GreaterThan",
+            "GreaterThanEqual",
+            "LogicalShiftLeft",
+            "ArithmeticShiftLeft",
+            "LogicalShiftRight",
+            "ArithmeticShiftRight",
+        ] {
+            let is_cmp_or_logic = matches!(
+                op,
+                "LogicalAnd"
+                    | "LogicalOr"
+                    | "LogicalImplication"
+                    | "LogicalEquivalence"
+                    | "Equality"
+                    | "CaseEquality"
+                    | "Inequality"
+                    | "CaseInequality"
+                    | "WildcardEquality"
+                    | "WildcardInequality"
+                    | "LessThan"
+                    | "LessThanEqual"
+                    | "GreaterThan"
+                    | "GreaterThanEqual"
+            );
+            let w = if is_cmp_or_logic { 1 } else { 8 };
+            exprs.push(bin(op, w, false, a.clone(), b.clone()));
+            if matches!(op, "Divide" | "Mod" | "LessThan" | "LessThanEqual" | "GreaterThan" | "GreaterThanEqual" | "ArithmeticShiftRight") {
+                exprs.push(bin(op, w, true, sa.clone(), sb.clone()));
+            }
+        }
+        exprs.push(bin("Power", 8, false, c_bits(8, false, "00000010"), c_bits(8, false, "00000011")));
+        exprs.push(bin("WildcardEquality", 1, false, a.clone(), c_bits(8, false, "11110000")));
+        exprs.push(Expr::Conv {
+            width: 8,
+            signed: true,
+            operand: Box::new(sig_ref("nibble", 4, false)),
+        });
+        exprs.push(Expr::Inside {
+            width: 1,
+            signed: false,
+            left: Box::new(a.clone()),
+            ranges: vec![
+                Expr::ValueRange {
+                    width: 8,
+                    signed: false,
+                    left: Box::new(c_bits(8, false, "00000001")),
+                    right: Box::new(c_bits(8, false, "00001010")),
+                },
+                c_bits(8, false, "00101010"),
+            ],
+        });
+        exprs.push(Expr::Streaming {
+            width: 8,
+            signed: false,
+            slice_size: 4,
+            operands: vec![a.clone()],
+        });
+        exprs.push(Expr::Ternary {
+            width: 8,
+            signed: false,
+            cond: Box::new(sig_ref("cond", 1, false)),
+            then: Box::new(a.clone()),
+            else_expr: Box::new(b.clone()),
+        });
+        exprs.push(Expr::Concat {
+            width: 8,
+            signed: false,
+            operands: vec![sig_ref("nibble", 4, false), sig_ref("nibble", 4, false)],
+        });
+        exprs.push(Expr::Replicate {
+            width: 8,
+            signed: false,
+            count: 2,
+            concat: Box::new(sig_ref("nibble", 4, false)),
+        });
+        exprs.push(Expr::BitSelect {
+            width: 1,
+            signed: false,
+            value: Box::new(a.clone()),
+            selector: Box::new(c_bits(3, false, "010")),
+            range_left: Some(7),
+            range_right: Some(0),
+        });
+        exprs.push(Expr::MemSelect {
+            width: 8,
+            signed: false,
+            value: Box::new(sig_ref("mem", 8, false)),
+            selector: Box::new(c_bits(2, false, "01")),
+        });
+        exprs.push(Expr::RangeSelect {
+            width: 4,
+            signed: false,
+            value: Box::new(a.clone()),
+            sel_kind: "simple".to_string(),
+            left_const: Some(7),
+            right_const: Some(4),
+            left: None,
+            right: None,
+            range_left: Some(7),
+            range_right: Some(0),
+        });
+        exprs.push(Expr::RangeSelect {
+            width: 2,
+            signed: false,
+            value: Box::new(a.clone()),
+            sel_kind: "indexed_up".to_string(),
+            left_const: None,
+            right_const: Some(2),
+            left: Some(Box::new(sig_ref("idx", 2, false))),
+            right: Some(Box::new(c_bits(2, false, "10"))),
+            range_left: Some(7),
+            range_right: Some(0),
+        });
+        exprs.push(Expr::RangeSelect {
+            width: 2,
+            signed: false,
+            value: Box::new(a.clone()),
+            sel_kind: "indexed_down".to_string(),
+            left_const: None,
+            right_const: Some(2),
+            left: Some(Box::new(c_bits(3, false, "101"))),
+            right: Some(Box::new(c_bits(2, false, "10"))),
+            range_left: Some(7),
+            range_right: Some(0),
+        });
+        exprs.push(Expr::FieldSelect {
+            width: 4,
+            signed: false,
+            bit_offset: 4,
+            value: Box::new(a.clone()),
+        });
+        exprs.push(Expr::FuncCall {
+            name: "f_id".to_string(),
+            width: 8,
+            signed: false,
+            params: vec!["x".to_string()],
+            args: vec![a.clone()],
+            body: Box::new(Stmt::Block {
+                label: None,
+                items: vec![Stmt::Return {
+                    expr: Some(sig_ref("x", 8, false)),
+                }],
+            }),
+        });
+        exprs.push(Expr::ConstArray {
+            width: 8,
+            signed: false,
+            range_left: 0,
+            range_right: 1,
+            elems: vec![c_bits(8, false, "00000001"), c_bits(8, false, "00000010")],
+        });
+        exprs.push(sys("$initstate", 1, vec![]));
+        exprs.push(sys("$anyseq", 8, vec![]));
+        exprs.push(sys("$anyconst", 8, vec![]));
+        exprs.push(sys("$past", 8, vec![a.clone(), c_bits(32, false, "00000000000000000000000000000001")]));
+        exprs.push(sys("$rose", 1, vec![sig_ref("cond", 1, false)]));
+        exprs.push(sys("$fell", 1, vec![sig_ref("cond", 1, false)]));
+        exprs.push(sys("$stable", 1, vec![a.clone()]));
+        exprs.push(sys("$changed", 1, vec![a.clone()]));
+        exprs.push(sys("$signed", 8, vec![a.clone()]));
+        exprs.push(sys("$unsigned", 8, vec![sa.clone()]));
+        exprs.push(sys("$onehot", 1, vec![a.clone()]));
+        exprs.push(sys("$onehot0", 1, vec![a.clone()]));
+        exprs.push(sys("$countones", 32, vec![a.clone()]));
+        exprs.push(sys("$countbits", 32, vec![a.clone(), c_bits(1, false, "1")]));
+        exprs.push(sys("$isunknown", 1, vec![a.clone()]));
+        exprs.push(sys("$clog2", 32, vec![a.clone()]));
+        exprs.push(sys("$bits", 32, vec![a.clone()]));
+
+        let mut assigns = Vec::new();
+        let mut signals = vec![
+            SignalDecl { name: "a".into(), width: 8, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "b".into(), width: 8, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "sa".into(), width: 8, signed: true, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "sb".into(), width: 8, signed: true, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "nibble".into(), width: 4, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "cond".into(), width: 1, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+            SignalDecl { name: "idx".into(), width: 2, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+        ];
+        for (i, rhs) in exprs.into_iter().enumerate() {
+            let w = rhs.width().max(1);
+            let sname = format!("o_{i}");
+            signals.push(SignalDecl {
+                name: sname.clone(),
+                width: w,
+                signed: false,
+                direction: "output".into(),
+                init: None,
+                attrs: vec![],
+                is_net: false,
+            });
+            assigns.push(ContAssign {
+                lhs: sig_ref(&sname, w, false),
+                rhs,
+                loc: format!("test:{i}"),
+            });
+        }
+
+        let design = ElaboratedDesign {
+            module: "complete_expr_cov".into(),
+            signals,
+            memories: vec![MemDecl {
+                name: "mem".into(),
+                data_width: 8,
+                depth: 4,
+                lo_index: 0,
+            }],
+            assigns,
+            processes: vec![],
+        };
+        let module = lower_to_ir(&design).expect("lower complete expr matrix");
+        assert!(!module.exprs.is_empty());
+    }
+
+    #[test]
+    fn complete_stmt_lhs_and_sva_lowering_coverage() {
+        let clk_ev = TimingJson::SignalEvent {
+            edge: "posedge".into(),
+            expr: sig_ref("clk", 1, false),
+        };
+        let cond_s = sig_ref("cond", 1, false);
+        let a_s = sig_ref("a", 8, false);
+        let q_s = sig_ref("q", 8, false);
+
+        assert_exhaustive_ast_tags(
+            &Expr::AssignExpr {
+                width: 8,
+                signed: false,
+                lhs: Box::new(sig_ref("locv", 8, false)),
+                rhs: Box::new(a_s.clone()),
+            },
+            &Stmt::Empty,
+            &AssertionExpr::StrongWeak {
+                expr: Box::new(AssertionExpr::Simple {
+                    expr: cond_s.clone(),
+                    repetition: None,
+                }),
+            },
+            &TimingJson::EventList {
+                events: vec![clk_ev.clone(), TimingJson::Implicit, TimingJson::Other],
+            },
+        );
+
+        let all_sva: Vec<AssertionExpr> = vec![
+            AssertionExpr::Simple { expr: cond_s.clone(), repetition: None },
+            AssertionExpr::SeqWithMatch {
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                repetition: Some(SeqRepetition { kind: "consecutive".into(), min: 2, max: Some(2) }),
+            },
+            AssertionExpr::SeqWithMatch {
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                repetition: Some(SeqRepetition { kind: "goto".into(), min: 1, max: Some(2) }),
+            },
+            AssertionExpr::SeqWithMatch {
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                repetition: Some(SeqRepetition { kind: "nonconsecutive".into(), min: 1, max: Some(2) }),
+            },
+            AssertionExpr::FirstMatch {
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Conditional {
+                cond: cond_s.clone(),
+                if_expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                else_expr: Some(Box::new(AssertionExpr::Simple { expr: c_bits(1, false, "1"), repetition: None })),
+            },
+            AssertionExpr::Clocking {
+                clocking: clk_ev.clone(),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::DisableIff {
+                cond: sig_ref("rst", 1, false),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Unary {
+                op: "Always".into(),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Unary {
+                op: "Eventually".into(),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Unary {
+                op: "Nexttime".into(),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Unary {
+                op: "Not".into(),
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "OverlappedImplication".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "NonOverlappedImplication".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "And".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: c_bits(1, false, "1"), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "Or".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: c_bits(1, false, "1"), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "Iff".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+            AssertionExpr::Binary {
+                op: "UntilWith".into(),
+                left: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                right: Box::new(AssertionExpr::Simple { expr: sig_ref("rst", 1, false), repetition: None }),
+            },
+            AssertionExpr::SeqConcat {
+                elements: vec![
+                    SeqElement {
+                        delay_min: 0,
+                        delay_max: None,
+                        expr: AssertionExpr::Simple { expr: cond_s.clone(), repetition: None },
+                    },
+                    SeqElement {
+                        delay_min: 1,
+                        delay_max: Some(2),
+                        expr: AssertionExpr::Simple { expr: cond_s.clone(), repetition: None },
+                    },
+                ],
+            },
+            AssertionExpr::StrongWeak {
+                expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+            },
+        ];
+
+        let mut sva_stmts: Vec<Stmt> = all_sva
+            .into_iter()
+            .enumerate()
+            .map(|(i, prop)| Stmt::ConcurrentAssert {
+                assert_kind: "assert".into(),
+                prop,
+                loc: format!("sva:{i}"),
+            })
+            .collect();
+        sva_stmts.push(Stmt::ImmediateAssert {
+            assert_kind: "assume".into(),
+            cond: cond_s.clone(),
+            loc: "imm:0".into(),
+        });
+
+        let comb_stmts = Stmt::Block {
+            label: Some("comb_blk".into()),
+            items: vec![
+                Stmt::Empty,
+                Stmt::VarDecl {
+                    name: "locv".into(),
+                    width: 8,
+                    signed: false,
+                    init: Some(c_bits(8, false, "00000000")),
+                },
+                Stmt::ExprStmt {
+                    expr: Expr::AssignExpr {
+                        width: 8,
+                        signed: false,
+                        lhs: Box::new(sig_ref("locv", 8, false)),
+                        rhs: Box::new(a_s.clone()),
+                    },
+                },
+                Stmt::If {
+                    check: "unique".into(),
+                    loc: "if:0".into(),
+                    cond: cond_s.clone(),
+                    then: Box::new(Stmt::Assign {
+                        loc: "as:0".into(),
+                        lhs: sig_ref("comb_o", 8, false),
+                        rhs: sig_ref("locv", 8, false),
+                    }),
+                    else_branch: Some(Box::new(Stmt::Case {
+                        check: "none".into(),
+                        loc: "case:0".into(),
+                        case_kind: "casez".into(),
+                        expr: sig_ref("a", 8, false),
+                        items: vec![CaseItem {
+                            exprs: vec![c_bits(8, false, "00000000")],
+                            body: Stmt::Assign {
+                                loc: "as:1".into(),
+                                lhs: sig_ref("comb_o", 8, false),
+                                rhs: c_bits(8, false, "11111111"),
+                            },
+                        }],
+                        default: Some(Box::new(Stmt::Assign {
+                            loc: "as:2".into(),
+                            lhs: sig_ref("comb_o", 8, false),
+                            rhs: a_s.clone(),
+                        })),
+                    })),
+                },
+                Stmt::ForLoop {
+                    loc: "for:0".into(),
+                    loop_var: Some("k".into()),
+                    init: Some(c_bits(32, true, &"0".repeat(32))),
+                    stop: Some(bin(
+                        "LessThan",
+                        1,
+                        true,
+                        sig_ref("k", 32, true),
+                        c_bits(32, true, "00000000000000000000000000000010"),
+                    )),
+                    step: Some(un("Postincrement", 32, true, sig_ref("k", 32, true))),
+                    body: Some(Box::new(Stmt::Assign {
+                        loc: "for_as:0".into(),
+                        lhs: Expr::RangeSelect {
+                            width: 4,
+                            signed: false,
+                            value: Box::new(sig_ref("lhs_vec", 8, false)),
+                            sel_kind: "indexed_up".into(),
+                            left_const: None,
+                            right_const: Some(4),
+                            left: Some(Box::new(bin(
+                                "Multiply",
+                                32,
+                                true,
+                                sig_ref("k", 32, true),
+                                c_bits(32, true, "00000000000000000000000000000100"),
+                            ))),
+                            right: Some(Box::new(c_bits(32, true, "00000000000000000000000000000100"))),
+                            range_left: Some(7),
+                            range_right: Some(0),
+                        },
+                        rhs: Expr::FieldSelect {
+                            width: 4,
+                            signed: false,
+                            bit_offset: 0,
+                            value: Box::new(a_s.clone()),
+                        },
+                    })),
+                },
+                Stmt::RepeatLoop {
+                    count: 2,
+                    body: Box::new(Stmt::Assign {
+                        loc: "rep:0".into(),
+                        lhs: Expr::Concat {
+                            width: 8,
+                            signed: false,
+                            operands: vec![sig_ref("cat_hi", 4, false), sig_ref("cat_lo", 4, false)],
+                        },
+                        rhs: a_s.clone(),
+                    }),
+                },
+            ],
+        };
+
+        let ff_body = Stmt::Timed {
+            timing: Box::new(clk_ev),
+            body: Box::new(Stmt::Block {
+                label: None,
+                items: {
+                    let mut v = vec![
+                        Stmt::Nba {
+                            loc: "nba:0".into(),
+                            lhs: q_s.clone(),
+                            rhs: a_s.clone(),
+                        },
+                        Stmt::Nba {
+                            loc: "nba:mem".into(),
+                            lhs: Expr::MemSelect {
+                                width: 8,
+                                signed: false,
+                                value: Box::new(sig_ref("mem", 8, false)),
+                                selector: Box::new(sig_ref("cond", 1, false)),
+                            },
+                            rhs: a_s,
+                        },
+                    ];
+                    v.extend(sva_stmts);
+                    v
+                },
+            }),
+        };
+
+        let design = ElaboratedDesign {
+            module: "complete_stmt_sva_cov".into(),
+            signals: vec![
+                SignalDecl { name: "clk".into(), width: 1, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "rst".into(), width: 1, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "cond".into(), width: 1, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "a".into(), width: 8, signed: false, direction: "input".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "comb_o".into(), width: 8, signed: false, direction: "output".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "lhs_vec".into(), width: 8, signed: false, direction: "output".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "cat_hi".into(), width: 4, signed: false, direction: "output".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "cat_lo".into(), width: 4, signed: false, direction: "output".into(), init: None, attrs: vec![], is_net: false },
+                SignalDecl { name: "q".into(), width: 8, signed: false, direction: "output".into(), init: None, attrs: vec![], is_net: false },
+            ],
+            memories: vec![MemDecl {
+                name: "mem".into(),
+                data_width: 8,
+                depth: 4,
+                lo_index: 0,
+            }],
+            assigns: vec![],
+            processes: vec![
+                ProcessDecl { kind: "always_comb".into(), body: comb_stmts },
+                ProcessDecl { kind: "always_ff".into(), body: ff_body },
+            ],
+        };
+        let module = lower_to_ir(&design).expect("lower complete stmt + sva matrix");
+        assert!(!module.properties.is_empty());
+    }
+
+    #[test]
+    fn complete_error_paths_and_unsupported_variants() {
+        let base_signals = vec![SignalDecl {
+            name: "x".into(),
+            width: 8,
+            signed: false,
+            direction: "output".into(),
+            init: None,
+            attrs: vec![],
+            is_net: false,
+        }];
+        let err_expr = ElaboratedDesign {
+            module: "err_expr".into(),
+            signals: vec![SignalDecl {
+                name: "x".into(),
+                width: 8,
+                signed: false,
+                direction: "output".into(),
+                init: None,
+                attrs: vec![],
+                is_net: false,
+            }],
+            memories: vec![],
+            assigns: vec![ContAssign {
+                lhs: sig_ref("x", 8, false),
+                rhs: Expr::Unsupported { width: 8, signed: false },
+                loc: "err:0".into(),
+            }],
+            processes: vec![],
+        };
+        assert!(lower_to_ir(&err_expr).is_err());
+
+        let err_stmt = ElaboratedDesign {
+            module: "err_stmt".into(),
+            signals: base_signals,
+            memories: vec![],
+            assigns: vec![],
+            processes: vec![ProcessDecl {
+                kind: "always_comb".into(),
+                body: Stmt::Unsupported { loc: "err_stmt:0".into() },
+            }],
+        };
+        assert!(lower_to_ir(&err_stmt).is_err());
+
+        let err_assert = ElaboratedDesign {
+            module: "err_assert".into(),
+            signals: vec![SignalDecl {
+                name: "clk".into(),
+                width: 1,
+                signed: false,
+                direction: "input".into(),
+                init: None,
+                attrs: vec![],
+                is_net: false,
+            }],
+            memories: vec![],
+            assigns: vec![],
+            processes: vec![ProcessDecl {
+                kind: "always_ff".into(),
+                body: Stmt::Timed {
+                    timing: Box::new(TimingJson::SignalEvent {
+                        edge: "posedge".into(),
+                        expr: sig_ref("clk", 1, false),
+                    }),
+                    body: Box::new(Stmt::ConcurrentAssert {
+                        assert_kind: "assert".into(),
+                        prop: AssertionExpr::Unsupported,
+                        loc: "err_sva:0".into(),
+                    }),
+                },
+            }],
+        };
+        assert!(lower_to_ir(&err_assert).is_err());
+    }
 }

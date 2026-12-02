@@ -20,7 +20,7 @@ use vf_engine::equiv::{check_slec, parse_reset_spec, SlecConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
 use vf_engine::pdr::{run_pdr, PdrConfig};
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
-use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks};
+use vf_ir::passes::{async2sync, clk2fflogic, has_multiple_clocks, sync_single_clock_props};
 use vf_ir::Module;
 use vf_slang::{compile_to_ir, CompileOptions};
 
@@ -1176,6 +1176,8 @@ fn compile_from_args(args: &Value, files_key: &str) -> Result<Module> {
     let mut m = compile_to_ir(&opts)?;
     if has_multiple_clocks(&m) {
         clk2fflogic(&mut m);
+    } else {
+        sync_single_clock_props(&mut m);
     }
     if m.ffs.iter().any(|f| f.async_reset.is_some()) {
         async2sync(&mut m);

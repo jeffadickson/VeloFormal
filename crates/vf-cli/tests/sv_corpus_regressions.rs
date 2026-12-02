@@ -1376,6 +1376,169 @@ endmodule
     );
 }
 
+#[test]
+fn test_btor2_init_const_before_state_and_display_in_always_ff() {
+    let sv = write_temp_sv(
+        "btor2_init_display.sv",
+        r#"
+module btor2_init_display (
+    input  logic clk,
+    input  logic inc,
+    output logic [3:0] cnt
+);
+    initial cnt = 4'd0;
+
+    always_ff @(posedge clk) begin
+        if (inc && cnt < 4'd10)
+            cnt <= cnt + 4'd1;
+    end
+
+    always_ff @(negedge clk) begin
+        if (cnt == 4'd15 && inc)
+            $display("%m overflow at %t", $time);
+    end
+
+    always @(posedge clk) begin
+        assert(cnt <= 4'd10);
+    end
+endmodule
+"#,
+    );
+    let btor = Command::new(vf_bin())
+        .args(["dump-btor2", sv.to_str().unwrap()])
+        .output()
+        .expect("run dump-btor2");
+    assert!(
+        btor.status.success(),
+        "dump-btor2 failed: {}",
+        String::from_utf8_lossy(&btor.stderr)
+    );
+    let btor_txt = String::from_utf8_lossy(&btor.stdout);
+    for line in btor_txt.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.get(1).copied() == Some("init") && cols.len() >= 5 {
+            let state_id: usize = cols[3].parse().expect("state id");
+            let val_id: usize = cols[4].parse().expect("init val id");
+            assert!(
+                state_id > val_id,
+                "BTOR2 init requires state_id ({state_id}) > init_val_id ({val_id}) in line: {line}"
+            );
+        }
+    }
+
+    let prv = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&prv.stdout);
+    let stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_typedef_cast_submod_input_is_net_and_default_clocking_dual_edge() {
+    // 1. Typedef / enum cast around part-select preserves full width
+    let cast_sv = write_temp_sv(
+        "enum_cast_slice.sv",
+        r#"
+package cast_pkg;
+    typedef enum logic [6:0] { OP_LUI = 7'h37, OP_OP = 7'h33 } op_e;
+endpackage
+module enum_cast_slice (
+    input  logic [31:0] instr,
+    output logic        is_op
+);
+    import cast_pkg::*;
+    op_e op;
+    always_comb begin
+        op = op_e'(instr[6:0]);
+        is_op = (op == OP_OP);
+    end
+endmodule
+"#,
+    );
+    let ir_out = Command::new(vf_bin())
+        .args(["dump-ir", "--top", "enum_cast_slice", cast_sv.to_str().unwrap()])
+        .output()
+        .expect("run dump-ir on enum_cast_slice");
+    assert!(ir_out.status.success());
+    let ir_txt = String::from_utf8_lossy(&ir_out.stdout);
+    assert!(
+        ir_txt.contains("[6:0]") && !ir_txt.contains("zext("),
+        "expected [6:0] slice without truncation to [0:0], got:\n{ir_txt}"
+    );
+
+    // 2. Unconnected submodule input port remains an unconstrained BTOR2 input, not AnyConst state
+    let sub_sv = write_temp_sv(
+        "sub_in.sv",
+        r#"
+module leaf(input logic clk, input logic [3:0] ext_in, output logic [3:0] y);
+    always_comb y = ext_in;
+endmodule
+module sub_in_top(input logic clk, output logic [3:0] y);
+    wire [3:0] open_w;
+    leaf u(.clk(clk), .ext_in(open_w), .y(y));
+    always @(posedge clk) assert(1'b1);
+endmodule
+"#,
+    );
+    let btor_out = Command::new(vf_bin())
+        .args(["dump-btor2", "--top", "sub_in_top", sub_sv.to_str().unwrap()])
+        .output()
+        .expect("run dump-btor2 on sub_in_top");
+    assert!(btor_out.status.success());
+    let btor_txt = String::from_utf8_lossy(&btor_out.stdout);
+    assert!(
+        !btor_txt.lines().any(|l| l.contains(" state ") && l.contains("u.ext_in")),
+        "unconnected submodule input u.ext_in must not become AnyConst state:\n{btor_txt}"
+    );
+
+    // 3. default clocking + default disable iff + @(negedge clk) dual-edge proof
+    let dual_sv = write_temp_sv(
+        "dual_edge_sva.sv",
+        r#"
+module dual_edge_sva(
+    input logic clk,
+    input logic rstn,
+    input logic req,
+    input logic gnt
+);
+    default clocking cb @(posedge clk); endclocking
+    default disable iff (!rstn);
+
+    initial assume (!rstn);
+
+    logic rstn_at_posedge;
+    always_ff @(posedge clk) rstn_at_posedge <= rstn;
+    a_rstn_sync: assume property (@(negedge clk) disable iff (0) rstn |-> rstn_at_posedge);
+
+    logic [8:0] beat;
+    always_ff @(posedge clk) begin
+        if (!rstn) beat <= 9'd0;
+        else if (req && gnt) beat <= 9'd0;
+        else if (req) beat <= beat + 9'd1;
+    end
+    a_beat_small: assume property (req && gnt |-> beat <= 9'd1);
+    a_beat_bounded: assert property (req && gnt |-> beat <= 9'd255);
+endmodule
+"#,
+    );
+    let prv = Command::new(vf_bin())
+        .args(["prove", "--top", "dual_edge_sva", "--depth", "6", dual_sv.to_str().unwrap()])
+        .output()
+        .expect("run prove on dual_edge_sva");
+    let prv_stdout = String::from_utf8_lossy(&prv.stdout);
+    let prv_stderr = String::from_utf8_lossy(&prv.stderr);
+    assert!(
+        prv.status.success() && prv_stdout.contains("PROVED"),
+        "expected PROVED on dual_edge_sva, got stdout={prv_stdout} stderr={prv_stderr}"
+    );
+}
+
+
 
 
 

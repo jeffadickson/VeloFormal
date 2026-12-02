@@ -115,6 +115,7 @@ public:
     std::unordered_map<const Symbol*, std::string> symNames;
     std::vector<std::string> errors;
     const Expression* curAssignLhs = nullptr;
+    const Scope* curScope = nullptr;
 
     ElaboratedEmitter(Compilation& comp, const SourceManager& sm, JsonWriter& jw) :
         comp(comp), sm(sm), jw(jw) {}
@@ -516,7 +517,10 @@ public:
             }
             jw.writeProperty("kind"); jw.writeValue(pkind);
             jw.writeProperty("body");
+            const Scope* prevScope = curScope;
+            curScope = p.sym->getParentScope();
             emitStmt(p.sym->getBody());
+            curScope = prevScope;
             jw.endObject();
         }
         jw.endArray();
@@ -572,6 +576,74 @@ public:
             jw.writeProperty("max"); jw.writeValue(static_cast<uint64_t>(*rep.range.max));
         }
         jw.endObject();
+    }
+
+    static bool hasExplicitClocking(const AssertionExpr& ae) {
+        switch (ae.kind) {
+            case AssertionExprKind::Clocking:
+                return true;
+            case AssertionExprKind::DisableIff:
+                return hasExplicitClocking(ae.as<DisableIffAssertionExpr>().expr);
+            case AssertionExprKind::StrongWeak:
+                return hasExplicitClocking(ae.as<StrongWeakAssertionExpr>().expr);
+            case AssertionExprKind::FirstMatch:
+                return hasExplicitClocking(ae.as<FirstMatchAssertionExpr>().seq);
+            case AssertionExprKind::SequenceWithMatch:
+                return hasExplicitClocking(ae.as<SequenceWithMatchExpr>().expr);
+            case AssertionExprKind::Unary:
+                return hasExplicitClocking(ae.as<UnaryAssertionExpr>().expr);
+            case AssertionExprKind::Binary: {
+                auto& b = ae.as<BinaryAssertionExpr>();
+                return hasExplicitClocking(b.left) || hasExplicitClocking(b.right);
+            }
+            case AssertionExprKind::Conditional: {
+                auto& ca = ae.as<ConditionalAssertionExpr>();
+                return hasExplicitClocking(ca.ifExpr) ||
+                       (ca.elseExpr && hasExplicitClocking(*ca.elseExpr));
+            }
+            case AssertionExprKind::Simple: {
+                auto& s = ae.as<SimpleAssertionExpr>();
+                if (auto* inst = s.expr.as_if<AssertionInstanceExpression>())
+                    return hasExplicitClocking(inst->body);
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    static bool hasExplicitDisable(const AssertionExpr& ae) {
+        switch (ae.kind) {
+            case AssertionExprKind::DisableIff:
+                return true;
+            case AssertionExprKind::Clocking:
+                return hasExplicitDisable(ae.as<ClockingAssertionExpr>().expr);
+            case AssertionExprKind::StrongWeak:
+                return hasExplicitDisable(ae.as<StrongWeakAssertionExpr>().expr);
+            case AssertionExprKind::FirstMatch:
+                return hasExplicitDisable(ae.as<FirstMatchAssertionExpr>().seq);
+            case AssertionExprKind::SequenceWithMatch:
+                return hasExplicitDisable(ae.as<SequenceWithMatchExpr>().expr);
+            case AssertionExprKind::Unary:
+                return hasExplicitDisable(ae.as<UnaryAssertionExpr>().expr);
+            case AssertionExprKind::Binary: {
+                auto& b = ae.as<BinaryAssertionExpr>();
+                return hasExplicitDisable(b.left) || hasExplicitDisable(b.right);
+            }
+            case AssertionExprKind::Conditional: {
+                auto& ca = ae.as<ConditionalAssertionExpr>();
+                return hasExplicitDisable(ca.ifExpr) ||
+                       (ca.elseExpr && hasExplicitDisable(*ca.elseExpr));
+            }
+            case AssertionExprKind::Simple: {
+                auto& s = ae.as<SimpleAssertionExpr>();
+                if (auto* inst = s.expr.as_if<AssertionInstanceExpression>())
+                    return hasExplicitDisable(inst->body);
+                return false;
+            }
+            default:
+                return false;
+        }
     }
 
     void emitAssertionExpr(const AssertionExpr& ae) {
@@ -819,7 +891,35 @@ public:
                 auto& ca = stmt.as<ConcurrentAssertionStatement>();
                 jw.writeProperty("kind"); jw.writeValue(std::string_view("concurrent_assert"));
                 jw.writeProperty("assert_kind"); jw.writeValue(assertKindStr(ca.assertionKind));
-                jw.writeProperty("prop"); emitAssertionExpr(ca.propertySpec);
+                jw.writeProperty("prop");
+                const ClockingBlockSymbol* defCb = nullptr;
+                if (!hasExplicitClocking(ca.propertySpec) && curScope) {
+                    if (const Symbol* dc = comp.getDefaultClocking(*curScope))
+                        defCb = dc->as_if<ClockingBlockSymbol>();
+                }
+                const Expression* defDis = nullptr;
+                if (!hasExplicitDisable(ca.propertySpec) && curScope) {
+                    defDis = comp.getDefaultDisable(*curScope);
+                }
+                if (defCb) {
+                    jw.startObject();
+                    jw.writeProperty("kind"); jw.writeValue(std::string_view("clocking"));
+                    jw.writeProperty("clocking"); emitTiming(defCb->getEvent());
+                    jw.writeProperty("expr");
+                }
+                if (defDis) {
+                    jw.startObject();
+                    jw.writeProperty("kind"); jw.writeValue(std::string_view("disable_iff"));
+                    jw.writeProperty("cond"); emitExpr(*defDis);
+                    jw.writeProperty("expr");
+                }
+                emitAssertionExpr(ca.propertySpec);
+                if (defDis) {
+                    jw.endObject();
+                }
+                if (defCb) {
+                    jw.endObject();
+                }
                 jw.writeProperty("loc"); jw.writeValue(formatLoc(ca.sourceRange));
                 break;
             }
