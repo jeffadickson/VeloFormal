@@ -1258,6 +1258,219 @@ endmodule
     );
 }
 
+#[test]
+fn test_disjoint_slice_multi_always_ff_merging_proves() {
+    // Regression for Bug #33 (ZipCPU/dspfilters lfsr.v):
+    // Separate clocked `always` blocks driving disjoint bit-slices of one register must merge.
+    let sv = write_temp_sv(
+        "disjoint_seq_ff.sv",
+        r#"
+module disjoint_seq_ff (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic [7:0] d_i,
+    output logic [7:0] q_o
+);
+    logic [7:0] sreg;
+    initial sreg = 8'h00;
+
+    always @(posedge clk) begin
+        if (rst) sreg[3:0] <= 4'hA;
+        else     sreg[3:0] <= d_i[3:0];
+    end
+
+    always @(posedge clk) begin
+        if (rst) sreg[7:4] <= 4'h5;
+        else     sreg[7:4] <= d_i[7:4];
+    end
+
+    assign q_o = sreg;
+
+    reg f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= 1'b1;
+
+    always @(posedge clk) begin
+        if (f_past_valid && $past(rst)) begin
+            assert(q_o == 8'h5A);
+        end
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_initial_concat_lhs_and_replicate_rhs_proves() {
+    // Regression for Bugs #34 & #38 (wbwatchdog.v, zipdma_rxgears.v, pipefetch.v):
+    // `initial { a, b } = 2'b00;` and `initial r = {(4){1'b1}};` must set exact init values.
+    let sv = write_temp_sv(
+        "init_concat_rep.sv",
+        r#"
+module init_concat_rep (
+    input  logic       clk,
+    output logic       a,
+    output logic       b,
+    output logic [3:0] r
+);
+    initial { a, b } = 2'b00;
+    initial r = {(4){1'b1}};
+
+    always @(posedge clk) begin
+        a <= a;
+        b <= b;
+        r <= r;
+    end
+
+    always @(*) begin
+        assert(!a && !b && r == 4'hF);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_identity_self_assign_on_anyseq_wire_no_comb_loop() {
+    // Regression for Bug #35 (ZipCPU/wbuart32 axiluart.v):
+    // `assign w = w;` on an unconstrained wire must be skipped instead of forming a comb loop.
+    let sv = write_temp_sv(
+        "identity_self_assign.sv",
+        r#"
+module identity_self_assign (
+    input  logic a,
+    output logic y
+);
+    (* anyseq *) wire w;
+    assign w = w;
+    assign y = a ^ w ^ w;
+
+    always_comb begin
+        assert(y == a);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_mem_element_bit_select_lhs_write_proves() {
+    // Regression for Bug #36 (ZipCPU/wb2axip axilxbar.v & wbxbar.v):
+    // `mem[addr][bit] <= val;` read-modify-write on unpacked array elements.
+    let sv = write_temp_sv(
+        "mem_bit_select_lhs.sv",
+        r#"
+module mem_bit_select_lhs (
+    input  logic       clk,
+    input  logic       we,
+    input  logic [1:0] addr,
+    input  logic [1:0] bit_idx,
+    output logic [3:0] rd_o
+);
+    logic [3:0] mem [0:3];
+    integer i;
+    initial begin
+        for (i = 0; i < 4; i = i + 1) mem[i] = 4'h0;
+    end
+
+    always @(posedge clk) begin
+        if (we) begin
+            mem[addr][bit_idx] <= 1'b1;
+            mem[addr][0] <= 1'b1;
+        end
+    end
+
+    assign rd_o = mem[addr];
+
+    reg f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= 1'b1;
+
+    always @(posedge clk) begin
+        if (f_past_valid && $past(we) && addr == $past(addr)) begin
+            assert(rd_o[0] == 1'b1);
+        end
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_logic_and_const_zero_eliminates_false_comb_loop() {
+    // Regression for Bug #39 (ZipCPU/wb2axip sfifo.v + axisbroadcast.v):
+    // `(i_rd && 1'b0) ? 1'b0 : r_full` must fold `&& 1'b0` -> `1'b0` before topo_sort_comb.
+    let sv = write_temp_sv(
+        "const_zero_no_loop.sv",
+        r#"
+module const_zero_no_loop #(parameter [0:0] OPT_WRITE_ON_FULL = 1'b0) (
+    input  logic clk,
+    input  logic r_full,
+    output logic o_full,
+    output logic i_rd
+);
+    assign o_full = (i_rd && OPT_WRITE_ON_FULL) ? 1'b0 : r_full;
+    assign i_rd   = !o_full;
+
+    always_comb begin
+        assert(o_full == r_full);
+        assert(i_rd == !r_full);
+    end
+endmodule
+"#,
+    );
+    let out = Command::new(vf_bin())
+        .args(["prove", sv.to_str().unwrap()])
+        .output()
+        .expect("run prove");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PROVED"),
+        "expected PROVED, got stdout={stdout} stderr={stderr}"
+    );
+}
+
 
 
 

@@ -41,6 +41,9 @@ impl CompileOptions {
 pub fn elaborate_json(opts: &CompileOptions) -> Result<(String, String)> {
     let mut args = Vec::new();
     args.push("veloformal".to_string());
+    args.push("--timescale".to_string());
+    args.push("1ns/1ps".to_string());
+    args.push("--allow-use-before-declare".to_string());
     if opts.formal_mode {
         args.push("-DFORMAL".to_string());
     }

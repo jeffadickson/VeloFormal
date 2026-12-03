@@ -574,12 +574,30 @@ impl Module {
     pub fn logic_and(&mut self, a: ExprId, b: ExprId) -> ExprId {
         let a = self.to_bool(a);
         let b = self.to_bool(b);
+        if a == b {
+            return a;
+        }
+        if let ExprKind::Const(c) = &self.expr(a).kind {
+            return if c.is_zero() { a } else { b };
+        }
+        if let ExprKind::Const(c) = &self.expr(b).kind {
+            return if c.is_zero() { b } else { a };
+        }
         self.intern(1, ExprKind::And(a, b))
     }
 
     pub fn logic_or(&mut self, a: ExprId, b: ExprId) -> ExprId {
         let a = self.to_bool(a);
         let b = self.to_bool(b);
+        if a == b {
+            return a;
+        }
+        if let ExprKind::Const(c) = &self.expr(a).kind {
+            return if c.is_zero() { b } else { a };
+        }
+        if let ExprKind::Const(c) = &self.expr(b).kind {
+            return if c.is_zero() { a } else { b };
+        }
         self.intern(1, ExprKind::Or(a, b))
     }
 

@@ -237,10 +237,12 @@ impl Lowerer {
                 }
             } else {
                 let val = collapse_slice_concat(&mut self.module, val);
-                self.module.comb.push(CombAssign {
-                    signal: sig,
-                    value: val,
-                });
+                if !matches!(self.module.expr(val).kind, ExprKind::Signal(s) if s == sig) {
+                    self.module.comb.push(CombAssign {
+                        signal: sig,
+                        value: val,
+                    });
+                }
             }
         }
 
@@ -639,6 +641,27 @@ impl Lowerer {
                             }
                         }
                     }
+                    Expr::Concat { operands, .. } => {
+                        let total_w: u32 = operands.iter().map(|op| op.width().max(1)).sum();
+                        if total_w > 0 {
+                            if let Some(c) = self.try_eval_const(rhs, total_w, false) {
+                                let mut bit_pos = 0usize;
+                                for op in operands {
+                                    let ow = op.width().max(1) as usize;
+                                    if bit_pos + ow <= c.bits.len() {
+                                        let slice_bits = c.bits[bit_pos..bit_pos + ow].to_string();
+                                        if let Expr::Ref { name, .. } = op {
+                                            if let Some(sig) = self.module.find_signal(name) {
+                                                self.inits
+                                                    .insert(sig, ConstBits::new(ow as u32, slice_bits));
+                                            }
+                                        }
+                                    }
+                                    bit_pos += ow;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -934,19 +957,57 @@ impl Lowerer {
             } else {
                 val
             };
-            if self.inst.multi_driver_checks && self.seq_drivers.contains_key(&sig) {
-                self.record_multi_driven(sig, "driven by multiple clocked always blocks");
-            }
             driven_in_this_block.insert(sig);
+            if let Some((prev_next, prev_clk, prev_arst)) = self.seq_drivers.get(&sig).cloned() {
+                let w = self.module.signal(sig).width;
+                if let Some(merged_next) =
+                    merge_disjoint_seq_expr(&mut self.module, prev_next, combined, sig, w)
+                {
+                    let merged_arst = match (prev_arst, arst) {
+                        (Some(pa), Some(na)) => {
+                            let rv = merge_disjoint_seq_expr(
+                                &mut self.module,
+                                pa.reset_val,
+                                na.reset_val,
+                                sig,
+                                w,
+                            )
+                            .unwrap_or(na.reset_val);
+                            Some(AsyncReset {
+                                cond: pa.cond,
+                                reset_val: rv,
+                            })
+                        }
+                        (Some(pa), None) => Some(pa),
+                        (None, Some(na)) => Some(na),
+                        (None, None) => None,
+                    };
+                    self.seq_drivers
+                        .insert(sig, (merged_next, prev_clk.or(clock), merged_arst));
+                    continue;
+                }
+                if self.inst.multi_driver_checks {
+                    self.record_multi_driven(sig, "driven by multiple clocked always blocks");
+                }
+            }
             self.seq_drivers.insert(sig, (combined, clock, arst));
         }
         for (sig, val) in blocking_env {
             let arst = arst_vals.remove(&sig);
-            if self.inst.multi_driver_checks
-                && !driven_in_this_block.contains(&sig)
-                && self.seq_drivers.contains_key(&sig)
-            {
-                self.record_multi_driven(sig, "driven by multiple clocked always blocks");
+            if !driven_in_this_block.contains(&sig) {
+                if let Some((prev_next, prev_clk, prev_arst)) = self.seq_drivers.get(&sig).cloned() {
+                    let w = self.module.signal(sig).width;
+                    if let Some(merged_next) =
+                        merge_disjoint_seq_expr(&mut self.module, prev_next, val, sig, w)
+                    {
+                        self.seq_drivers
+                            .insert(sig, (merged_next, prev_clk.or(clock), prev_arst.or(arst)));
+                        continue;
+                    }
+                    if self.inst.multi_driver_checks {
+                        self.record_multi_driven(sig, "driven by multiple clocked always blocks");
+                    }
+                }
             }
             self.seq_drivers.entry(sig).or_insert((val, clock, arst));
         }
@@ -2162,6 +2223,70 @@ impl Lowerer {
                             let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
                             let updated = self.module.intern(w, ExprKind::Or(cleared, shifted));
                             target.insert(sig, updated);
+                            return Ok(());
+                        }
+                    }
+                }
+                // Bit-select inside an unpacked array element: `mem[idx][bit] = rhs;`
+                if let Expr::MemSelect {
+                    value: mem_val,
+                    selector: mem_sel,
+                    ..
+                } = value.as_ref()
+                {
+                    if let Expr::Ref { name, .. } = mem_val.as_ref() {
+                        if let Some(&mem_id) = self.module.mem_by_name.get(name) {
+                            let mem = self.module.memory(mem_id);
+                            let aw = mem.addr_width;
+                            let dw = mem.data_width;
+                            let addr_raw = self.lower_expr(mem_sel, target)?;
+                            let addr = self.module.resize(addr_raw, aw, false);
+                            let old_word = mem_writes
+                                .iter()
+                                .rev()
+                                .find(|w| w.mem == mem_id && w.addr == addr)
+                                .map(|w| w.data)
+                                .unwrap_or_else(|| {
+                                    self.module.intern(dw, ExprKind::MemRead { mem: mem_id, addr })
+                                });
+                            let elem_w = (*width).max(1);
+                            let rhs_sized = self.module.resize(rhs, elem_w, false);
+                            let new_word = if let Some(raw_bit) = self.try_eval_i64(selector) {
+                                let lo = self.normalize_bit_index(raw_bit, *range_left, *range_right)
+                                    * elem_w;
+                                let hi = (lo + elem_w - 1).min(dw.saturating_sub(1));
+                                if lo <= hi && hi < dw {
+                                    self.module.update_slice(old_word, hi, lo, rhs_sized)
+                                } else {
+                                    old_word
+                                }
+                            } else {
+                                let sel_e = self.lower_expr(selector, target)?;
+                                let sel_w = self.module.resize(sel_e, dw, false);
+                                let bit_shift = if elem_w == 1 {
+                                    sel_w
+                                } else {
+                                    let ew_c = self.module.c_u64(dw, elem_w as u64);
+                                    self.module.intern(dw, ExprKind::Mul(sel_w, ew_c))
+                                };
+                                let elem_mask = self.module.c_bits(
+                                    ConstBits::new(elem_w, "1".repeat(elem_w as usize))
+                                        .resize_zext(dw),
+                                );
+                                let mask = self.module.intern(dw, ExprKind::Shl(elem_mask, bit_shift));
+                                let not_mask = self.module.not(mask);
+                                let cleared = self.module.intern(dw, ExprKind::And(old_word, not_mask));
+                                let rhs_zext = self.module.resize(rhs_sized, dw, false);
+                                let shifted = self.module.intern(dw, ExprKind::Shl(rhs_zext, bit_shift));
+                                self.module.intern(dw, ExprKind::Or(cleared, shifted))
+                            };
+                            mem_writes.push(MemWrite {
+                                mem: mem_id,
+                                addr,
+                                data: new_word,
+                                enable: guard,
+                                clock,
+                            });
                             return Ok(());
                         }
                     }
@@ -3669,6 +3794,37 @@ impl Lowerer {
                 };
                 Some(ConstBits::from_u128(target_width, val & mask))
             }
+            Expr::Concat { operands, .. } => {
+                let mut bits = String::new();
+                for op in operands {
+                    let ow = op.width().max(1);
+                    let c = self.try_eval_const(op, ow, false)?;
+                    bits.push_str(&c.bits);
+                }
+                if bits.is_empty() {
+                    return Some(ConstBits::from_u64(target_width, 0));
+                }
+                let c = ConstBits::new(bits.len() as u32, bits);
+                Some(if signed {
+                    c.resize_sext(target_width)
+                } else {
+                    c.resize_zext(target_width)
+                })
+            }
+            Expr::Replicate { count, concat, .. } => {
+                if *count == 0 {
+                    return Some(ConstBits::from_u64(target_width, 0));
+                }
+                let ow = concat.width().max(1);
+                let c = self.try_eval_const(concat, ow, false)?;
+                let bits = c.bits.repeat(*count as usize);
+                let rep = ConstBits::new(bits.len() as u32, bits);
+                Some(if signed {
+                    rep.resize_sext(target_width)
+                } else {
+                    rep.resize_zext(target_width)
+                })
+            }
             _ => None,
         }
     }
@@ -3724,6 +3880,109 @@ impl Lowerer {
             "",
         );
     }
+}
+
+/// Merge two sequential next-state (or async-reset) expressions for `sig` when `new_expr` only
+/// drives a strict subset of bit-slices of `sig` (leaving the remaining bits as untouched
+/// `Signal(sig)` / `Slice(Signal(sig), hi, lo)` passthroughs). Returns `Some(merged)` if a
+/// disjoint partial-slice merge was performed, or `None` if `new_expr` drives all bits of `sig`.
+fn merge_disjoint_seq_expr(
+    module: &mut Module,
+    prev_expr: ExprId,
+    new_expr: ExprId,
+    sig: SignalId,
+    width: u32,
+) -> Option<ExprId> {
+    if width < 2 {
+        return None;
+    }
+    let mut touched = vec![false; width as usize];
+    mark_touched_bits(module, new_expr, sig, 0, width, &mut touched);
+    let any_touched = touched.iter().any(|&b| b);
+    let any_untouched = touched.iter().any(|&b| !b);
+    if !any_touched || !any_untouched {
+        return None;
+    }
+    let mut merged = prev_expr;
+    let mut i = 0usize;
+    while i < touched.len() {
+        if !touched[i] {
+            i += 1;
+            continue;
+        }
+        let lo = i as u32;
+        while i < touched.len() && touched[i] {
+            i += 1;
+        }
+        let hi = (i - 1) as u32;
+        let part = slice_through_mux_budget(module, new_expr, hi, lo, 64);
+        merged = module.update_slice(merged, hi, lo, part);
+    }
+    Some(merged)
+}
+
+fn mark_touched_bits(
+    module: &Module,
+    expr: ExprId,
+    sig: SignalId,
+    lsb: u32,
+    w: u32,
+    touched: &mut [bool],
+) {
+    match &module.expr(expr).kind {
+        ExprKind::Signal(s) if *s == sig && lsb == 0 && w == touched.len() as u32 => {}
+        ExprKind::Slice {
+            expr: inner,
+            hi,
+            lo,
+        } if matches!(module.expr(*inner).kind, ExprKind::Signal(s) if s == sig)
+            && *lo == lsb
+            && *hi == lsb + w - 1 => {}
+        ExprKind::Mux {
+            then_val, else_val, ..
+        } => {
+            mark_touched_bits(module, *then_val, sig, lsb, w, touched);
+            mark_touched_bits(module, *else_val, sig, lsb, w, touched);
+        }
+        ExprKind::Concat(parts) => {
+            let mut cur_hi = lsb + w;
+            for &p in parts {
+                let pw = module.width(p);
+                let p_lo = cur_hi - pw;
+                mark_touched_bits(module, p, sig, p_lo, pw, touched);
+                cur_hi = p_lo;
+            }
+        }
+        _ => {
+            for b in lsb..(lsb + w) {
+                if let Some(slot) = touched.get_mut(b as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+}
+
+fn slice_through_mux_budget(
+    module: &mut Module,
+    expr: ExprId,
+    hi: u32,
+    lo: u32,
+    budget: usize,
+) -> ExprId {
+    if budget > 0 {
+        if let ExprKind::Mux {
+            cond,
+            then_val,
+            else_val,
+        } = module.expr(expr).kind
+        {
+            let t = slice_through_mux_budget(module, then_val, hi, lo, budget - 1);
+            let e = slice_through_mux_budget(module, else_val, hi, lo, budget - 1);
+            return if t == e { t } else { module.mux(cond, t, e) };
+        }
+    }
+    module.slice(expr, hi, lo)
 }
 
 /// Simplify nested `Slice(Concat(...), hi, lo)` nodes created by sequential bit-slice updates
