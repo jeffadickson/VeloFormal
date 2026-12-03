@@ -1639,6 +1639,9 @@ impl<'a> UhdmToAst<'a> {
                     VPI_OUTPUT => {
                         self.emit_cont_assign_or_mem_copy(high_expr, low_expr, loc);
                     }
+                    VPI_INOUT if self.child_drives_signal(cid, port_name) => {
+                        self.emit_cont_assign_or_mem_copy(high_expr, low_expr, loc);
+                    }
                     _ => {
                         self.emit_cont_assign_or_mem_copy(low_expr, high_expr, loc);
                     }
@@ -1647,6 +1650,119 @@ impl<'a> UhdmToAst<'a> {
 
             self.lower_body_module(cid, &child_prefix);
         }
+    }
+
+    fn expr_mentions_signal(&self, id: UhdmNodeId, target: &str) -> bool {
+        let n = self.db.node(id);
+        match n.object_type() {
+            UhdmObjectType::HierPath => n.get_string_field("VpiFullName") == Some(target),
+            UhdmObjectType::Operation => n
+                .get_list_field("Operands")
+                .iter()
+                .any(|&op| self.expr_mentions_signal(op, target)),
+            UhdmObjectType::BitSelect
+            | UhdmObjectType::PartSelect
+            | UhdmObjectType::IndexedPartSelect => {
+                n.get_string_field("VpiName") == Some(target)
+                    || n.get_ref_field("Actual_group")
+                        .is_some_and(|ag| self.expr_mentions_signal(ag, target))
+            }
+            _ => n.get_string_field("VpiName") == Some(target),
+        }
+    }
+
+    fn stmt_drives_signal(&self, stmt_id: UhdmNodeId, target: &str) -> bool {
+        let n = self.db.node(stmt_id);
+        match n.object_type() {
+            UhdmObjectType::Assignment => n
+                .get_ref_field("Lhs")
+                .is_some_and(|l| self.expr_mentions_signal(l, target)),
+            UhdmObjectType::Begin | UhdmObjectType::NamedBegin => n
+                .get_list_field("Stmts")
+                .iter()
+                .any(|&s| self.stmt_drives_signal(s, target)),
+            UhdmObjectType::EventControl
+            | UhdmObjectType::DelayControl
+            | UhdmObjectType::ForStmt
+            | UhdmObjectType::Repeat => n
+                .get_ref_field("VpiStmt")
+                .or_else(|| n.get_ref_field("Stmt"))
+                .is_some_and(|s| self.stmt_drives_signal(s, target)),
+            UhdmObjectType::IfStmt | UhdmObjectType::IfElse => {
+                n.get_ref_field("VpiStmt")
+                    .or_else(|| n.get_ref_field("Stmt"))
+                    .is_some_and(|s| self.stmt_drives_signal(s, target))
+                    || n.get_ref_field("VpiElseStmt")
+                        .or_else(|| n.get_ref_field("Else_stmt"))
+                        .is_some_and(|s| self.stmt_drives_signal(s, target))
+            }
+            UhdmObjectType::CaseStmt => n.get_list_field("Case_items").iter().any(|&ci| {
+                let cin = self.db.node(ci);
+                cin.get_ref_field("Stmt")
+                    .or_else(|| cin.get_ref_field("VpiStmt"))
+                    .is_some_and(|s| self.stmt_drives_signal(s, target))
+            }),
+            _ => false,
+        }
+    }
+
+    fn child_drives_signal(&self, scope_id: UhdmNodeId, port_name: &str) -> bool {
+        let node = self.db.node(scope_id);
+        for &ca_id in node.get_list_field("Cont_assigns") {
+            if let Some(lhs_id) = self.db.node(ca_id).get_ref_field("Lhs") {
+                if self.expr_mentions_signal(lhs_id, port_name) {
+                    return true;
+                }
+            }
+        }
+        for &proc_id in node.get_list_field("Process") {
+            let pn = self.db.node(proc_id);
+            if matches!(
+                pn.object_type(),
+                UhdmObjectType::Always | UhdmObjectType::Initial
+            ) {
+                if let Some(stmt_id) = pn.get_ref_field("Stmt") {
+                    if self.stmt_drives_signal(stmt_id, port_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for &gid in node.get_list_field("Gen_scopes") {
+            if self.child_drives_signal(gid, port_name) {
+                return true;
+            }
+        }
+        for &gaid in node.get_list_field("Gen_scope_arrays") {
+            for &gid in self.db.node(gaid).get_list_field("Gen_scopes") {
+                if self.child_drives_signal(gid, port_name) {
+                    return true;
+                }
+            }
+        }
+        for &gc_id in node.get_list_field("Modules") {
+            for &p_id in self.db.node(gc_id).get_list_field("Ports") {
+                let pn = self.db.node(p_id);
+                let Some(high_id) = pn.get_ref_field("High_conn") else {
+                    continue;
+                };
+                if !self.expr_mentions_signal(high_id, port_name) {
+                    continue;
+                }
+                let pdir = pn.get_int_field("VpiDirection").unwrap_or(VPI_INPUT as i64) as i32;
+                if pdir == VPI_OUTPUT {
+                    return true;
+                }
+                if pdir == VPI_INOUT {
+                    if let Some(gp_name) = pn.get_string_field("VpiName") {
+                        if self.child_drives_signal(gc_id, gp_name) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn resolve_signal_name(&self, raw_name: &str, prefix: &str) -> String {

@@ -1595,6 +1595,125 @@ endmodule
     }
 }
 
+#[test]
+fn test_fuzz_semantic_regressions_genvar_shadow_if_arr_inout_and_struct_stream() {
+    let sv = write_temp_sv(
+        "fuzz_semantic_regressions.sv",
+        r#"
+typedef struct packed { logic [3:0] hi; logic [3:0] lo; } fz_pair_t;
+interface fz_if #(parameter int DW = 4);
+    logic [DW-1:0] fwd;
+    logic [DW-1:0] rev;
+    logic          en;
+endinterface
+module fz_if_arr_sub #(parameter int DW = 4) (fz_if bus [1:0]);
+    assign bus[0].rev = bus[0].en ? DW'(bus[0].fwd + DW'(3)) : bus[0].fwd;
+    assign bus[1].rev = bus[1].en ? (bus[1].fwd ^ DW'(5)) : ~bus[1].fwd;
+endmodule
+module fz_leaf #(parameter int LW = 4, parameter type T = logic [LW-1:0], parameter int BIAS = 1) (
+    input  T d_in,
+    output logic [LW-1:0] d_out
+);
+    logic [LW+1:2] nz_v;
+    logic [LW-1:0] acc;
+    always_comb begin
+        nz_v = LW'(d_in) ^ LW'(BIAS);
+        acc = nz_v;
+        for (int i = 0; i < 2; i++) begin
+            acc = {acc[0], acc[LW-1:1]} ^ LW'(i + BIAS);
+        end
+        d_out = acc;
+    end
+endmodule
+module fz_top #(parameter int W = 8) (
+    input  logic [W-1:0] a,
+    input  logic [W-1:0] b,
+    input  logic sel,
+    output logic [W-1:0] y_hier,
+    output logic [W/2-1:0] y_if,
+    output logic [W/2-1:0] y_stream
+);
+    fz_pair_t ps_w;
+    assign ps_w.hi = a[W-1:W/2];
+    assign ps_w.lo = a[W/2-1:0];
+    assign y_stream = {<<{ps_w.hi}};
+
+    typedef logic [W/2-1:0] half_t;
+    logic [1:0][W/2-1:0] lanes;
+    for (genvar i = 0; i < 2; i++) begin : g_sub
+        fz_leaf #(.LW(W/2), .T(half_t), .BIAS(i + 3)) u_leaf (
+            .d_in (a[i*(W/2) +: (W/2)]),
+            .d_out(lanes[i])
+        );
+    end
+    assign y_hier = {lanes[1], lanes[0]};
+
+    fz_if #(W/2) u_arr [1:0] ();
+    assign u_arr[0].fwd = a[W/2-1:0];
+    assign u_arr[0].en  = sel;
+    assign u_arr[1].fwd = b[W/2-1:0];
+    assign u_arr[1].en  = ~sel;
+    fz_if_arr_sub #(W/2) u_sub (.bus(u_arr));
+    assign y_if = u_arr[0].rev ^ u_arr[1].rev;
+endmodule
+"#,
+    );
+    // Also prove exact RTL equivalence across golden behavioral calculation
+    let ref_sv = write_temp_sv(
+        "fuzz_semantic_regressions_ref.sv",
+        r#"
+module fz_ref #(parameter int W = 8) (
+    input  logic [W-1:0] a,
+    input  logic [W-1:0] b,
+    input  logic sel,
+    output logic [W-1:0] y_hier,
+    output logic [W/2-1:0] y_if,
+    output logic [W/2-1:0] y_stream
+);
+    assign y_stream = {a[4], a[5], a[6], a[7]};
+    assign y_if = (sel ? 4'(a[3:0] + 4'd3) : a[3:0]) ^ (~sel ? (b[3:0] ^ 4'd5) : ~b[3:0]);
+    function automatic [3:0] leaf_fn(input [3:0] d, input int bias);
+        logic [3:0] acc;
+        acc = d ^ 4'(bias);
+        for (int i = 0; i < 2; i++) begin
+            acc = {acc[0], acc[3:1]} ^ 4'(i + bias);
+        end
+        return acc;
+    endfunction
+    assign y_hier = {leaf_fn(a[7:4], 4), leaf_fn(a[3:0], 3)};
+endmodule
+"#,
+    );
+    for fe in ["rust", "cpp", "csharp"] {
+        let eq = Command::new(vf_bin())
+            .args([
+                "equiv",
+                "--gold",
+                ref_sv.to_str().unwrap(),
+                "--gate",
+                sv.to_str().unwrap(),
+                "--gold-top",
+                "fz_ref",
+                "--gate-top",
+                "fz_top",
+                "--gold-frontend",
+                "rust",
+                "--gate-frontend",
+                fe,
+                "--depth",
+                "2",
+            ])
+            .output()
+            .expect("run equiv");
+        let stdout = String::from_utf8_lossy(&eq.stdout);
+        let stderr = String::from_utf8_lossy(&eq.stderr);
+        assert!(
+            eq.status.success() && stdout.contains("EQUIVALENT"),
+            "[{fe}] expected EQUIVALENT on fuzz_semantic_regressions, got stdout={stdout} stderr={stderr}"
+        );
+    }
+}
+
 
 
 
