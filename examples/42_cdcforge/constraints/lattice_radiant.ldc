@@ -1,0 +1,21 @@
+# =============================================================================
+# CDCForge — Lattice Radiant / Diamond LDC/SDC Constraints
+# (CrossLink-NX, Certus-NX, ECP5, MachXO3, iCE40)
+# =============================================================================
+# Scoped to CDCForge synchronizers (`VENDOR = "LATTICE"`).
+# RTL embeds `(* syn_preserve = 1, syn_keep = 1, NOMERGE = "TRUE" *)` for both
+# Lattice Synthesis Engine (LSE) and Synplify Pro for Lattice.
+
+set min_period 8.0
+
+# Constrain synchronizer entry path to <= 1 destination cycle
+set_max_delay -from [get_clocks src_clk] \
+    -to [get_cells -hier *gen_lattice.sync_pipe*0*] $min_period
+
+# Constrain inter-stage synchronizer hop tightly to maximize metastability slack
+set_max_delay -from [get_cells -hier *gen_lattice.sync_pipe*0*] \
+    -to [get_cells -hier *gen_lattice.sync_pipe*1*] [expr {$min_period * 0.5}]
+
+# MCP / Bus Mailbox held payload path
+set_max_delay -from [get_cells -hier {*hold_reg* *msg_reg*}] \
+    -to [get_cells -hier *dst_data*] $min_period

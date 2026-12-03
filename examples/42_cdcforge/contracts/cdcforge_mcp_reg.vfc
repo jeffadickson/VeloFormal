@@ -1,0 +1,26 @@
+// CDCForge Formal Contract: Multi-Cycle Path (MCP) Register Synchronizer (Cummings SNUG 2008 §5.6)
+// Proved under true arbitrary asynchronous dual-clock timing (src_clk / dst_clk).
+contract CdcForgeMcpReg for cdcforge_mcp_reg {
+    clock posedge src_clk;
+    reset when !src_rst_n;
+
+    require aligned_dst_rst: dst_rst_n == src_rst_n;
+
+    // Ready flag definition: ready iff request toggle equals synchronized ack toggle
+    invariant ready_definition: src_ready == !(src_req_tog ^ src_ack_sync);
+
+    // Cummings MCP Stability Invariant: held payload NEVER mutates while in-flight or idle
+    invariant hold_reg_stable_when_busy: prev(src_rst_n && !src_ready) => stable(hold_reg);
+    invariant hold_reg_stable_when_idle: prev(src_rst_n && !src_valid) => stable(hold_reg);
+
+    // Any change to hold_reg outside reset must occur on a valid source handshake
+    invariant hold_reg_only_on_handshake:
+        (prev(src_rst_n) && !stable(hold_reg)) => prev(src_valid && src_ready);
+
+    // Destination capture integrity: whenever dst_data updates outside reset, it captured prev(hold_reg)
+    invariant capture_data_integrity:
+        (prev(src_rst_n) && !stable(dst_data)) => (dst_data == prev(hold_reg));
+
+    cover transfer_complete: dst_valid == 1;
+    cover source_in_flight:  !src_ready;
+}

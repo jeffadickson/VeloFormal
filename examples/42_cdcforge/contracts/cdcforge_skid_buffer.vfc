@@ -1,0 +1,26 @@
+// CDCForge Formal Contract: 2-Entry Registered CDC Skid Buffer (Ping-Pong Gray Slice)
+contract CdcForgeSkidBuffer for cdcforge_skid_buffer {
+    clock posedge src_clk;
+    reset when !src_rst_n;
+
+    require aligned_dst_rst: dst_rst_n == src_rst_n;
+
+    // 2-bit Gray pointer encoding & adjacency invariants
+    invariant wptr_gray_encoding: wptr == ((wbin >> 1) ^ wbin);
+    invariant rptr_gray_encoding: rptr == ((rbin >> 1) ^ rbin);
+    invariant wptr_adjacent_step:
+        prev(src_rst_n) => (((wptr ^ prev(wptr)) & ((wptr ^ prev(wptr)) - 1)) == 0);
+    invariant rptr_adjacent_step:
+        prev(src_rst_n) => (((rptr ^ prev(rptr)) & ((rptr ^ prev(rptr)) - 1)) == 0);
+
+    // Overflow & underflow protection
+    invariant no_overflow:  prev(src_rst_n && !src_ready) => stable(wbin);
+    invariant no_underflow: prev(src_rst_n && rempty)     => stable(rbin);
+
+    // AXI-Stream / Ready-Valid output stability under downstream backpressure
+    invariant valid_ready_stability:
+        prev(src_rst_n && dst_valid && !dst_ready) => (dst_valid && stable(dst_data));
+
+    cover streaming_transfer: dst_valid && dst_ready;
+    cover skid_backpressured: !src_ready && dst_valid;
+}

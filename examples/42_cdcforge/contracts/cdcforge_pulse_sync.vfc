@@ -1,0 +1,22 @@
+// CDCForge Formal Contract: Closed-Loop Toggle Pulse Synchronizer (Cummings SNUG 2008 §5.2)
+// Proved under true arbitrary asynchronous dual-clock timing (src_clk / dst_clk).
+contract CdcForgePulseSync for cdcforge_pulse_sync {
+    clock posedge src_clk;
+    reset when !src_rst_n;
+
+    require aligned_dst_rst: dst_rst_n == src_rst_n;
+
+    // Busy flag is exact XOR of source toggle and synchronized ack toggle
+    invariant busy_definition: src_busy == (src_toggle ^ src_ack_sync);
+
+    // Cummings Closed-Loop Safety: source toggle NEVER flips while busy or idle
+    invariant no_toggle_when_busy: prev(src_rst_n && src_busy)   => stable(src_toggle);
+    invariant no_toggle_when_idle: prev(src_rst_n && !src_pulse) => stable(src_toggle);
+
+    // Every source toggle flip outside reset must have been caused by an accepted pulse
+    invariant toggle_only_on_accept:
+        (prev(src_rst_n) && !stable(src_toggle)) => prev(src_pulse && !src_busy);
+
+    cover pulse_delivered: dst_pulse == 1;
+    cover source_busy_hit: src_busy == 1;
+}

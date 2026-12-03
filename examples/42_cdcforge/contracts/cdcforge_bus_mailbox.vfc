@@ -1,0 +1,21 @@
+// CDCForge Formal Contract: Backpressured Ready/Valid CDC Bus Mailbox
+// Proved under true arbitrary asynchronous dual-clock timing (src_clk / dst_clk).
+contract CdcForgeBusMailbox for cdcforge_bus_mailbox {
+    clock posedge src_clk;
+    reset when !src_rst_n;
+
+    require aligned_dst_rst: dst_rst_n == src_rst_n;
+
+    // Source ready/hold stability invariants
+    invariant ready_definition:         src_ready == !(src_req_tog ^ src_ack_sync);
+    invariant msg_reg_stable_when_busy: prev(src_rst_n && !src_ready) => stable(msg_reg);
+    invariant msg_reg_only_on_accept:
+        (prev(src_rst_n) && !stable(msg_reg)) => prev(src_valid && src_ready);
+
+    // AXI-Stream / Ready-Valid protocol stability under downstream backpressure
+    invariant valid_ready_stability:
+        prev(src_rst_n && dst_valid && !dst_ready) => (dst_valid && stable(dst_data));
+
+    cover handshake_accepted:   dst_valid && dst_ready;
+    cover backpressure_stalled: dst_valid && !dst_ready;
+}

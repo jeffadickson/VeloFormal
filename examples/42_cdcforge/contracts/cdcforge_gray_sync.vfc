@@ -1,0 +1,22 @@
+// CDCForge Formal Contract: Registered Gray-Code Counter Synchronizer (Cummings SNUG 2002/2008)
+contract CdcForgeGraySync for cdcforge_gray_sync {
+    clock posedge src_clk;
+    reset when !src_rst_n;
+
+    require aligned_dst_rst: dst_rst_n == src_rst_n;
+
+    // Cummings Rule: registered source Gray pointer is exact binary-to-Gray encoding
+    invariant exact_gray_encoding: src_gray == ((src_bin >> 1) ^ src_bin);
+
+    // Adjacent-step Gray-code property (outside reset): at most 1 bit changes per cycle
+    invariant gray_adjacent_step:
+        prev(src_rst_n) => (((src_gray ^ prev(src_gray)) & ((src_gray ^ prev(src_gray)) - 1)) == 0);
+
+    // Gray-to-binary decode in destination domain is exact inverse of binary-to-Gray
+    invariant bijective_decode: ((dst_bin >> 1) ^ dst_bin) == dst_gray;
+
+    // Source counter holds when not incremented
+    invariant holds_when_idle: prev(src_rst_n && !src_inc) => (stable(src_bin) && stable(src_gray));
+
+    cover synced_nonzero: unsigned(dst_bin) == 3;
+}

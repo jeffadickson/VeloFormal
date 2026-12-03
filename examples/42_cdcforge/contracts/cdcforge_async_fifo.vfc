@@ -1,0 +1,31 @@
+// CDCForge Formal Contract: Cummings Dual-Clock Async FIFO (SNUG San Jose 2002)
+// Proved under true arbitrary asynchronous dual-clock timing (wclk / rclk).
+contract CdcForgeAsyncFifo for cdcforge_async_fifo {
+    clock posedge wclk;
+    reset when !wrst_n;
+
+    require aligned_rrst: rrst_n == wrst_n;
+
+    // Registered Gray-code pointer encoding invariants
+    invariant wptr_gray_encoding: wptr == ((wbin >> 1) ^ wbin);
+    invariant rptr_gray_encoding: rptr == ((rbin >> 1) ^ rbin);
+
+    // Adjacent-step Gray-code invariants (outside reset): at most 1 bit changes per cycle
+    invariant wptr_adjacent_step:
+        prev(wrst_n) => (((wptr ^ prev(wptr)) & ((wptr ^ prev(wptr)) - 1)) == 0);
+    invariant rptr_adjacent_step:
+        prev(wrst_n) => (((rptr ^ prev(rptr)) & ((rptr ^ prev(rptr)) - 1)) == 0);
+
+    // Overflow & underflow protection
+    invariant no_overflow:  prev(wrst_n && wfull)  => (stable(wbin) && stable(wptr));
+    invariant no_underflow: prev(wrst_n && rempty) => (stable(rbin) && stable(rptr));
+
+    // Monotonic single-step binary pointer progression
+    invariant wbin_monotonic_step:
+        prev(wrst_n) => (wbin == prev(wbin) || wbin == prev(wbin) + 1);
+    invariant rbin_monotonic_step:
+        prev(wrst_n) => (rbin == prev(rbin) || rbin == prev(rbin) + 1);
+
+    cover becomes_nonempty: !rempty;
+    cover reaches_full:     wfull;
+}

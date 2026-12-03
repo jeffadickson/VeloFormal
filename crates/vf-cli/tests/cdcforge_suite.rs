@@ -1,0 +1,253 @@
+//! Flagship CDCForge Verification Suite (`examples/42_cdcforge/`)
+//!
+//! Proves all 8 CDCForge SystemVerilog primitives with:
+//!   1. Non-invasive `.vfc` contracts + vacuity + reachability covers (via `veloformal contract`)
+//!   2. Lossless Cameo.Formal (`.vfc` <-> `.cameo`) round-trip verification
+//!   3. Structural `veloformal cdc` checks (clean on CDCForge, catches bugs on `cdcforge_buggy_cdc`)
+//!   4. 4-way FPGA vendor SLEC equivalence (`GENERIC == XILINX == ACTEL == LATTICE == GOWIN`)
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use vf_apps::cdc::{run_cdc_analysis, CdcConfig, CdcSeverity, GrayStatus};
+use vf_cameo::{emit_cameo, parse_cameo_native};
+use vf_dsl::parse_contract;
+use vf_engine::equiv::{check_slec, SlecConfig};
+use vf_engine::kind::ProveOutcome;
+use vf_slang::{compile_to_ir, CompileOptions};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn cdcforge_root() -> PathBuf {
+    repo_root().join("examples").join("42_cdcforge")
+}
+
+fn rtl(name: &str) -> PathBuf {
+    cdcforge_root().join("rtl").join(name)
+}
+
+fn contract_path(name: &str) -> PathBuf {
+    cdcforge_root().join("contracts").join(name)
+}
+
+fn verify_cdcforge_module(rtl_files: &[&str], top: &str, vfc_name: &str) {
+    let vfc_file = contract_path(vfc_name);
+    let vfc_src = std::fs::read_to_string(&vfc_file)
+        .unwrap_or_else(|e| panic!("failed to read {vfc_name}: {e}"));
+
+    // 1. Parse .vfc and verify lossless Cameo.Formal roundtrip
+    let contract = parse_contract(&vfc_src)
+        .unwrap_or_else(|e| panic!("failed to parse {vfc_name}: {e}"));
+    let cameo_src = emit_cameo(&contract);
+    let cameo_roundtrip = parse_cameo_native(&cameo_src)
+        .unwrap_or_else(|e| panic!("Cameo.Formal roundtrip failed for {vfc_name}: {e}"));
+    assert_eq!(
+        contract.invariants.len(),
+        cameo_roundtrip.invariants.len(),
+        "Cameo.Formal invariant count mismatch for {vfc_name}"
+    );
+    assert_eq!(
+        contract.covers.len(),
+        cameo_roundtrip.covers.len(),
+        "Cameo.Formal cover count mismatch for {vfc_name}"
+    );
+
+    // 2. Run `veloformal contract ... --vacuity` end-to-end
+    let bin = env!("CARGO_BIN_EXE_veloformal");
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(repo_root()).arg("contract");
+    for f in rtl_files {
+        cmd.arg(rtl(f));
+    }
+    cmd.arg("--spec")
+        .arg(&vfc_file)
+        .arg("--top")
+        .arg(top)
+        .arg("--vacuity");
+
+    let out = cmd.output().expect("failed to run veloformal contract");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "veloformal contract failed for {top} ({vfc_name}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("PROVED"),
+        "expected PROVED for {top}:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("VACUOUS\t") && !stdout.contains("\nVACUOUS "),
+        "expected all properties NON-VACUOUS for {top}:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("UNREACHED"),
+        "expected all covers REACHED for {top}:\n{stdout}"
+    );
+}
+
+#[test]
+fn cdcforge_01_sync_ff_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv"],
+        "cdcforge_sync_ff",
+        "cdcforge_sync_ff.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_02_reset_sync_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_reset_sync.sv"],
+        "cdcforge_reset_sync",
+        "cdcforge_reset_sync.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_03_pulse_sync_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_pulse_sync.sv"],
+        "cdcforge_pulse_sync",
+        "cdcforge_pulse_sync.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_04_gray_sync_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_gray_sync.sv"],
+        "cdcforge_gray_sync",
+        "cdcforge_gray_sync.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_05_mcp_reg_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_mcp_reg.sv"],
+        "cdcforge_mcp_reg",
+        "cdcforge_mcp_reg.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_06_async_fifo_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_async_fifo.sv"],
+        "cdcforge_async_fifo",
+        "cdcforge_async_fifo.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_07_bus_mailbox_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_bus_mailbox.sv"],
+        "cdcforge_bus_mailbox",
+        "cdcforge_bus_mailbox.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_08_skid_buffer_proves() {
+    verify_cdcforge_module(
+        &["cdcforge_sync_ff.sv", "cdcforge_skid_buffer.sv"],
+        "cdcforge_skid_buffer",
+        "cdcforge_skid_buffer.vfc",
+    );
+}
+
+#[test]
+fn cdcforge_structural_cdc_clean_and_catches_buggy_cdc() {
+    // 1. Clean CDCForge multi-clock modules have ZERO structural CDC errors
+    for (file, top) in [
+        ("cdcforge_pulse_sync.sv", "cdcforge_pulse_sync"),
+        ("cdcforge_async_fifo.sv", "cdcforge_async_fifo"),
+        ("cdcforge_skid_buffer.sv", "cdcforge_skid_buffer"),
+    ] {
+        let mut copts = CompileOptions::for_files(vec![rtl("cdcforge_sync_ff.sv"), rtl(file)]);
+        copts.top = Some(top.to_string());
+        let raw = compile_to_ir(&copts).expect("compile");
+        let rep = run_cdc_analysis(&raw, &CdcConfig::default()).expect("cdc");
+        let errs: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == CdcSeverity::Error)
+            .collect();
+        assert!(
+            errs.is_empty(),
+            "expected zero structural CDC errors on {top}, got {errs:?}"
+        );
+    }
+
+    // 2. Deliberately buggy CDC reference MUST trigger both multi_bit_cdc error and Gray failure
+    let mut buggy_opts = CompileOptions::for_files(vec![rtl("cdcforge_buggy_cdc.sv")]);
+    buggy_opts.top = Some("cdcforge_buggy_cdc".to_string());
+    let buggy_raw = compile_to_ir(&buggy_opts).expect("compile buggy");
+    let buggy_rep = run_cdc_analysis(
+        &buggy_raw,
+        &CdcConfig {
+            gray_signals: vec!["bin_cnt".to_string()],
+            ..Default::default()
+        },
+    )
+    .expect("cdc buggy");
+    assert!(
+        buggy_rep
+            .findings
+            .iter()
+            .any(|f| f.severity == CdcSeverity::Error && f.kind == "multi_bit_cdc"),
+        "expected multi_bit_cdc error on cdcforge_buggy_cdc, got {:?}",
+        buggy_rep.findings
+    );
+    assert!(
+        buggy_rep
+            .gray_results
+            .iter()
+            .any(|g| g.signal == "bin_cnt" && matches!(g.status, GrayStatus::Fail { .. })),
+        "expected bin_cnt to FAIL Gray-code check, got {:?}",
+        buggy_rep.gray_results
+    );
+}
+
+#[test]
+fn cdcforge_vendor_slec_equivalence_xilinx_actel_lattice_gowin() {
+    let files = vec![rtl("cdcforge_sync_ff.sv"), rtl("cdcforge_vendor_wrappers.sv")];
+
+    let mut gold_opts = CompileOptions::for_files(files.clone());
+    gold_opts.top = Some("cdcforge_sync_generic".to_string());
+    let gold = compile_to_ir(&gold_opts).expect("compile generic");
+
+    for vendor_top in [
+        "cdcforge_sync_xilinx",
+        "cdcforge_sync_actel",
+        "cdcforge_sync_lattice",
+        "cdcforge_sync_gowin",
+    ] {
+        let mut gate_opts = CompileOptions::for_files(files.clone());
+        gate_opts.top = Some(vendor_top.to_string());
+        let gate = compile_to_ir(&gate_opts).expect("compile vendor");
+
+        let cfg = SlecConfig {
+            reset: Some(("dst_rst_n".to_string(), 0)),
+            reset_cycles: 1,
+            depth: 10,
+            solver: "z3".to_string(),
+            ..Default::default()
+        };
+        let (_, outcome) = check_slec(&gold, &gate, &cfg)
+            .unwrap_or_else(|e| panic!("SLEC failed for {vendor_top}: {e}"));
+        assert!(
+            matches!(outcome, ProveOutcome::Proved { .. }),
+            "expected {vendor_top} to be SLEC-equivalent to cdcforge_sync_generic, got {outcome:?}"
+        );
+    }
+}

@@ -1,0 +1,18 @@
+// CDCForge Formal Contract: Multi-Stage Bit/Vector Synchronizer (Cummings SNUG 2008 §4.1)
+contract CdcForgeSyncFf for cdcforge_sync_ff {
+    clock posedge dst_clk;
+    reset when !dst_rst_n;
+
+    // 2-stage pipeline transfer: input sampled at cycle t appears on q_sync at t+2
+    operation capture_high when d_async == 1 {
+        ensure propagates_2ff after 2 cycles:
+            q_sync == 1;
+    }
+
+    operation capture_low when d_async == 0 {
+        ensure propagates_2ff_low after 2 cycles:
+            q_sync == 0;
+    }
+
+    cover reaches_high: q_sync == 1;
+}

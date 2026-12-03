@@ -1,0 +1,13 @@
+// CDCForge Formal Contract: Async-Assert Sync-Deassert Reset Bridge (Cummings SNUG 2003/2008)
+contract CdcForgeResetSync for cdcforge_reset_sync {
+    clock posedge dst_clk;
+    reset when !arst_n;
+
+    // After reset deasserts (arst_n == 1), srst_n cleanly releases to 1 after STAGES=2 cycles
+    operation release_after_reset when arst_n == 1 {
+        ensure deasserts_cleanly after 2 cycles:
+            srst_n == 1;
+    }
+
+    cover reset_released: srst_n == 1;
+}
