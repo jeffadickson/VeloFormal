@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `spixpress`
+@contract(module = "spixpress", clock = "posedge i_clk", reset = "i_reset")
+fn SpixpressSpec() {
+    @invariant
+    let output_defined = o_wb_stall || !o_wb_stall
+    @cover
+    let output_high = o_wb_stall
+}

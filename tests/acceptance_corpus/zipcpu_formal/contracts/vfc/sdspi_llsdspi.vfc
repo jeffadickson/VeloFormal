@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `llsdspi`
+contract LlsdspiSpec for llsdspi {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_speed[7], i_cs[1], i_stb[1], i_byte[8], i_miso[1], i_bus_grant[1]
+    // Outputs: o_cs_n[1], o_sclk[1], o_mosi[1], o_stb[1], o_byte[8], o_idle[1]
+
+    // TODO: refine safety invariants for `llsdspi`
+    invariant output_defined: o_cs_n || !o_cs_n;
+    cover output_high: o_cs_n;
+}

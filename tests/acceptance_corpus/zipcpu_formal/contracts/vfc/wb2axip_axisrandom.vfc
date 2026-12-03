@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axisrandom`
+contract AxisrandomSpec for axisrandom {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], M_AXIS_TREADY[1]
+    // Outputs: M_AXIS_TVALID[1], M_AXIS_TDATA[32]
+
+    // TODO: refine safety invariants for `axisrandom`
+    invariant output_defined: M_AXIS_TVALID || !M_AXIS_TVALID;
+    cover output_high: M_AXIS_TVALID;
+}

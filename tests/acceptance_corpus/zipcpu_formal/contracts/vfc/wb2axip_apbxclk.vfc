@@ -1,0 +1,11 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `apbxclk`
+contract ApbxclkSpec for apbxclk {
+    clock posedge S_APB_PCLK;
+
+    // Inputs:  S_APB_PCLK[1], S_PRESETn[1], S_APB_PSEL[1], S_APB_PENABLE[1], S_APB_PADDR[12], S_APB_PWRITE[1], S_APB_PWDATA[32], S_APB_PWSTRB[4], S_APB_PPROT[3], M_APB_PCLK[1], M_APB_PREADY[1], M_APB_PRDATA[32], M_APB_PSLVERR[1]
+    // Outputs: S_APB_PREADY[1], S_APB_PRDATA[32], S_APB_PSLVERR[1], M_PRESETn[1], M_APB_PSEL[1], M_APB_PENABLE[1], M_APB_PADDR[12], M_APB_PWRITE[1], M_APB_PWDATA[32], M_APB_PWSTRB[4], M_APB_PPROT[3]
+
+    // TODO: refine safety invariants for `apbxclk`
+    invariant output_defined: S_APB_PREADY || !S_APB_PREADY;
+    cover output_high: S_APB_PREADY;
+}

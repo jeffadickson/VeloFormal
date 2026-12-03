@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `lfsr_equiv`
+@contract(module = "lfsr_equiv", clock = "posedge i_clk", reset = "i_reset")
+fn LfsrEquivSpec() {
+    @invariant
+    let output_defined = o_bit || !o_bit
+    @cover
+    let output_high = o_bit
+}

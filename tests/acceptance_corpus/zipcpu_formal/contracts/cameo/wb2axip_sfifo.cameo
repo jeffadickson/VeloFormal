@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `sfifo`
+@contract(module = "sfifo", clock = "posedge i_clk", reset = "i_reset")
+fn SfifoSpec() {
+    @invariant
+    let output_defined = o_full || !o_full
+    @cover
+    let output_high = o_full
+}

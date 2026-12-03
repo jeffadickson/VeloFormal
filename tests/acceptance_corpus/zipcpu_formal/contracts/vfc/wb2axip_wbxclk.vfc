@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbxclk`
+contract WbxclkSpec for wbxclk {
+    clock posedge i_wb_clk;
+    reset when i_reset;
+
+    // Inputs:  i_wb_clk[1], i_reset[1], i_wb_cyc[1], i_wb_stb[1], i_wb_we[1], i_wb_addr[32], i_wb_data[32], i_wb_sel[4], i_xclk_clk[1], i_xclk_stall[1], i_xclk_ack[1], i_xclk_data[32], i_xclk_err[1]
+    // Outputs: o_wb_stall[1], o_wb_ack[1], o_wb_data[32], o_wb_err[1], o_xclk_cyc[1], o_xclk_stb[1], o_xclk_we[1], o_xclk_addr[32], o_xclk_data[32], o_xclk_sel[4]
+
+    // TODO: refine safety invariants for `wbxclk`
+    invariant output_defined: o_wb_stall || !o_wb_stall;
+    cover output_high: o_wb_stall;
+}

@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbc2pipeline`
+contract Wbc2pipelineSpec for wbc2pipeline {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_scyc[1], i_sstb[1], i_swe[1], i_saddr[12], i_sdata[32], i_ssel[4], i_scti[3], i_sbte[2], i_mstall[1], i_mack[1], i_mdata[32], i_merr[1]
+    // Outputs: o_sack[1], o_sdata[32], o_serr[1], o_mcyc[1], o_mstb[1], o_mwe[1], o_maddr[12], o_mdata[32], o_msel[4]
+
+    // TODO: refine safety invariants for `wbc2pipeline`
+    invariant output_defined: o_sack || !o_sack;
+    cover output_high: o_sack;
+}

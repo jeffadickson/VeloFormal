@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `apbslave`
+@contract(module = "apbslave", clock = "posedge PCLK", reset = "!PRESETn")
+fn ApbslaveSpec() {
+    @invariant
+    let output_defined = PREADY || !PREADY
+    @cover
+    let output_high = PREADY
+}

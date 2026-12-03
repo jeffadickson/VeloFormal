@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `txuart`
+@contract(module = "txuart", clock = "posedge i_clk", reset = "i_reset")
+fn TxuartSpec() {
+    @invariant
+    let output_defined = o_uart_tx || !o_uart_tx
+    @cover
+    let output_high = o_uart_tx
+}

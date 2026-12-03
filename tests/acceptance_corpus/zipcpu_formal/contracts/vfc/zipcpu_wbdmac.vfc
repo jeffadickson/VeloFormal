@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbdmac`
+contract WbdmacSpec for wbdmac {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_swb_cyc[1], i_swb_stb[1], i_swb_we[1], i_swb_addr[2], i_swb_data[32], i_mwb_stall[1], i_mwb_ack[1], i_mwb_data[32], i_mwb_err[1], i_dev_ints[32]
+    // Outputs: o_swb_stall[1], o_swb_ack[1], o_swb_data[32], o_mwb_cyc[1], o_mwb_stb[1], o_mwb_we[1], o_mwb_addr[30], o_mwb_data[32], o_interrupt[1]
+
+    // TODO: refine safety invariants for `wbdmac`
+    invariant output_defined: o_swb_stall || !o_swb_stall;
+    cover output_high: o_swb_stall;
+}

@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `bimpy`
+contract BimpySpec for bimpy {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_ce[1], i_a[2], i_b[18]
+    // Outputs: o_r[20]
+
+    // TODO: tighten safety bounds for `bimpy`
+    invariant output_in_range: unsigned(o_r) <= 1048575;
+    cover output_nonzero: unsigned(o_r) > 0;
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `zipmmu`
+@contract(module = "zipmmu", clock = "posedge i_clk", reset = "i_reset")
+fn ZipmmuSpec() {
+    @invariant
+    let output_defined = o_wbs_stall || !o_wbs_stall
+    @cover
+    let output_high = o_wbs_stall
+}

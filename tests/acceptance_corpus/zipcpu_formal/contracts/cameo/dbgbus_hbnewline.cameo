@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `hbnewline`
+@contract(module = "hbnewline", clock = "posedge i_clk", reset = "i_reset")
+fn HbnewlineSpec() {
+    @invariant
+    let output_defined = o_nl_busy || !o_nl_busy
+    @cover
+    let output_high = o_nl_busy
+}

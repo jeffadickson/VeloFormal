@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `hwbfly`
+@contract(module = "hwbfly", clock = "posedge i_clk", reset = "i_reset")
+fn HwbflySpec() {
+    @invariant
+    let output_in_range = unsigned(o_left) <= 17179869183
+    @cover
+    let output_nonzero = unsigned(o_left) > 0
+}

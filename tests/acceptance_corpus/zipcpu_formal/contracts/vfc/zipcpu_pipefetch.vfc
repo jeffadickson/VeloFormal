@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `pipefetch`
+contract PipefetchSpec for pipefetch {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_new_pc[1], i_clear_cache[1], i_stall_n[1], i_pc[26], i_wb_stall[1], i_wb_ack[1], i_wb_err[1], i_wb_data[32], i_wb_request[1]
+    // Outputs: o_i[32], o_pc[26], o_v[1], o_wb_cyc[1], o_wb_stb[1], o_wb_we[1], o_wb_addr[24], o_wb_data[32], o_illegal[1]
+
+    // TODO: tighten safety bounds for `pipefetch`
+    invariant output_in_range: unsigned(o_i) <= 4294967295;
+    cover output_nonzero: unsigned(o_i) > 0;
+}

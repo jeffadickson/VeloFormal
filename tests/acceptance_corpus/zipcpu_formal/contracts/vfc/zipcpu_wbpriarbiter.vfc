@@ -1,0 +1,11 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbpriarbiter`
+contract WbpriarbiterSpec for wbpriarbiter {
+    clock posedge i_clk;
+
+    // Inputs:  i_clk[1], i_a_cyc[1], i_a_stb[1], i_a_we[1], i_a_adr[32], i_a_dat[32], i_a_sel[4], i_b_cyc[1], i_b_stb[1], i_b_we[1], i_b_adr[32], i_b_dat[32], i_b_sel[4], i_stall[1], i_ack[1], i_err[1]
+    // Outputs: o_a_stall[1], o_a_ack[1], o_a_err[1], o_b_stall[1], o_b_ack[1], o_b_err[1], o_cyc[1], o_stb[1], o_we[1], o_adr[32], o_dat[32], o_sel[4]
+
+    // TODO: refine safety invariants for `wbpriarbiter`
+    invariant output_defined: o_a_stall || !o_a_stall;
+    cover output_high: o_a_stall;
+}

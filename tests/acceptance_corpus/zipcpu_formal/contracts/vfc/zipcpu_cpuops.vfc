@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `cpuops`
+contract CpuopsSpec for cpuops {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_stb[1], i_op[4], i_a[32], i_b[32]
+    // Outputs: o_c[32], o_f[4], o_valid[1], o_busy[1]
+
+    // TODO: tighten safety bounds for `cpuops`
+    invariant output_in_range: unsigned(o_c) <= 4294967295;
+    cover output_nonzero: unsigned(o_c) > 0;
+}

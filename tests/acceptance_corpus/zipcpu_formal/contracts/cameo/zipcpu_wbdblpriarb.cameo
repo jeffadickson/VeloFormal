@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbdblpriarb`
+@contract(module = "wbdblpriarb", clock = "posedge i_clk", reset = "i_reset")
+fn WbdblpriarbSpec() {
+    @invariant
+    let output_defined = o_a_stall || !o_a_stall
+    @cover
+    let output_high = o_a_stall
+}

@@ -1,0 +1,11 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axilrd2wbsp`
+contract Axilrd2wbspSpec for axilrd2wbsp {
+    clock posedge i_clk;
+
+    // Inputs:  i_clk[1], i_axi_reset_n[1], i_axi_arvalid[1], i_axi_araddr[28], i_axi_arprot[3], i_axi_rready[1], i_wb_stall[1], i_wb_ack[1], i_wb_data[32], i_wb_err[1]
+    // Outputs: o_axi_arready[1], o_axi_rvalid[1], o_axi_rdata[32], o_axi_rresp[2], o_wb_cyc[1], o_wb_stb[1], o_wb_addr[26], o_wb_sel[4], f_first[4], f_mid[4], f_last[4]
+
+    // TODO: refine safety invariants for `axilrd2wbsp`
+    invariant output_defined: o_axi_arready || !o_axi_arready;
+    cover output_high: o_axi_arready;
+}

@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axilgpio`
+contract AxilgpioSpec for axilgpio {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], S_AXI_AWVALID[1], S_AXI_AWADDR[5], S_AXI_AWPROT[3], S_AXI_WVALID[1], S_AXI_WDATA[32], S_AXI_WSTRB[4], S_AXI_BREADY[1], S_AXI_ARVALID[1], S_AXI_ARADDR[5], S_AXI_ARPROT[3], S_AXI_RREADY[1], i_gpio[5]
+    // Outputs: S_AXI_AWREADY[1], S_AXI_WREADY[1], S_AXI_BVALID[1], S_AXI_BRESP[2], S_AXI_ARREADY[1], S_AXI_RVALID[1], S_AXI_RDATA[32], S_AXI_RRESP[2], o_gpio[30], o_int[1]
+
+    // TODO: refine safety invariants for `axilgpio`
+    invariant output_defined: S_AXI_AWREADY || !S_AXI_AWREADY;
+    cover output_high: S_AXI_AWREADY;
+}

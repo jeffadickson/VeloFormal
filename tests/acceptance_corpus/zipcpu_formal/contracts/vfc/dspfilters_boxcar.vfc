@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `boxcar`
+contract BoxcarSpec for boxcar {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_navg[6], i_ce[1], i_sample[16]
+    // Outputs: o_result[22]
+
+    // TODO: tighten safety bounds for `boxcar`
+    invariant output_in_range: unsigned(o_result) <= 4194303;
+    cover output_nonzero: unsigned(o_result) > 0;
+}

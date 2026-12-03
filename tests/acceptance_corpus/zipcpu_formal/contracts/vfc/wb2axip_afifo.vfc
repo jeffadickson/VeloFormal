@@ -1,0 +1,11 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `afifo`
+contract AfifoSpec for afifo {
+    clock posedge i_rclk;
+
+    // Inputs:  i_wclk[1], i_wr_reset_n[1], i_wr[1], i_wr_data[16], i_rclk[1], i_rd_reset_n[1], i_rd[1]
+    // Outputs: o_wr_full[1], o_rd_data[16], o_rd_empty[1], f_fill[4]
+
+    // TODO: refine safety invariants for `afifo`
+    invariant output_defined: o_wr_full || !o_wr_full;
+    cover output_high: o_wr_full;
+}

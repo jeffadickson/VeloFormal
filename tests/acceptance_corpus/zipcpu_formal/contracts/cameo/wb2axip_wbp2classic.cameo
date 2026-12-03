@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbp2classic`
+@contract(module = "wbp2classic", clock = "posedge i_clk", reset = "i_reset")
+fn Wbp2classicSpec() {
+    @invariant
+    let output_defined = o_sstall || !o_sstall
+    @cover
+    let output_high = o_sstall
+}

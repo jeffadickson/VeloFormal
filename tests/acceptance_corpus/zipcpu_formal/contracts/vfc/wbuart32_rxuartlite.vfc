@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `rxuartlite`
+contract RxuartliteSpec for rxuartlite {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_uart_rx[1]
+    // Outputs: o_wr[1], o_data[8]
+
+    // TODO: refine safety invariants for `rxuartlite`
+    invariant output_defined: o_wr || !o_wr;
+    cover output_high: o_wr;
+}

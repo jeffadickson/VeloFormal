@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `zipbones`
+contract ZipbonesSpec for zipbones {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_wb_stall[1], i_wb_ack[1], i_wb_data[32], i_wb_err[1], i_ext_int[1], i_dbg_cyc[1], i_dbg_stb[1], i_dbg_we[1], i_dbg_addr[6], i_dbg_data[32], i_dbg_sel[4]
+    // Outputs: o_wb_cyc[1], o_wb_stb[1], o_wb_we[1], o_wb_addr[30], o_wb_data[32], o_wb_sel[4], o_ext_int[1], o_dbg_stall[1], o_dbg_ack[1], o_dbg_data[32], o_cpu_debug[32], o_prof_stb[1], o_prof_addr[32], o_prof_ticks[32]
+
+    // TODO: refine safety invariants for `zipbones`
+    invariant output_defined: o_wb_cyc || !o_wb_cyc;
+    cover output_high: o_wb_cyc;
+}

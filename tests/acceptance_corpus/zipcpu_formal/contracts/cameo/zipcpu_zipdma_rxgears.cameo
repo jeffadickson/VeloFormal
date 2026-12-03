@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `zipdma_rxgears`
+@contract(module = "zipdma_rxgears", clock = "posedge i_clk", reset = "i_reset")
+fn ZipdmaRxgearsSpec() {
+    @invariant
+    let output_defined = S_READY || !S_READY
+    @cover
+    let output_high = S_READY
+}

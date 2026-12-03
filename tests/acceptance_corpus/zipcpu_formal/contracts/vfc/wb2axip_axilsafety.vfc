@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axilsafety`
+contract AxilsafetySpec for axilsafety {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], S_AXI_AWVALID[1], S_AXI_AWADDR[28], S_AXI_AWPROT[3], S_AXI_WVALID[1], S_AXI_WDATA[32], S_AXI_WSTRB[4], S_AXI_BREADY[1], S_AXI_ARVALID[1], S_AXI_ARADDR[28], S_AXI_ARPROT[3], S_AXI_RREADY[1], M_AXI_AWREADY[1], M_AXI_WREADY[1], M_AXI_BVALID[1], M_AXI_BRESP[2], M_AXI_ARREADY[1], M_AXI_RVALID[1], M_AXI_RDATA[32], M_AXI_RRESP[2]
+    // Outputs: o_write_fault[1], o_read_fault[1], M_AXI_ARESETN[1], S_AXI_AWREADY[1], S_AXI_WREADY[1], S_AXI_BVALID[1], S_AXI_BRESP[2], S_AXI_ARREADY[1], S_AXI_RVALID[1], S_AXI_RDATA[32], S_AXI_RRESP[2], M_AXI_AWVALID[1], M_AXI_AWADDR[28], M_AXI_AWPROT[3], M_AXI_WVALID[1], M_AXI_WDATA[32], M_AXI_WSTRB[4], M_AXI_BREADY[1], M_AXI_ARVALID[1], M_AXI_ARADDR[28], M_AXI_ARPROT[3], M_AXI_RREADY[1]
+
+    // TODO: refine safety invariants for `axilsafety`
+    invariant output_defined: o_write_fault || !o_write_fault;
+    cover output_high: o_write_fault;
+}

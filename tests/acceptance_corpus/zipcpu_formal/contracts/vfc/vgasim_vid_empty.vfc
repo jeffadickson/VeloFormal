@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `vid_empty`
+contract VidEmptySpec for vid_empty {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_width[12], i_height[12], M_VID_READY[1]
+    // Outputs: M_VID_VALID[1], M_VID_DATA[24], M_VID_LAST[1], M_VID_USER[1]
+
+    // TODO: refine safety invariants for `vid_empty`
+    invariant output_defined: M_VID_VALID || !M_VID_VALID;
+    cover output_high: M_VID_VALID;
+}

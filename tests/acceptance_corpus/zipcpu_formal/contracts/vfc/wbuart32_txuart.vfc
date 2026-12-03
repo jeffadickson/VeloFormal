@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `txuart`
+contract TxuartSpec for txuart {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_setup[31], i_break[1], i_wr[1], i_data[8], i_cts_n[1]
+    // Outputs: o_uart_tx[1], o_busy[1]
+
+    // TODO: refine safety invariants for `txuart`
+    invariant output_defined: o_uart_tx || !o_uart_tx;
+    cover output_high: o_uart_tx;
+}

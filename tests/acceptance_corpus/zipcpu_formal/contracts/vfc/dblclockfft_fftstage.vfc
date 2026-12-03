@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `fftstage`
+contract FftstageSpec for fftstage {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_ce[1], i_sync[1], i_data[30]
+    // Outputs: o_data[32], o_sync[1]
+
+    // TODO: tighten safety bounds for `fftstage`
+    invariant output_in_range: unsigned(o_data) <= 4294967295;
+    cover output_nonzero: unsigned(o_data) > 0;
+}

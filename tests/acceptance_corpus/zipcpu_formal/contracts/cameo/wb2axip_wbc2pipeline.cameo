@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbc2pipeline`
+@contract(module = "wbc2pipeline", clock = "posedge i_clk", reset = "i_reset")
+fn Wbc2pipelineSpec() {
+    @invariant
+    let output_defined = o_sack || !o_sack
+    @cover
+    let output_high = o_sack
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `vid_histogram`
+@contract(module = "vid_histogram", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn VidHistogramSpec() {
+    @invariant
+    let output_defined = S_AXIS_TREADY || !S_AXIS_TREADY
+    @cover
+    let output_high = S_AXIS_TREADY
+}

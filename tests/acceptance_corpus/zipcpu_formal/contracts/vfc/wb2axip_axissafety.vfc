@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axissafety`
+contract AxissafetySpec for axissafety {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], S_AXIS_TVALID[1], S_AXIS_TDATA[8], S_AXIS_TLAST[1], S_AXIS_TUSER[1], M_AXIS_TREADY[1]
+    // Outputs: o_fault[1], S_AXIS_TREADY[1], M_AXIS_TVALID[1], M_AXIS_TDATA[8], M_AXIS_TLAST[1], M_AXIS_TUSER[1]
+
+    // TODO: refine safety invariants for `axissafety`
+    invariant output_defined: o_fault || !o_fault;
+    cover output_high: o_fault;
+}

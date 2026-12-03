@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `subfildown`
+@contract(module = "subfildown", clock = "posedge i_clk", reset = "i_reset")
+fn SubfildownSpec() {
+    @invariant
+    let output_defined = o_ce || !o_ce
+    @cover
+    let output_high = o_ce
+}

@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `dcache`
+contract DcacheSpec for dcache {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_clear[1], i_pipe_stb[1], i_lock[1], i_op[3], i_addr[32], i_data[32], i_oreg[5], i_wb_stall[1], i_wb_ack[1], i_wb_err[1], i_wb_data[32]
+    // Outputs: o_busy[1], o_rdbusy[1], o_pipe_stalled[1], o_valid[1], o_err[1], o_wreg[5], o_data[32], o_wb_cyc_gbl[1], o_wb_cyc_lcl[1], o_wb_stb_gbl[1], o_wb_stb_lcl[1], o_wb_we[1], o_wb_addr[30], o_wb_data[32], o_wb_sel[4]
+
+    // TODO: refine safety invariants for `dcache`
+    invariant output_defined: o_busy || !o_busy;
+    cover output_high: o_busy;
+}

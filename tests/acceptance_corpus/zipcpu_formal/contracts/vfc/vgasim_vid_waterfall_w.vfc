@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `vid_waterfall_w`
+contract VidWaterfallWSpec for vid_waterfall_w {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], S_AXI_TVALID[1], S_AXI_TDATA[8], S_AXI_TLAST[1], i_height[11], i_width[11], i_baseaddr[28], i_lastaddr[28], i_en[1], i_wb_stall[1], i_wb_ack[1], i_wb_data[32], i_wb_err[1]
+    // Outputs: S_AXI_TREADY[1], o_first_line[28], o_wb_cyc[1], o_wb_stb[1], o_wb_we[1], o_wb_addr[28], o_wb_data[32], o_wb_sel[4]
+
+    // TODO: refine safety invariants for `vid_waterfall_w`
+    invariant output_defined: S_AXI_TREADY || !S_AXI_TREADY;
+    cover output_high: S_AXI_TREADY;
+}

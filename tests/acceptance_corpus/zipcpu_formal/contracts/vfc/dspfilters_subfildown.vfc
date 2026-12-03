@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `subfildown`
+contract SubfildownSpec for subfildown {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_tap_wr[1], i_tap[12], i_ce[1], i_sample[16]
+    // Outputs: o_ce[1], o_result[24]
+
+    // TODO: refine safety invariants for `subfildown`
+    invariant output_defined: o_ce || !o_ce;
+    cover output_high: o_ce;
+}

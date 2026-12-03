@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `hbints`
+@contract(module = "hbints", clock = "posedge i_clk", reset = "i_reset")
+fn HbintsSpec() {
+    @invariant
+    let output_defined = o_int_busy || !o_int_busy
+    @cover
+    let output_high = o_int_busy
+}

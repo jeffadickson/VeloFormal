@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `cpuops`
+@contract(module = "cpuops", clock = "posedge i_clk", reset = "i_reset")
+fn CpuopsSpec() {
+    @invariant
+    let output_in_range = unsigned(o_c) <= 4294967295
+    @cover
+    let output_nonzero = unsigned(o_c) > 0
+}

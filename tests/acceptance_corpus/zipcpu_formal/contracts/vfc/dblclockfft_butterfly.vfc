@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `butterfly`
+contract ButterflySpec for butterfly {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_ce[1], i_coef[40], i_left[32], i_right[32], i_aux[1]
+    // Outputs: o_left[34], o_right[34], o_aux[1]
+
+    // TODO: tighten safety bounds for `butterfly`
+    invariant output_in_range: unsigned(o_left) <= 17179869183;
+    cover output_nonzero: unsigned(o_left) > 0;
+}

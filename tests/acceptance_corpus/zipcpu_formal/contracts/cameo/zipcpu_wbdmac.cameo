@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbdmac`
+@contract(module = "wbdmac", clock = "posedge i_clk", reset = "i_reset")
+fn WbdmacSpec() {
+    @invariant
+    let output_defined = o_swb_stall || !o_swb_stall
+    @cover
+    let output_high = o_swb_stall
+}

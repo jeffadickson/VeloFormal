@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `zipmmu`
+contract ZipmmuSpec for zipmmu {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_reset[1], i_clk[1], i_wbs_cyc_stb[1], i_wbs_we[1], i_wbs_addr[4], i_wbs_data[32], i_wbm_stb[1], i_wbm_cyc[1], i_wbm_exe[1], i_wbm_we[1], i_wbm_addr[30], i_wbm_data[32], i_wbm_sel[4], i_gie[1], i_err[1], i_ack[1], i_stall[1], i_data[32]
+    // Outputs: o_wbs_stall[1], o_wbs_ack[1], o_wbs_data[32], o_cyc[1], o_we[1], o_stb[1], o_addr[28], o_data[32], o_sel[4], o_rtn_stall[1], o_rtn_ack[1], o_rtn_miss[1], o_rtn_err[1], o_rtn_data[32], pf_return_we[1], pf_return_stb[1], pf_return_p[10], pf_return_v[12], pf_return_cachable[1]
+
+    // TODO: refine safety invariants for `zipmmu`
+    invariant output_defined: o_wbs_stall || !o_wbs_stall;
+    cover output_high: o_wbs_stall;
+}

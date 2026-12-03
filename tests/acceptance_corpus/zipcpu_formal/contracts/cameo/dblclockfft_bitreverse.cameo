@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `bitreverse`
+@contract(module = "bitreverse", clock = "posedge i_clk", reset = "i_reset")
+fn BitreverseSpec() {
+    @invariant
+    let output_in_range = unsigned(o_out) <= 281474976710655
+    @cover
+    let output_nonzero = unsigned(o_out) > 0
+}

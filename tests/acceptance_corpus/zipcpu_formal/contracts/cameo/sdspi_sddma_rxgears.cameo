@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `sddma_rxgears`
+@contract(module = "sddma_rxgears", clock = "posedge i_clk", reset = "i_reset")
+fn SddmaRxgearsSpec() {
+    @invariant
+    let output_defined = S_READY || !S_READY
+    @cover
+    let output_high = S_READY
+}

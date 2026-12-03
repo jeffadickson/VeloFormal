@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbm2axilite`
+contract Wbm2axiliteSpec for wbm2axilite {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_wb_cyc[1], i_wb_stb[1], i_wb_we[1], i_wb_addr[26], i_wb_data[32], i_wb_sel[4], i_axi_awready[1], i_axi_wready[1], i_axi_bvalid[1], i_axi_bresp[2], i_axi_arready[1], i_axi_rvalid[1], i_axi_rdata[32], i_axi_rresp[2]
+    // Outputs: o_wb_stall[1], o_wb_ack[1], o_wb_data[32], o_wb_err[1], o_axi_awvalid[1], o_axi_awaddr[28], o_axi_awprot[3], o_axi_wvalid[1], o_axi_wdata[32], o_axi_wstrb[4], o_axi_bready[1], o_axi_arvalid[1], o_axi_araddr[28], o_axi_arprot[3], o_axi_rready[1]
+
+    // TODO: refine safety invariants for `wbm2axilite`
+    invariant output_defined: o_wb_stall || !o_wb_stall;
+    cover output_high: o_wb_stall;
+}

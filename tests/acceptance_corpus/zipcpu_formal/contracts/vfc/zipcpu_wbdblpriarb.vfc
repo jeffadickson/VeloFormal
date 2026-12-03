@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbdblpriarb`
+contract WbdblpriarbSpec for wbdblpriarb {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_a_cyc_a[1], i_a_cyc_b[1], i_a_stb_a[1], i_a_stb_b[1], i_a_we[1], i_a_adr[32], i_a_dat[32], i_a_sel[4], i_b_cyc_a[1], i_b_cyc_b[1], i_b_stb_a[1], i_b_stb_b[1], i_b_we[1], i_b_adr[32], i_b_dat[32], i_b_sel[4], i_stall[1], i_ack[1], i_err[1]
+    // Outputs: o_a_stall[1], o_a_ack[1], o_a_err[1], o_b_stall[1], o_b_ack[1], o_b_err[1], o_cyc_a[1], o_cyc_b[1], o_stb_a[1], o_stb_b[1], o_we[1], o_adr[32], o_dat[32], o_sel[4], f_nreqs_a[3], f_nacks_a[3], f_outstanding_a[3], f_nreqs_b[3], f_nacks_b[3], f_outstanding_b[3], f_a_nreqs_a[3], f_a_nacks_a[3], f_a_outstanding_a[3], f_a_nreqs_b[3], f_a_nacks_b[3], f_a_outstanding_b[3], f_b_nreqs_a[3], f_b_nacks_a[3], f_b_outstanding_a[3], f_b_nreqs_b[3], f_b_nacks_b[3], f_b_outstanding_b[3]
+
+    // TODO: refine safety invariants for `wbdblpriarb`
+    invariant output_defined: o_a_stall || !o_a_stall;
+    cover output_high: o_a_stall;
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `vidstream2pix`
+@contract(module = "vidstream2pix", clock = "posedge i_clk", reset = "i_reset")
+fn Vidstream2pixSpec() {
+    @invariant
+    let output_defined = S_AXIS_TREADY || !S_AXIS_TREADY
+    @cover
+    let output_high = S_AXIS_TREADY
+}

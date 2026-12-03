@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `llvga`
+contract LlvgaSpec for llvga {
+    clock posedge i_pixclk;
+    reset when i_reset;
+
+    // Inputs:  i_pixclk[1], i_reset[1], i_test[1], i_rgb_pix[12], i_hm_width[12], i_hm_porch[12], i_hm_synch[12], i_hm_raw[12], i_vm_height[12], i_vm_porch[12], i_vm_synch[12], i_vm_raw[12]
+    // Outputs: o_rd[1], o_newline[1], o_newframe[1], o_vsync[1], o_hsync[1], o_red[4], o_grn[4], o_blu[4]
+
+    // TODO: refine safety invariants for `llvga`
+    invariant output_defined: o_rd || !o_rd;
+    cover output_high: o_rd;
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `sdsfsm`
+@contract(module = "sdsfsm", clock = "posedge i_clk", reset = "i_reset")
+fn SdsfsmSpec() {
+    @invariant
+    let output_defined = o_cfg_cmd_pp || !o_cfg_cmd_pp
+    @cover
+    let output_high = o_cfg_cmd_pp
+}

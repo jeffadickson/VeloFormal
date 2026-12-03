@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `apbslave`
+contract ApbslaveSpec for apbslave {
+    clock posedge PCLK;
+    reset when !PRESETn;
+
+    // Inputs:  PCLK[1], PRESETn[1], PSEL[1], PENABLE[1], PADDR[12], PWRITE[1], PWDATA[32], PWSTRB[4], PPROT[3]
+    // Outputs: PREADY[1], PRDATA[32], PSLVERR[1]
+
+    // TODO: refine safety invariants for `apbslave`
+    invariant output_defined: PREADY || !PREADY;
+    cover output_high: PREADY;
+}

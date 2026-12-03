@@ -1207,6 +1207,57 @@ endmodule
     );
 }
 
+#[test]
+fn test_sby_read_define_and_blank_files_lines_proves() {
+    // Regression for ZipCPU .sby parsing in sby.rs:
+    // `read -define MACRO`, space-separated `-D MACRO`, `hierarchy -chparam`, and blank lines in `[files]`.
+    let dir = std::env::temp_dir().join(format!("vf_sby_reg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sv_path = dir.join("sby_def_dut.v");
+    std::fs::write(
+        &sv_path,
+        r#"
+module sby_def_dut #(parameter [0:0] OPT_EN = 1'b1) (
+    input  wire clk,
+    input  wire rst,
+    input  wire x,
+    output reg  y
+);
+    initial y = 1'b0;
+    always @(posedge clk)
+        if (rst) y <= 1'b0;
+        else if (OPT_EN) y <= x;
+`ifdef FORMAL
+`ifdef MY_ASSUME_MACRO
+    always @(*) assume(rst || !x);
+`else
+    always @(*) assert(rst || !x);
+`endif
+    always @(posedge clk) assert(!y);
+`endif
+endmodule
+"#,
+    )
+    .expect("write sv");
+    let sby_path = dir.join("sby_def_dut.sby");
+    std::fs::write(
+        &sby_path,
+        "[tasks]\nprf\n\n[options]\nmode prove\ndepth 5\n\n[engines]\nsmtbmc\n\n[script]\nread -define MY_ASSUME_MACRO\nread -formal -D EXTRA_DEF sby_def_dut.v\nhierarchy -top sby_def_dut -chparam OPT_EN 1\nprep -top sby_def_dut\n\n[files]\nsby_def_dut.v\n\n",
+    )
+    .expect("write sby");
+
+    let out = Command::new(vf_bin())
+        .args(["sby", sby_path.to_str().unwrap()])
+        .output()
+        .expect("run veloformal sby");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PASS"),
+        "expected SBY PASS, got stdout={stdout} stderr={stderr}"
+    );
+}
+
 
 
 

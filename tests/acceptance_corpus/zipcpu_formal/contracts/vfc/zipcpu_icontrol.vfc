@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `icontrol`
+contract IcontrolSpec for icontrol {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_wb_cyc[1], i_wb_stb[1], i_wb_we[1], i_wb_data[32], i_wb_sel[4], i_brd_ints[12]
+    // Outputs: o_wb_stall[1], o_wb_ack[1], o_wb_data[32], o_interrupt[1]
+
+    // TODO: refine safety invariants for `icontrol`
+    invariant output_defined: o_wb_stall || !o_wb_stall;
+    cover output_high: o_wb_stall;
+}

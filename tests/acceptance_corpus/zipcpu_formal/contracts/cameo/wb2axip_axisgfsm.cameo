@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axisgfsm`
+@contract(module = "axisgfsm", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxisgfsmSpec() {
+    @invariant
+    let output_defined = o_busy || !o_busy
+    @cover
+    let output_high = o_busy
+}

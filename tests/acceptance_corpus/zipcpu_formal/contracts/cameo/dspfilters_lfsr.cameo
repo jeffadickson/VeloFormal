@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `lfsr`
+@contract(module = "lfsr", clock = "posedge i_clk", reset = "i_reset")
+fn LfsrSpec() {
+    @invariant
+    let output_in_range = unsigned(o_word) <= 16777215
+    @cover
+    let output_nonzero = unsigned(o_word) > 0
+}

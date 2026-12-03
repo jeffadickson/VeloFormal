@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `txuartlite`
+@contract(module = "txuartlite", clock = "posedge i_clk", reset = "i_reset")
+fn TxuartliteSpec() {
+    @invariant
+    let output_defined = o_uart_tx || !o_uart_tx
+    @cover
+    let output_high = o_uart_tx
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axi3reorder`
+@contract(module = "axi3reorder", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn Axi3reorderSpec() {
+    @invariant
+    let output_defined = S_AXI3_AWREADY || !S_AXI3_AWREADY
+    @cover
+    let output_high = S_AXI3_AWREADY
+}

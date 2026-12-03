@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axisgfsm`
+contract AxisgfsmSpec for axisgfsm {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], i_start[1], i_abort[1], i_tbl_addr[30], i_qos[4], i_prot[3], i_pf_valid[1], i_pf_insn[32], i_pf_pc[30], i_pf_illegal[1], i_dmac_wready[1], i_dmac_rdata[32], i_dma_complete[1]
+    // Outputs: o_busy[1], o_done[1], o_int[1], o_err[1], o_tbl_addr[30], o_new_pc[1], o_pf_clear_cache[1], o_pf_ready[1], o_pf_pc[30], o_dmac_wvalid[1], o_dmac_waddr[5], o_dmac_wdata[32], o_dmac_wstrb[4]
+
+    // TODO: refine safety invariants for `axisgfsm`
+    invariant output_defined: o_busy || !o_busy;
+    cover output_high: o_busy;
+}

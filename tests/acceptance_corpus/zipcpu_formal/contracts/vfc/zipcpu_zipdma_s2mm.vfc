@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `zipdma_s2mm`
+contract ZipdmaS2mmSpec for zipdma_s2mm {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_request[1], i_inc[1], i_size[2], i_addr[30], S_VALID[1], S_DATA[64], S_BYTES[4], S_LAST[1], i_wr_stall[1], i_wr_ack[1], i_wr_data[64], i_wr_err[1]
+    // Outputs: o_busy[1], o_err[1], S_READY[1], o_wr_cyc[1], o_wr_stb[1], o_wr_we[1], o_wr_addr[27], o_wr_data[64], o_wr_sel[8]
+
+    // TODO: refine safety invariants for `zipdma_s2mm`
+    invariant output_defined: o_busy || !o_busy;
+    cover output_high: o_busy;
+}

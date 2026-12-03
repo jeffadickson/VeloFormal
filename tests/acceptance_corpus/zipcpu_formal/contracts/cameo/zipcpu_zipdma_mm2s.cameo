@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `zipdma_mm2s`
+@contract(module = "zipdma_mm2s", clock = "posedge i_clk", reset = "i_reset")
+fn ZipdmaMm2sSpec() {
+    @invariant
+    let output_defined = o_busy || !o_busy
+    @cover
+    let output_high = o_busy
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `llvga`
+@contract(module = "llvga", clock = "posedge i_pixclk", reset = "i_reset")
+fn LlvgaSpec() {
+    @invariant
+    let output_defined = o_rd || !o_rd
+    @cover
+    let output_high = o_rd
+}

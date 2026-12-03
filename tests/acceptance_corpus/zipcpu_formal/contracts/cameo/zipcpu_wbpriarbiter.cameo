@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbpriarbiter`
+@contract(module = "wbpriarbiter", clock = "posedge i_clk")
+fn WbpriarbiterSpec() {
+    @invariant
+    let output_defined = o_a_stall || !o_a_stall
+    @cover
+    let output_high = o_a_stall
+}

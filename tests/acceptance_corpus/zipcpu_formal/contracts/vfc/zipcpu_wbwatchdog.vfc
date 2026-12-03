@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `wbwatchdog`
+contract WbwatchdogSpec for wbwatchdog {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_timeout[32]
+    // Outputs: o_int[1]
+
+    // TODO: refine safety invariants for `wbwatchdog`
+    invariant output_defined: o_int || !o_int;
+    cover output_high: o_int;
+}

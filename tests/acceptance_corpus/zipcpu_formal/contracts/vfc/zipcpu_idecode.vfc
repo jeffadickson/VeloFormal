@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `idecode`
+contract IdecodeSpec for idecode {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_ce[1], i_stalled[1], i_instruction[32], i_gie[1], i_pc[26], i_pf_valid[1], i_illegal[1]
+    // Outputs: o_valid[1], o_phase[1], o_illegal[1], o_pc[26], o_dcdR[7], o_dcdA[7], o_dcdB[7], o_preA[5], o_preB[5], o_I[32], o_zI[1], o_cond[4], o_wF[1], o_op[4], o_ALU[1], o_M[1], o_DV[1], o_FP[1], o_break[1], o_lock[1], o_wR[1], o_rA[1], o_rB[1], o_early_branch[1], o_early_branch_stb[1], o_branch_pc[26], o_ljmp[1], o_pipe[1], o_sim[1], o_sim_immv[23], f_insn_word[32], f_insn_gie[1], f_insn_is_pipeable[1]
+
+    // TODO: refine safety invariants for `idecode`
+    invariant output_defined: o_valid || !o_valid;
+    cover output_high: o_valid;
+}

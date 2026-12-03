@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `pix2stream`
+@contract(module = "pix2stream", clock = "posedge i_clk", reset = "i_reset")
+fn Pix2streamSpec() {
+    @invariant
+    let output_defined = S_AXIS_TREADY || !S_AXIS_TREADY
+    @cover
+    let output_high = S_AXIS_TREADY
+}

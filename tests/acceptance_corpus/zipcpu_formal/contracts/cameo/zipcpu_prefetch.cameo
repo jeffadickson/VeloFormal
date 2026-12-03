@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `prefetch`
+@contract(module = "prefetch", clock = "posedge i_clk", reset = "i_reset")
+fn PrefetchSpec() {
+    @invariant
+    let output_defined = o_valid || !o_valid
+    @cover
+    let output_high = o_valid
+}

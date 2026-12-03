@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axilwr2wbsp`
+@contract(module = "axilwr2wbsp", clock = "posedge i_clk")
+fn Axilwr2wbspSpec() {
+    @invariant
+    let output_defined = o_axi_awready || !o_axi_awready
+    @cover
+    let output_high = o_axi_awready
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `afifo`
+@contract(module = "afifo", clock = "posedge i_rclk")
+fn AfifoSpec() {
+    @invariant
+    let output_defined = o_wr_full || !o_wr_full
+    @cover
+    let output_high = o_wr_full
+}

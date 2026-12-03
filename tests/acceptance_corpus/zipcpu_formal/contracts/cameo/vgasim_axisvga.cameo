@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axisvga`
+@contract(module = "axisvga", clock = "posedge i_pixclk", reset = "i_reset")
+fn AxisvgaSpec() {
+    @invariant
+    let output_defined = o_ready || !o_ready
+    @cover
+    let output_high = o_ready
+}

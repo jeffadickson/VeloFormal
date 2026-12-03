@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `vid_empty`
+@contract(module = "vid_empty", clock = "posedge i_clk", reset = "i_reset")
+fn VidEmptySpec() {
+    @invariant
+    let output_defined = M_VID_VALID || !M_VID_VALID
+    @cover
+    let output_high = M_VID_VALID
+}

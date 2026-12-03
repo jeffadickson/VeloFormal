@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `apbxclk`
+@contract(module = "apbxclk", clock = "posedge S_APB_PCLK")
+fn ApbxclkSpec() {
+    @invariant
+    let output_defined = S_APB_PREADY || !S_APB_PREADY
+    @cover
+    let output_high = S_APB_PREADY
+}

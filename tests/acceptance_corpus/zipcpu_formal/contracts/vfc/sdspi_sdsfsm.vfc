@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `sdsfsm`
+contract SdsfsmSpec for sdsfsm {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_cmd_valid[1], i_cmd_err[1], i_cmd[6], i_arg[32], i_collision[1], i_cmd_busy[1], i_rx_good[1], i_rx_err[1], i_tx_done[1], i_cfg_ready[1], i_s2mm_done[1], i_s2mm_err[1], i_mm2s_done[1], i_mm2s_err[1]
+    // Outputs: o_cfg_cmd_pp[1], o_cfg_dat_pp[1], o_cfg_ds[1], o_cfg_ddr[1], o_cfg_lgblksz[4], o_cfg_width[2], o_resp_valid[1], o_resp[6], o_resp_data[32], o_resp_typ[1], o_resp_nocrc[1], o_resp_extra[96], o_rx_en[1], o_tx_en[1], o_tx_busy[1], o_tx_src[2], o_cfg_valid[1], o_dma_request[1], o_dma_dir[1], o_dma_abort[1], o_dma_reset[1], o_dma_addr[32]
+
+    // TODO: refine safety invariants for `sdsfsm`
+    invariant output_defined: o_cfg_cmd_pp || !o_cfg_cmd_pp;
+    cover output_high: o_cfg_cmd_pp;
+}

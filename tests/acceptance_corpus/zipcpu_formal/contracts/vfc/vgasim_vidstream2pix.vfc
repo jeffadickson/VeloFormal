@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `vidstream2pix`
+contract Vidstream2pixSpec for vidstream2pix {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], S_AXIS_TVALID[1], S_AXIS_TDATA[32], S_AXIS_TLAST[1], S_AXIS_TUSER[1], M_AXIS_TREADY[1], i_mode[3], i_pixels_per_line[12], i_cmap_rd[1], i_cmap_raddr[8], i_cmap_we[1], i_cmap_waddr[8], i_cmap_wdata[24], i_cmap_wstrb[3]
+    // Outputs: S_AXIS_TREADY[1], M_AXIS_TVALID[1], M_AXIS_TDATA[24], M_AXIS_TLAST[1], M_AXIS_TUSER[1], o_cmap_rdata[24]
+
+    // TODO: refine safety invariants for `vidstream2pix`
+    invariant output_defined: S_AXIS_TREADY || !S_AXIS_TREADY;
+    cover output_high: S_AXIS_TREADY;
+}

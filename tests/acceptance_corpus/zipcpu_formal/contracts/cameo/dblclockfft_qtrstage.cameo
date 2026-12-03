@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `qtrstage`
+@contract(module = "qtrstage", clock = "posedge i_clk", reset = "i_reset")
+fn QtrstageSpec() {
+    @invariant
+    let output_in_range = unsigned(o_data) <= 17179869183
+    @cover
+    let output_nonzero = unsigned(o_data) > 0
+}

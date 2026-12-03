@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axissafety`
+@contract(module = "axissafety", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxissafetySpec() {
+    @invariant
+    let output_defined = o_fault || !o_fault
+    @cover
+    let output_high = o_fault
+}

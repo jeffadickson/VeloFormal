@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `hbexecaxi`
+contract HbexecaxiSpec for hbexecaxi {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_cmd_stb[1], i_cmd_word[34], M_AXI_AWREADY[1], M_AXI_WREADY[1], M_AXI_BVALID[1], M_AXI_BRESP[2], M_AXI_ARREADY[1], M_AXI_RVALID[1], M_AXI_RDATA[32], M_AXI_RRESP[2]
+    // Outputs: o_cmd_busy[1], o_rsp_stb[1], o_rsp_word[34], M_AXI_AWVALID[1], M_AXI_AWADDR[32], M_AXI_AWPROT[3], M_AXI_WVALID[1], M_AXI_WDATA[32], M_AXI_WSTRB[4], M_AXI_BREADY[1], M_AXI_ARVALID[1], M_AXI_ARADDR[32], M_AXI_ARPROT[3], M_AXI_RREADY[1]
+
+    // TODO: refine safety invariants for `hbexecaxi`
+    invariant output_defined: o_cmd_busy || !o_cmd_busy;
+    cover output_high: o_cmd_busy;
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `llsdspi`
+@contract(module = "llsdspi", clock = "posedge i_clk", reset = "i_reset")
+fn LlsdspiSpec() {
+    @invariant
+    let output_defined = o_cs_n || !o_cs_n
+    @cover
+    let output_high = o_cs_n
+}

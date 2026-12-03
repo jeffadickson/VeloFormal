@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `vid_histogram`
+contract VidHistogramSpec for vid_histogram {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], S_AXIS_TVALID[1], S_AXIS_TDATA[8], M_VID_READY[1], i_height[11], i_width[11]
+    // Outputs: S_AXIS_TREADY[1], M_VID_VALID[1], M_VID_DATA[1], M_VID_LAST[1], M_VID_USER[1]
+
+    // TODO: refine safety invariants for `vid_histogram`
+    invariant output_defined: S_AXIS_TREADY || !S_AXIS_TREADY;
+    cover output_high: S_AXIS_TREADY;
+}

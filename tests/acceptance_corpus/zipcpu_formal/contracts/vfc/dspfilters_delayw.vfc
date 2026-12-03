@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `delayw`
+contract DelaywSpec for delayw {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_delay[4], i_ce[1], i_word[12]
+    // Outputs: o_word[12], o_delayed[12]
+
+    // TODO: tighten safety bounds for `delayw`
+    invariant output_in_range: unsigned(o_word) <= 4095;
+    cover output_nonzero: unsigned(o_word) > 0;
+}

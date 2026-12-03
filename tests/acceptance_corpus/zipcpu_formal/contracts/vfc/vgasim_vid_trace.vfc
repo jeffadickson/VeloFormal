@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `vid_trace`
+contract VidTraceSpec for vid_trace {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], i_trigger_en[1], i_trigger[1], i_trigger_reset[1], i_width[11], i_height[11], S_AXIS_TVALID[1], S_AXIS_TDATA[12], S_AXIS_TLAST[1], M_VID_READY[1]
+    // Outputs: S_AXIS_TREADY[1], M_VID_VALID[1], M_VID_DATA[2], M_VID_LAST[1], M_VID_USER[1]
+
+    // TODO: refine safety invariants for `vid_trace`
+    invariant output_defined: S_AXIS_TREADY || !S_AXIS_TREADY;
+    cover output_high: S_AXIS_TREADY;
+}

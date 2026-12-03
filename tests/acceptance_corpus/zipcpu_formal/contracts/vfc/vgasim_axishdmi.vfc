@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axishdmi`
+contract AxishdmiSpec for axishdmi {
+    clock posedge i_pixclk;
+    reset when i_reset;
+
+    // Inputs:  i_pixclk[1], i_reset[1], i_valid[1], i_hlast[1], i_vlast[1], i_rgb_pix[24], i_hm_width[12], i_hm_porch[12], i_hm_synch[12], i_hm_raw[12], i_hm_syncpol[1], i_vm_height[12], i_vm_porch[12], i_vm_synch[12], i_vm_raw[12], i_vm_syncpol[1]
+    // Outputs: o_ready[1], o_red[10], o_grn[10], o_blu[10]
+
+    // TODO: refine safety invariants for `axishdmi`
+    invariant output_defined: o_ready || !o_ready;
+    cover output_high: o_ready;
+}

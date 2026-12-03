@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `hbexecaxi`
+@contract(module = "hbexecaxi", clock = "posedge i_clk", reset = "i_reset")
+fn HbexecaxiSpec() {
+    @invariant
+    let output_defined = o_cmd_busy || !o_cmd_busy
+    @cover
+    let output_high = o_cmd_busy
+}

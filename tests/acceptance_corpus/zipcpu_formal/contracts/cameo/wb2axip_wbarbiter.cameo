@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbarbiter`
+@contract(module = "wbarbiter", clock = "posedge i_clk", reset = "i_reset")
+fn WbarbiterSpec() {
+    @invariant
+    let output_defined = o_a_ack || !o_a_ack
+    @cover
+    let output_high = o_a_ack
+}

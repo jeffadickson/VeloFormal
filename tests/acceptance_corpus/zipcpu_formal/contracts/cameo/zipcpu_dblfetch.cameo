@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `dblfetch`
+@contract(module = "dblfetch", clock = "posedge i_clk", reset = "i_reset")
+fn DblfetchSpec() {
+    @invariant
+    let output_defined = o_valid || !o_valid
+    @cover
+    let output_high = o_valid
+}

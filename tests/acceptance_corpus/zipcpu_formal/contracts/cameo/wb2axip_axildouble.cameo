@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axildouble`
+@contract(module = "axildouble", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxildoubleSpec() {
+    @invariant
+    let output_defined = S_AXI_AWREADY || !S_AXI_AWREADY
+    @cover
+    let output_high = S_AXI_AWREADY
+}

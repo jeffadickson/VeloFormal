@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `hbints`
+contract HbintsSpec for hbints {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_interrupt[1], i_stb[1], i_word[34], i_busy[1]
+    // Outputs: o_int_busy[1], o_int_stb[1], o_int_word[34]
+
+    // TODO: refine safety invariants for `hbints`
+    invariant output_defined: o_int_busy || !o_int_busy;
+    cover output_high: o_int_busy;
+}

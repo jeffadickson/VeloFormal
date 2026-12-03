@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `ufifo`
+contract UfifoSpec for ufifo {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_wr[1], i_data[8], i_rd[1]
+    // Outputs: o_empty_n[1], o_data[8], o_status[16], o_err[1]
+
+    // TODO: refine safety invariants for `ufifo`
+    invariant output_defined: o_empty_n || !o_empty_n;
+    cover output_high: o_empty_n;
+}

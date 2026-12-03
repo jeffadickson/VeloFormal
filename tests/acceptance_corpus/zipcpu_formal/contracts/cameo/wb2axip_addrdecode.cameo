@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `addrdecode`
+@contract(module = "addrdecode", clock = "posedge i_clk", reset = "i_reset")
+fn AddrdecodeSpec() {
+    @invariant
+    let output_defined = o_stall || !o_stall
+    @cover
+    let output_high = o_stall
+}

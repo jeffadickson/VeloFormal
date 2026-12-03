@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `hbexec`
+@contract(module = "hbexec", clock = "posedge i_clk", reset = "i_reset")
+fn HbexecSpec() {
+    @invariant
+    let output_defined = o_cmd_busy || !o_cmd_busy
+    @cover
+    let output_high = o_cmd_busy
+}

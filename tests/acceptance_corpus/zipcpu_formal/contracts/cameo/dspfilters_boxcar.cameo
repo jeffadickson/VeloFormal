@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `boxcar`
+@contract(module = "boxcar", clock = "posedge i_clk", reset = "i_reset")
+fn BoxcarSpec() {
+    @invariant
+    let output_in_range = unsigned(o_result) <= 4194303
+    @cover
+    let output_nonzero = unsigned(o_result) > 0
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `vid_waterfall_w`
+@contract(module = "vid_waterfall_w", clock = "posedge i_clk", reset = "i_reset")
+fn VidWaterfallWSpec() {
+    @invariant
+    let output_defined = S_AXI_TREADY || !S_AXI_TREADY
+    @cover
+    let output_high = S_AXI_TREADY
+}

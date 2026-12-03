@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axisrandom`
+@contract(module = "axisrandom", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxisrandomSpec() {
+    @invariant
+    let output_defined = M_AXIS_TVALID || !M_AXIS_TVALID
+    @cover
+    let output_high = M_AXIS_TVALID
+}

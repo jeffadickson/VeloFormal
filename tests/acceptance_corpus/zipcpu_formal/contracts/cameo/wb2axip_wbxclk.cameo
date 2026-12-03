@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbxclk`
+@contract(module = "wbxclk", clock = "posedge i_wb_clk", reset = "i_reset")
+fn WbxclkSpec() {
+    @invariant
+    let output_defined = o_wb_stall || !o_wb_stall
+    @cover
+    let output_high = o_wb_stall
+}

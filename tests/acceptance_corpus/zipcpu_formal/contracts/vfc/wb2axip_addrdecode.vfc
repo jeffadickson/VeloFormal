@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `addrdecode`
+contract AddrdecodeSpec for addrdecode {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_valid[1], i_addr[32], i_data[38], i_stall[1]
+    // Outputs: o_stall[1], o_valid[1], o_decode[9], o_addr[32], o_data[38]
+
+    // TODO: refine safety invariants for `addrdecode`
+    invariant output_defined: o_stall || !o_stall;
+    cover output_high: o_stall;
+}

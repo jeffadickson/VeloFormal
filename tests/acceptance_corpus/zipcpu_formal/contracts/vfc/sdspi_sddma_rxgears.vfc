@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `sddma_rxgears`
+contract SddmaRxgearsSpec for sddma_rxgears {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_soft_reset[1], S_VALID[1], S_DATA[64], S_BYTES[4], S_LAST[1], M_READY[1]
+    // Outputs: S_READY[1], M_VALID[1], M_DATA[64], M_BYTES[4], M_LAST[1], f_rcvd[16], f_sent[16]
+
+    // TODO: refine safety invariants for `sddma_rxgears`
+    invariant output_defined: S_READY || !S_READY;
+    cover output_high: S_READY;
+}

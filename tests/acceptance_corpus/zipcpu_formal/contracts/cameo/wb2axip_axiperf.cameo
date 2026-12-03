@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `axiperf`
+@contract(module = "axiperf", clock = "posedge S_AXI_ACLK", reset = "!S_AXI_ARESETN")
+fn AxiperfSpec() {
+    @invariant
+    let output_defined = S_AXIL_AWREADY || !S_AXIL_AWREADY
+    @cover
+    let output_high = S_AXIL_AWREADY
+}

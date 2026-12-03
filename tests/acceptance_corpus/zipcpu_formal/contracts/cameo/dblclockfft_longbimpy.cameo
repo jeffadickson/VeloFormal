@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `longbimpy`
+@contract(module = "longbimpy", clock = "posedge i_clk")
+fn LongbimpySpec() {
+    @invariant
+    let output_in_range = unsigned(o_r) <= 1048575
+    @cover
+    let output_nonzero = unsigned(o_r) > 0
+}

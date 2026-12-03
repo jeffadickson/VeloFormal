@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `axisswitch`
+contract AxisswitchSpec for axisswitch {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], S_AXI_AWVALID[1], S_AXI_AWADDR[2], S_AXI_AWPROT[3], S_AXI_WVALID[1], S_AXI_WDATA[32], S_AXI_WSTRB[4], S_AXI_BREADY[1], S_AXI_ARVALID[1], S_AXI_ARADDR[2], S_AXI_ARPROT[3], S_AXI_RREADY[1], S_AXIS_TVALID[4], S_AXIS_TDATA[128], S_AXIS_TLAST[4], M_AXIS_TREADY[1]
+    // Outputs: S_AXI_AWREADY[1], S_AXI_WREADY[1], S_AXI_BVALID[1], S_AXI_BRESP[2], S_AXI_ARREADY[1], S_AXI_RVALID[1], S_AXI_RDATA[32], S_AXI_RRESP[2], S_AXIS_TREADY[4], M_AXIS_TVALID[1], M_AXIS_TDATA[32], M_AXIS_TLAST[1]
+
+    // TODO: refine safety invariants for `axisswitch`
+    invariant output_defined: S_AXI_AWREADY || !S_AXI_AWREADY;
+    cover output_high: S_AXI_AWREADY;
+}

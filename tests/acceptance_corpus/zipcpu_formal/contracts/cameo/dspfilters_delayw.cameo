@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `delayw`
+@contract(module = "delayw", clock = "posedge i_clk", reset = "i_reset")
+fn DelaywSpec() {
+    @invariant
+    let output_in_range = unsigned(o_word) <= 4095
+    @cover
+    let output_nonzero = unsigned(o_word) > 0
+}

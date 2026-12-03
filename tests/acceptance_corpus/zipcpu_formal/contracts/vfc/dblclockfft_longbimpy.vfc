@@ -1,0 +1,11 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `longbimpy`
+contract LongbimpySpec for longbimpy {
+    clock posedge i_clk;
+
+    // Inputs:  i_clk[1], i_ce[1], i_a_unsorted[8], i_b_unsorted[12]
+    // Outputs: o_r[20], f_past_a_unsorted[8], f_past_b_unsorted[12]
+
+    // TODO: tighten safety bounds for `longbimpy`
+    invariant output_in_range: unsigned(o_r) <= 1048575;
+    cover output_nonzero: unsigned(o_r) > 0;
+}

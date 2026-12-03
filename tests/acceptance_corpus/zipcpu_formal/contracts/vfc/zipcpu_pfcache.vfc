@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `pfcache`
+contract PfcacheSpec for pfcache {
+    clock posedge i_clk;
+    reset when i_reset;
+
+    // Inputs:  i_clk[1], i_reset[1], i_new_pc[1], i_clear_cache[1], i_ready[1], i_pc[32], i_wb_stall[1], i_wb_ack[1], i_wb_err[1], i_wb_data[32]
+    // Outputs: o_valid[1], o_illegal[1], o_insn[32], o_pc[32], o_wb_cyc[1], o_wb_stb[1], o_wb_we[1], o_wb_addr[30], o_wb_data[32], f_pc_wb[30]
+
+    // TODO: refine safety invariants for `pfcache`
+    invariant output_defined: o_valid || !o_valid;
+    cover output_high: o_valid;
+}

@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `wbwatchdog`
+@contract(module = "wbwatchdog", clock = "posedge i_clk", reset = "i_reset")
+fn WbwatchdogSpec() {
+    @invariant
+    let output_defined = o_int || !o_int
+    @cover
+    let output_high = o_int
+}

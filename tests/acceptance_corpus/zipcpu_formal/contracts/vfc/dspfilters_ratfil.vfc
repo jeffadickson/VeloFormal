@@ -1,0 +1,12 @@
+// Auto-scaffolded VeloFormal Contract (.vfc v1.0) for `ratfil`
+contract RatfilSpec for ratfil {
+    clock posedge S_AXI_ACLK;
+    reset when !S_AXI_ARESETN;
+
+    // Inputs:  S_AXI_ACLK[1], S_AXI_ARESETN[1], i_tap_wr[1], i_tap[12], S_AXI_TVALID[1], S_AXI_TDATA[12], S_AXI_TLAST[1], M_AXI_TREADY[1]
+    // Outputs: S_AXI_TREADY[1], M_AXI_TVALID[1], M_AXI_TDATA[12], M_AXI_TLAST[1]
+
+    // TODO: refine safety invariants for `ratfil`
+    invariant output_defined: S_AXI_TREADY || !S_AXI_TREADY;
+    cover output_high: S_AXI_TREADY;
+}

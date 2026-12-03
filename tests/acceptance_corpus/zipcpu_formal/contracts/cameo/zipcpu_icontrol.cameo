@@ -1,0 +1,8 @@
+// Cameo.Formal specification for `icontrol`
+@contract(module = "icontrol", clock = "posedge i_clk", reset = "i_reset")
+fn IcontrolSpec() {
+    @invariant
+    let output_defined = o_wb_stall || !o_wb_stall
+    @cover
+    let output_high = o_wb_stall
+}

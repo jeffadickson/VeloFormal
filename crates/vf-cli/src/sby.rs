@@ -207,15 +207,40 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                                     if parts[i] == "-top" && i + 1 < parts.len() {
                                         top = Some(parts[i + 1].to_string());
                                         i += 2;
+                                    } else if parts[i] == "-chparam" && i + 2 < parts.len() {
+                                        params.push(format!("{}={}", parts[i + 1], parts[i + 2]));
+                                        i += 3;
                                     } else {
                                         i += 1;
                                     }
                                 }
                             }
                             "read" | "read_verilog" => {
-                                for &tok in &parts[1..] {
-                                    if let Some(def) = tok.strip_prefix("-D") {
-                                        defines.push(def.to_string());
+                                let mut in_define = false;
+                                let mut i = 1;
+                                while i < parts.len() {
+                                    let tok = parts[i];
+                                    if tok == "-define" {
+                                        in_define = true;
+                                        i += 1;
+                                    } else if tok == "-D" && i + 1 < parts.len() {
+                                        defines.push(parts[i + 1].to_string());
+                                        in_define = false;
+                                        i += 2;
+                                    } else if let Some(def) = tok.strip_prefix("-D") {
+                                        if !def.is_empty() {
+                                            defines.push(def.to_string());
+                                        }
+                                        in_define = false;
+                                        i += 1;
+                                    } else if tok.starts_with('-') {
+                                        in_define = false;
+                                        i += 1;
+                                    } else if in_define {
+                                        defines.push(tok.to_string());
+                                        i += 1;
+                                    } else {
+                                        i += 1;
                                     }
                                 }
                             }
@@ -246,12 +271,19 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                         let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
                             continue;
                         };
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
                         let candidate = PathBuf::from(line);
                         let resolved = if candidate.is_absolute() {
                             candidate
                         } else {
                             base_dir.join(candidate)
                         };
+                        if resolved.is_dir() {
+                            continue;
+                        }
                         files.push(resolved);
                     }
                 }
@@ -263,6 +295,22 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
             engines.push(SbyEngine::SmtBmc {
                 solver: "z3".to_string(),
             });
+        }
+
+        let mut include_dirs = vec![base_dir.to_path_buf()];
+        for f in &files {
+            if let Some(parent) = f.parent() {
+                let p = parent.to_path_buf();
+                if !include_dirs.contains(&p) {
+                    include_dirs.push(p);
+                }
+                if let Some(gp) = parent.parent() {
+                    let g = gp.to_path_buf();
+                    if !include_dirs.contains(&g) {
+                        include_dirs.push(g);
+                    }
+                }
+            }
         }
 
         configs.push(SbyTaskConfig {
@@ -279,7 +327,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 files,
                 top,
                 defines,
-                include_dirs: vec![base_dir.to_path_buf()],
+                include_dirs,
                 params,
                 formal_mode: true,
             },
