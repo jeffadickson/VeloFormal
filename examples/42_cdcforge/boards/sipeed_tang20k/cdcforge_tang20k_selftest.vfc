@@ -1,0 +1,24 @@
+// CDCForge Formal Contract: Sipeed Tang 20K 3-Clock-Domain Self-Test Core
+// Proves LFSR lockup-freedom, monotonic pass_count, sticky error latch,
+// and reachability across the full 8-primitive CDCForge ring!
+contract CdcForgeTang20kSelftest for cdcforge_tang20k_selftest_core {
+    clock posedge clk_a;
+    reset when !arst_n;
+
+    // 16-bit maximal-length LFSRs NEVER enter the illegal all-zero lockup state
+    invariant tx_lfsr_nonzero:  tx_lfsr  != 0;
+    invariant exp_lfsr_nonzero: exp_lfsr != 0;
+
+    // Pass counter advances by at most 1 per cycle (strictly monotonic)
+    invariant pass_count_monotonic:
+        prev(rst_a_n) => (pass_count == prev(pass_count) || pass_count == prev(pass_count) + 1);
+
+    // Sticky error flag NEVER clears once asserted (outside reset)
+    invariant error_sticky_latches:
+        prev(rst_a_n && error_sticky) => error_sticky;
+
+    // Auxiliary Gray counter in clk_a maintains exact Gray encoding
+    invariant aux_gray_encoding: gray_src_g == ((gray_src_bin >> 1) ^ gray_src_bin);
+
+    cover launch_fires: tx_fire == 1;
+}

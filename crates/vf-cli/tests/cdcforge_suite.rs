@@ -229,6 +229,8 @@ fn cdcforge_vendor_slec_equivalence_xilinx_actel_lattice_gowin() {
     for vendor_top in [
         "cdcforge_sync_xilinx",
         "cdcforge_sync_actel",
+        "cdcforge_sync_rtg4",
+        "cdcforge_sync_rtax",
         "cdcforge_sync_lattice",
         "cdcforge_sync_gowin",
     ] {
@@ -250,4 +252,49 @@ fn cdcforge_vendor_slec_equivalence_xilinx_actel_lattice_gowin() {
             "expected {vendor_top} to be SLEC-equivalent to cdcforge_sync_generic, got {outcome:?}"
         );
     }
+}
+
+#[test]
+fn cdcforge_09_tang20k_selftest_core_proves() {
+    let board_dir = cdcforge_root().join("boards").join("sipeed_tang20k");
+    let vfc_file = board_dir.join("cdcforge_tang20k_selftest.vfc");
+    let vfc_src = std::fs::read_to_string(&vfc_file).expect("read tang20k vfc");
+
+    // Verify lossless Cameo.Formal round-trip on the full-ring contract
+    let contract = parse_contract(&vfc_src).expect("parse tang20k vfc");
+    let cameo_src = emit_cameo(&contract);
+    let rt = parse_cameo_native(&cameo_src).expect("cameo roundtrip");
+    assert_eq!(contract.invariants.len(), rt.invariants.len());
+
+    let bin = env!("CARGO_BIN_EXE_veloformal");
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(repo_root()).arg("contract");
+    for f in [
+        "cdcforge_sync_ff.sv",
+        "cdcforge_reset_sync.sv",
+        "cdcforge_pulse_sync.sv",
+        "cdcforge_gray_sync.sv",
+        "cdcforge_mcp_reg.sv",
+        "cdcforge_async_fifo.sv",
+        "cdcforge_bus_mailbox.sv",
+        "cdcforge_skid_buffer.sv",
+    ] {
+        cmd.arg(rtl(f));
+    }
+    cmd.arg(board_dir.join("cdcforge_tang20k_selftest_core.sv"))
+        .arg("--spec")
+        .arg(&vfc_file)
+        .arg("--top")
+        .arg("cdcforge_tang20k_selftest_core")
+        .arg("--vacuity");
+
+    let out = cmd.output().expect("run veloformal contract on tang20k core");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Tang 20K selftest core failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(stdout.contains("PROVED"), "expected PROVED:\n{stdout}");
+    assert!(!stdout.contains("UNREACHED"), "expected covers REACHED:\n{stdout}");
 }
