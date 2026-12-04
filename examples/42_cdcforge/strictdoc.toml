@@ -1,0 +1,19 @@
+[project]
+title = "CDCForge — Formally Verified Clock Domain Crossing (CDC) IP Library"
+
+features = [
+  "REQUIREMENT_TO_SOURCE_TRACEABILITY",
+  "TRACEABILITY_MATRIX_SCREEN",
+  "DEEP_TRACEABILITY_SCREEN",
+]
+
+source_root_path = "."
+include_doc_paths = [
+  "requirements/**",
+]
+include_source_paths = [
+  "rtl/**",
+  "contracts/**",
+  "constraints/**",
+  "boards/**",
+]

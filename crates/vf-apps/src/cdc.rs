@@ -232,18 +232,23 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
     clock_domains.sort();
 
     // Strip the FF's own top-level async-reset Mux (if (!rst_n) q <= RESET_VAL; else q <= d;)
-    // so the async reset pin is not misclassified as combinational logic on the CDC data path.
+    // ONLY when the Mux condition matches the FF's async_reset condition, so combinational
+    // logic merged into the reset branch is never silently discarded.
     let strip_reset_mux = |ff: &Ff| -> ExprId {
-        if ff.async_reset.is_some() {
+        if let Some(arst) = &ff.async_reset {
             if let ExprKind::Mux {
-                then_val, else_val, ..
+                cond,
+                then_val,
+                else_val,
             } = raw.expr(ff.next).kind
             {
-                if matches!(raw.expr(then_val).kind, ExprKind::Const(_)) {
-                    return else_val;
-                }
-                if matches!(raw.expr(else_val).kind, ExprKind::Const(_)) {
-                    return then_val;
+                if cond == arst.cond {
+                    if matches!(raw.expr(then_val).kind, ExprKind::Const(_)) {
+                        return else_val;
+                    }
+                    if matches!(raw.expr(else_val).kind, ExprKind::Const(_)) {
+                        return then_val;
+                    }
                 }
             }
         }
@@ -258,9 +263,10 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
         ff_fanin_info.insert(ff.signal, deps);
     }
 
-    // Identify first-stage synchronizer FFs:
-    // `sync1` has clock C_dst, depends directly (no comb gates) on a single foreign FF `src`,
+    // Identify 1-bit first-stage synchronizer FFs:
+    // `sync1` has clock C_dst, width == 1, depends directly (no comb gates) on a single 1-bit foreign FF `src`,
     // and ONLY feeds a second-stage FF `sync2` in the same clock domain C_dst (with no comb gates).
+    // Multi-bit buses MUST NOT bypass multi_bit_cdc here; they must be verified via `gray_signals`.
     let mut direct_ff_consumers: HashMap<SignalId, Vec<(SignalId, bool)>> = HashMap::new();
     for (&dst_sig, deps) in &ff_fanin_info {
         for &(src_sig, has_comb) in deps {
@@ -278,12 +284,15 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
         let Some(dst_clk) = ff_clock[&ff.signal] else {
             continue;
         };
+        if raw.signal(ff.signal).width != 1 {
+            continue;
+        }
         let deps = &ff_fanin_info[&ff.signal];
         if deps.len() == 1 && !deps[0].1 {
             let src_sig = deps[0].0;
             if ff_by_sig.contains_key(&src_sig) {
                 let src_clk = ff_clock[&src_sig];
-                if src_clk != Some(dst_clk) && raw.signal(src_sig).width == raw.signal(ff.signal).width {
+                if src_clk != Some(dst_clk) && raw.signal(src_sig).width == 1 {
                     // Check consumers of `ff.signal`: all FF consumers must be in `dst_clk` with no comb logic,
                     // and at least one such stage-2 FF must exist.
                     if let Some(consumers) = direct_ff_consumers.get(&ff.signal) {
@@ -468,7 +477,11 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
             vf_ir::passes::async2sync(&mut prepared);
         }
         for sig_name in &cfg.gray_signals {
-            let status = verify_gray_code(&prepared, sig_name, cfg)?;
+            let arst_cond = raw
+                .find_signal(sig_name)
+                .and_then(|sid| ff_by_sig.get(&sid))
+                .and_then(|ff| ff.async_reset.as_ref().map(|a| a.cond));
+            let status = verify_gray_code(&prepared, sig_name, arst_cond, cfg)?;
             gray_results.push(GrayResult {
                 signal: sig_name.clone(),
                 status,
@@ -580,8 +593,14 @@ fn collect_source_ffs(
     v
 }
 
-/// Formally verify that `sig_name` changes by at most 1 bit per cycle: `(diff & (diff - 1)) == 0`.
-fn verify_gray_code(base: &Module, sig_name: &str, cfg: &CdcConfig) -> Result<GrayStatus> {
+/// Formally verify that `sig_name` changes by at most 1 bit per cycle outside async reset:
+/// `(diff & (diff - 1)) == 0`.
+fn verify_gray_code(
+    base: &Module,
+    sig_name: &str,
+    arst_cond: Option<ExprId>,
+    cfg: &CdcConfig,
+) -> Result<GrayStatus> {
     let mut m = base.clone();
     m.properties.retain(|p| p.kind == PropertyKind::Assume);
 
@@ -611,7 +630,11 @@ fn verify_gray_code(base: &Module, sig_name: &str, cfg: &CdcConfig) -> Result<Gr
         clock: None,
         async_reset: None,
     });
-    let en = m.sig_expr(valid_sig);
+    let mut en = m.sig_expr(valid_sig);
+    if let Some(rc) = arst_cond {
+        let not_rst = m.intern(1, ExprKind::Not(rc));
+        en = m.intern(1, ExprKind::And(en, not_rst));
+    }
 
     // At most 1 bit changed iff `diff & (diff - 1) == 0` where `diff = cur ^ prev`!
     let diff = m.intern(w, ExprKind::Xor(cur, prev));

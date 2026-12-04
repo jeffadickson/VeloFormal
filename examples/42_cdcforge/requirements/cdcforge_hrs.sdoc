@@ -1,0 +1,327 @@
+[DOCUMENT]
+TITLE: CDCForge Hardware Requirements Specification (HRS)
+UID: CDCFORGE-HRS
+VERSION: 1.1
+CLASSIFICATION: Space-Flight / Multi-Vendor FPGA CDC IP (DO-254 / ECSS Ready)
+
+[GRAMMAR]
+ELEMENTS:
+- TAG: REQUIREMENT
+  FIELDS:
+  - TITLE: UID
+    TYPE: String
+    REQUIRED: True
+  - TITLE: STATUS
+    TYPE: String
+    REQUIRED: False
+  - TITLE: VERIFICATION
+    TYPE: String
+    REQUIRED: False
+  - TITLE: TITLE
+    TYPE: String
+    REQUIRED: True
+  - TITLE: STATEMENT
+    TYPE: String
+    REQUIRED: True
+  - TITLE: RATIONALE
+    TYPE: String
+    REQUIRED: False
+  RELATIONS:
+  - TYPE: Parent
+  - TYPE: File
+
+[SECTION]
+TITLE: 1. Synchronizer & Metastability Hardening Requirements
+
+[REQUIREMENT]
+UID: CDC-SYNC-001
+STATUS: Approved
+VERIFICATION: Formal (PDR + 4-Gate Audit) & SLEC
+TITLE: Minimum Multi-Stage Synchronizer Depth
+STATEMENT: >>>
+Every asynchronous signal crossing into a destination clock domain SHALL pass through at least STAGES >= 2 dedicated flip-flop stages (`cdcforge_sync_ff`), with STAGES = 3 as the default for radiation-tolerant/rad-hard space-flight targets (`RTG4`, `RTAX`).
+<<<
+RATIONALE: >>>
+A single flip-flop provides zero metastability settling margin. Multi-stage synchronization exponentially increases MTBF by exp((N-1) * t_res / tau).
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_sync_ff.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_vendor_wrappers.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_sync_ff.vfc
+
+[REQUIREMENT]
+UID: CDC-SYNC-002
+STATUS: Approved
+VERIFICATION: Inspection & STA Constraint Audit
+TITLE: Unambiguous Per-Stage Register Naming for Multi-Bit Wildcards
+STATEMENT: >>>
+`cdcforge_sync_ff` SHALL implement each synchronizer stage as an explicitly named register vector (`sync_s0`, `sync_s1`, `sync_s2`) rather than a 2D unpacked array so SDC/XDC/LDC wildcards (`*sync_s0*`, `*sync_s1*`, `*sync_s2*`) never collide with bit indices when WIDTH > 1.
+<<<
+RATIONALE: >>>
+2D arrays (`sync_pipe[stage][bit]`) cause `*sync_pipe*0*` to match bit 0 of stages 1 and 2 on multi-bit Gray-code synchronizers, silently corrupting inter-stage timing constraints.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_sync_ff.sv
+- TYPE: File
+  VALUE: constraints/xilinx_vivado.xdc
+- TYPE: File
+  VALUE: constraints/microsemi_rtg4_libero.sdc
+
+[REQUIREMENT]
+UID: CDC-SYNC-003
+STATUS: Approved
+VERIFICATION: Inspection & Vendor Constraint Review
+TITLE: Adjacent Flip-Flop Co-Location & Vendor Synthesis Directives
+STATEMENT: >>>
+`cdcforge_sync_ff` SHALL embed vendor-specific synthesis preservation attributes (`ASYNC_REG="TRUE"` on Xilinx; `syn_preserve=1, syn_srlstyle="registers"` on Actel/RTG4/Lattice/Gowin; `syn_preserve=1, syn_radhardlevel="none"` on RTAX) and pair non-Xilinx targets with tight inter-stage `set_max_delay` constraints (1.5 ns commercial, 2.5 ns RTG4, 3.0 ns RTAX).
+<<<
+RATIONALE: >>>
+Inter-stage routing delay t_route subtracts 1-for-1 from metastability resolution slack t_res and degrades MTBF exponentially by exp(-t_route / tau). On RTAX, `syn_radhardlevel="none"` prevents soft-TMR voter split on stage 0 while relying on hardware-TMR R-cells (`DFC1*`).
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_sync_ff.sv
+- TYPE: File
+  VALUE: constraints/actel_microchip_libero.sdc
+- TYPE: File
+  VALUE: constraints/microsemi_rtg4_libero.sdc
+- TYPE: File
+  VALUE: constraints/microsemi_rtax_designer.sdc
+- TYPE: File
+  VALUE: constraints/lattice_radiant.ldc
+- TYPE: File
+  VALUE: constraints/gowin_eda.sdc
+- TYPE: File
+  VALUE: docs/FPGA_SYNCHRONIZER_DIRECTIVES.md
+
+[REQUIREMENT]
+UID: CDC-SYNC-004
+STATUS: Approved
+VERIFICATION: STA Constraint Audit
+TITLE: Inter-Clock Skew Bounds Without `set_clock_groups` Override
+STATEMENT: >>>
+Timing constraint files for designs carrying Gray-code buses or MCP payloads SHALL NOT use `set_clock_groups -asynchronous` across those clock pairs; instead, they SHALL bound inter-clock entry and payload arrival with `set_max_delay` paired with `set_false_path -hold` (or `-datapath_only` + `set_bus_skew` in Vivado).
+<<<
+RATIONALE: >>>
+In Vivado, Libero SmartTime, and Gowin Timing Analyzer, `set_clock_groups -asynchronous` has higher precedence than `set_max_delay` and silently voids Gray-code bus skew bounds. Pairing `set_max_delay` with `set_false_path -hold` prevents bogus inter-clock hold detours.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: constraints/xilinx_vivado.xdc
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/tang_20k.sdc
+
+[/SECTION]
+
+[SECTION]
+TITLE: 2. Reset Domain Crossing (RDC) & Protocol Requirements
+
+[REQUIREMENT]
+UID: CDC-RST-001
+STATUS: Approved
+VERIFICATION: Formal (PDR + 4-Gate Audit)
+TITLE: Async-Assert, Sync-Deassert Reset Bridge
+STATEMENT: >>>
+`cdcforge_reset_sync` SHALL assert `srst_n = 0` immediately whenever `arst_n = 0`, SHALL hold `srst_n = 0` on the cycle immediately following `!arst_n` (preventing 0-cycle premature release), and SHALL release `srst_n = 1` cleanly after STAGES destination clock cycles of `arst_n = 1`.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_reset_sync.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_reset_sync.vfc
+
+[REQUIREMENT]
+UID: CDC-RST-002
+STATUS: Approved
+VERIFICATION: Formal (PDR) & RTL Inspection
+TITLE: No Async Reset on Multi-Bit Data-Holding Registers & Backpressure During Reset
+STATEMENT: >>>
+Data-holding registers crossing clock domains (`hold_reg` in `cdcforge_mcp_reg`, `msg_reg` in `cdcforge_bus_mailbox`) SHALL NOT have asynchronous reset inputs. Furthermore, `cdcforge_async_fifo` and `cdcforge_skid_buffer` SHALL reset `wfull <= 1'b1`, and `cdcforge_mcp_reg` / `cdcforge_bus_mailbox` SHALL gate `src_ready` low during `!src_rst_n`.
+<<<
+RATIONALE: >>>
+Removing async reset from handshake-qualified payload registers eliminates multi-bit RDC metastability paths into `dst_data`. Asserting backpressure during reset prevents upstream AXI-Stream masters from dropping beats during reset-release skew.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_mcp_reg.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_bus_mailbox.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_async_fifo.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_skid_buffer.sv
+
+[/SECTION]
+
+[SECTION]
+TITLE: 3. CDC Crossing Primitive Requirements
+
+[REQUIREMENT]
+UID: CDC-PRIM-001
+STATUS: Approved
+VERIFICATION: Formal (PDR) & Structural CDC
+TITLE: Closed-Loop Toggle Pulse Synchronizer (`cdcforge_pulse_sync`)
+STATEMENT: >>>
+`cdcforge_pulse_sync` SHALL transfer single-cycle pulses across arbitrary fast-to-slow or slow-to-fast clock ratios with `src_busy == (src_toggle ^ src_ack_sync)`, zero re-toggling while busy or idle, and zero spurious `dst_pulse` assertions.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_pulse_sync.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_pulse_sync.vfc
+
+[REQUIREMENT]
+UID: CDC-PRIM-002
+STATUS: Approved
+VERIFICATION: Formal (PDR) & Structural CDC
+TITLE: Registered Gray-Code Counter Synchronizer (`cdcforge_gray_sync`)
+STATEMENT: >>>
+`cdcforge_gray_sync` SHALL register the binary-to-Gray conversion in `src_clk` before crossing, guarantee Hamming distance <= 1 between consecutive `src_gray` states, support WIDTH >= 1 without zero-width replication errors, and bijectively decode `dst_gray` to `dst_bin`.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_gray_sync.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_gray_sync.vfc
+
+[REQUIREMENT]
+UID: CDC-PRIM-003
+STATUS: Approved
+VERIFICATION: Formal (PDR)
+TITLE: Multi-Cycle Path Register Crossing (`cdcforge_mcp_reg`)
+STATEMENT: >>>
+`cdcforge_mcp_reg` SHALL hold `hold_reg` strictly stable while `!src_ready` or `!src_valid`, capture `src_data` on `src_valid && src_ready`, and guarantee `dst_data == prev(hold_reg)` whenever `dst_valid` asserts or `dst_data` updates.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_mcp_reg.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_mcp_reg.vfc
+
+[REQUIREMENT]
+UID: CDC-PRIM-004
+STATUS: Approved
+VERIFICATION: Formal (PDR) & Structural CDC
+TITLE: Dual-Clock Asynchronous FIFO (`cdcforge_async_fifo`)
+STATEMENT: >>>
+`cdcforge_async_fifo` SHALL implement Cummings Style #1 Gray-coded write/read pointers, maintain exact cross-domain occupancy `(wbin - rbin) <= DEPTH`, prevent overflow and underflow, and guarantee Hamming distance <= 1 on all Gray pointer transitions.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_async_fifo.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_async_fifo.vfc
+
+[REQUIREMENT]
+UID: CDC-PRIM-005
+STATUS: Approved
+VERIFICATION: Formal (PDR)
+TITLE: Backpressured Ready/Valid Bus Mailbox (`cdcforge_bus_mailbox`)
+STATEMENT: >>>
+`cdcforge_bus_mailbox` SHALL maintain AXI-Stream ready/valid stability (`dst_valid` and `dst_data` strictly held while `!dst_ready`), hold `msg_reg` stable while in-flight, and guarantee end-to-end payload integrity `dst_valid => (dst_data == msg_reg)`.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_bus_mailbox.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_bus_mailbox.vfc
+
+[REQUIREMENT]
+UID: CDC-PRIM-006
+STATUS: Approved
+VERIFICATION: Formal (PDR) & Structural CDC
+TITLE: Zero-BRAM 2-Entry CDC Skid Buffer (`cdcforge_skid_buffer`)
+STATEMENT: >>>
+`cdcforge_skid_buffer` SHALL provide 2-entry flip-flop ping-pong buffering with 2-bit Gray pointers, maintain `(wbin - rbin) <= 2`, guarantee AXI-Stream output stability under downstream backpressure, and require zero block RAM.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_skid_buffer.sv
+- TYPE: File
+  VALUE: contracts/cdcforge_skid_buffer.vfc
+
+[/SECTION]
+
+[SECTION]
+TITLE: 4. Sipeed Tang 20K Hardware Self-Test Requirements
+
+[REQUIREMENT]
+UID: CDC-TANG-001
+STATUS: Approved
+VERIFICATION: Formal (PDR) & Hardware Review
+TITLE: 3-Clock 8-Primitive Self-Checking Loopback Without Reconvergence or Overflow
+STATEMENT: >>>
+`cdcforge_tang20k_selftest_core` SHALL exercise all 8 CDCForge primitives across 3 asynchronous/coprime clocks (27.000 MHz, 37.125 MHz, 59.400 MHz) using a 16-bit maximal-length LFSR, a 48-bit monotonic `pass_count`, a sticky `error_sticky` flag, and a credit counter `inflight_cnt <= 8` that prevents `u_hop2_fifo` overflow without CDC reconvergence.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/cdcforge_tang20k_selftest_core.sv
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/cdcforge_tang20k_selftest.vfc
+
+[REQUIREMENT]
+UID: CDC-TANG-002
+STATUS: Approved
+VERIFICATION: RTL & Board Constraint Review
+TITLE: Glitch-Free Reset & Tang Nano / Primer 20K Portability
+STATEMENT: >>>
+`tang_nano_20k_top` SHALL parameterize `PLL_DEVICE` and `BTN_RST_ACTIVE_HIGH` to support both Tang Nano 20K (active-high Pin 88) and Tang Primer 20K (active-low Pin T10), generate `arst_n_reg` from a synchronized 16-bit debounced flip-flop in `sys_clk`, and observe auxiliary `pulse_sync` / `gray_sync` / `sync_ff` outputs on LEDs to prevent dead-code elimination.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/tang_nano_20k_top.sv
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/tang_nano_20k.cst
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/tang_primer_20k.cst
+- TYPE: File
+  VALUE: boards/sipeed_tang20k/tang_20k.sdc
+
+[/SECTION]
+
+[SECTION]
+TITLE: 5. Formal Sign-Off & IEEE 1800 Compliance Requirements
+
+[REQUIREMENT]
+UID: CDC-VER-001
+STATUS: Approved
+VERIFICATION: Automated CI (`cdcforge_suite` & `cameo_formal`)
+TITLE: VeloFormal Unbounded Proofs, 4-Gate Trust Audit & 6-Way Vendor SLEC
+STATEMENT: >>>
+All CDCForge primitives SHALL pass unbounded PDR proofs with non-vacuity and reachability covers, lossless Cameo.Formal round-trip verification, structural CDC cleanliness (with negative test `cdcforge_buggy_cdc` caught), 4-gate Anti-Cheating Trust Audit (`trustworthy == true`), and bit-exact SLEC equivalence across all 6 FPGA vendor targets at STAGES=2 and STAGES=3.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_buggy_cdc.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_vendor_wrappers.sv
+
+[REQUIREMENT]
+UID: CDC-VER-002
+STATUS: Approved
+VERIFICATION: RTL Review
+TITLE: Strict IEEE 1800-2017 Synthesis & Simulation Compliance
+STATEMENT: >>>
+Production RTL modules SHALL NOT drive `always_ff` variables from bare `initial` blocks or inline variable initializers; any formal power-on initialization SHALL be guarded inside `` `ifdef FORMAL ... `endif ``.
+<<<
+RELATIONS:
+- TYPE: File
+  VALUE: rtl/cdcforge_sync_ff.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_pulse_sync.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_gray_sync.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_mcp_reg.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_async_fifo.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_bus_mailbox.sv
+- TYPE: File
+  VALUE: rtl/cdcforge_skid_buffer.sv
+
+[/SECTION]

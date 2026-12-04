@@ -151,11 +151,11 @@ module tang_nano_20k_top #(
     cdcforge_sync_ff #(.WIDTH(1), .STAGES(2), .INIT_VAL(1'b0), .VENDOR("GOWIN")) u_obs_pulse (
         .dst_clk(sys_clk), .dst_rst_n(arst_n_reg), .d_async(pulse_seen_c), .q_sync(pulse_seen_a)
     );
-    // Register reduction in clk_c before crossing into sys_clk (no comb before sync!)
+    // Register reduction in clk_c before crossing into sys_clk (no comb before sync,
+    // and no cross-domain async reset: gray_frame_c is held 0 by rst_c_n during reset).
     logic gray_nonzero_c;
-    always_ff @(posedge clk_c or negedge arst_n_reg) begin
-        if (!arst_n_reg) gray_nonzero_c <= 1'b0;
-        else             gray_nonzero_c <= (|gray_frame_c);
+    always_ff @(posedge clk_c) begin
+        gray_nonzero_c <= (|gray_frame_c);
     end
 
     cdcforge_sync_ff #(.WIDTH(1), .STAGES(2), .INIT_VAL(1'b0), .VENDOR("GOWIN")) u_obs_gray (

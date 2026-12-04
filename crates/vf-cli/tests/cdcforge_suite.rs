@@ -169,16 +169,21 @@ fn cdcforge_08_skid_buffer_proves() {
 #[test]
 fn cdcforge_structural_cdc_clean_and_catches_buggy_cdc() {
     // 1. Clean CDCForge multi-clock modules have ZERO structural CDC errors
-    for (file, top) in [
-        ("cdcforge_pulse_sync.sv", "cdcforge_pulse_sync"),
-        ("cdcforge_gray_sync.sv", "cdcforge_gray_sync"),
-        ("cdcforge_async_fifo.sv", "cdcforge_async_fifo"),
-        ("cdcforge_skid_buffer.sv", "cdcforge_skid_buffer"),
+    //    and formally pass Gray-code verification on all multi-bit pointer/counter crossings.
+    for (file, top, grays) in [
+        ("cdcforge_pulse_sync.sv", "cdcforge_pulse_sync", vec![]),
+        ("cdcforge_gray_sync.sv", "cdcforge_gray_sync", vec!["src_gray"]),
+        ("cdcforge_async_fifo.sv", "cdcforge_async_fifo", vec!["wptr", "rptr"]),
+        ("cdcforge_skid_buffer.sv", "cdcforge_skid_buffer", vec!["wptr", "rptr"]),
     ] {
         let mut copts = CompileOptions::for_files(vec![rtl("cdcforge_sync_ff.sv"), rtl(file)]);
         copts.top = Some(top.to_string());
         let raw = compile_to_ir(&copts).expect("compile");
-        let rep = run_cdc_analysis(&raw, &CdcConfig::default()).expect("cdc");
+        let cfg = CdcConfig {
+            gray_signals: grays.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let rep = run_cdc_analysis(&raw, &cfg).expect("cdc");
         let errs: Vec<_> = rep
             .findings
             .iter()
@@ -188,6 +193,15 @@ fn cdcforge_structural_cdc_clean_and_catches_buggy_cdc() {
             errs.is_empty(),
             "expected zero structural CDC errors on {top}, got {errs:?}"
         );
+        for g in &grays {
+            assert!(
+                rep.gray_results
+                    .iter()
+                    .any(|r| r.signal == *g && matches!(r.status, GrayStatus::Proved)),
+                "expected Gray-code check on {top}.{g} to be PROVED, got {:?}",
+                rep.gray_results
+            );
+        }
     }
 
     // 2. Deliberately buggy CDC reference MUST trigger both multi_bit_cdc error and Gray failure

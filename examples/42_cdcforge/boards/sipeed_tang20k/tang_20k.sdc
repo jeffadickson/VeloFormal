@@ -28,9 +28,12 @@ set_false_path -hold -from [get_clocks {clk_a clk_b clk_c}] -to [get_cells -hier
 set_max_delay 1.5 -from [get_cells -hier {*sync_s0*}] -to [get_cells -hier {*sync_s1*}]
 set_max_delay 1.5 -from [get_cells -hier {*sync_s1*}] -to [get_cells -hier {*sync_s2*}]
 
-# 3. MCP & Bus Mailbox multi-bit payload arrival bounds (< fastest clock period)
-set_max_delay 16.0 -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
-set_false_path -hold -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
+# 3. MCP, Bus Mailbox, Async FIFO RAM, and Skid Buffer multi-bit payload bounds
+set_max_delay 16.0 -from [get_cells -hier {*hold_reg* *msg_reg* *slot*}] -to [get_cells -hier {*dst_data*}]
+set_false_path -hold -from [get_cells -hier {*hold_reg* *msg_reg* *slot*}] -to [get_cells -hier {*dst_data*}]
+
+set_max_delay 16.0 -from [get_cells -hier {*u_hop2_fifo*mem*}] -to [get_cells -hier {*u_hop3_mailbox*msg_reg*}]
+set_false_path -hold -from [get_cells -hier {*u_hop2_fifo*mem*}] -to [get_cells -hier {*u_hop3_mailbox*msg_reg*}]
 
 # 4. Async reset assertion paths on the 3 domain reset bridges
 set_false_path -to [get_pins -hier {*u_rst_*/CLEAR}]
