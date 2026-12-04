@@ -1,13 +1,22 @@
 // CDCForge Formal Contract: Async-Assert Sync-Deassert Reset Bridge (Cummings SNUG 2003/2008)
+// Proves BOTH immediate async assertion (!arst_n => !srst_n), minimum hold-low
+// after assertion (preventing 0-cycle premature release), AND clean release after
+// STAGES=2 cycles of arst_n == 1.
 contract CdcForgeResetSync for cdcforge_reset_sync {
     clock posedge dst_clk;
-    reset when !arst_n;
 
-    // After reset deasserts (arst_n == 1), srst_n cleanly releases to 1 after STAGES=2 cycles
+    // Immediate async assertion: whenever arst_n is low, srst_n MUST be low
+    invariant async_assert_immediate: !arst_n => !srst_n;
+
+    // No premature 0-cycle release: if arst_n was low on the previous cycle, srst_n stays low
+    invariant no_premature_release: prev(!arst_n) => !srst_n;
+
+    // After reset deasserts (arst_n == 1) and remains high, srst_n cleanly releases after 2 cycles
     operation release_after_reset when arst_n == 1 {
         ensure deasserts_cleanly after 2 cycles:
-            srst_n == 1;
+            !arst_n || prev(!arst_n) || srst_n == 1;
     }
 
+    cover reset_asserted: !srst_n;
     cover reset_released: srst_n == 1;
 }

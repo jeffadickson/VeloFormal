@@ -46,16 +46,18 @@ module cdcforge_skid_buffer #(
     assign winc      = src_valid && src_ready;
     assign rinc      = ~rempty && (~dst_valid || dst_ready);
 
+`ifdef FORMAL
     initial begin
         wbin      = 2'b00;
         wptr      = 2'b00;
-        wfull     = 1'b0;
+        wfull     = 1'b1;
         rbin      = 2'b00;
         rptr      = 2'b00;
         rempty    = 1'b1;
         dst_valid = 1'b0;
         dst_data  = '0;
     end
+`endif
 
     // 2-slot flip-flop storage (zero BRAM)
     always_ff @(posedge src_clk) begin
@@ -73,7 +75,7 @@ module cdcforge_skid_buffer #(
         if (!src_rst_n) begin
             wbin  <= 2'b00;
             wptr  <= 2'b00;
-            wfull <= 1'b0;
+            wfull <= 1'b1; // Backpressure upstream (src_ready=0) during reset
         end else begin
             wbin  <= wbin_next;
             wptr  <= wgray_next;

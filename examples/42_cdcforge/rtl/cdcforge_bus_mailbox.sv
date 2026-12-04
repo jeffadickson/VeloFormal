@@ -36,8 +36,10 @@ module cdcforge_bus_mailbox #(
     logic              dst_ack_tog;
     logic              dst_pending;
 
-    assign src_ready = ~(src_req_tog ^ src_ack_sync);
+    // Gate src_ready with src_rst_n so AXI-Stream masters see backpressure during reset
+    assign src_ready = src_rst_n && ~(src_req_tog ^ src_ack_sync);
 
+`ifdef FORMAL
     initial begin
         src_req_tog = 1'b0;
         msg_reg     = '0;
@@ -45,14 +47,21 @@ module cdcforge_bus_mailbox #(
         dst_data    = '0;
         dst_ack_tog = 1'b0;
     end
+`endif
 
     always_ff @(posedge src_clk or negedge src_rst_n) begin
         if (!src_rst_n) begin
             src_req_tog <= 1'b0;
-            msg_reg     <= '0;
         end else if (src_valid && src_ready) begin
             src_req_tog <= ~src_req_tog;
-            msg_reg     <= src_data;
+        end
+    end
+
+    // Data-holding register intentionally has NO async reset (qualified by
+    // src_req_tog handshake), eliminating multi-bit RDC paths into dst_data.
+    always_ff @(posedge src_clk) begin
+        if (src_valid && src_ready) begin
+            msg_reg <= src_data;
         end
     end
 

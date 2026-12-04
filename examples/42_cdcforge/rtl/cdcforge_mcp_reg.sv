@@ -37,23 +37,22 @@ module cdcforge_mcp_reg #(
     logic              dst_ack_tog;
     logic              dst_load;
 
-    assign src_ready = ~(src_req_tog ^ src_ack_sync);
-
-    initial begin
-        src_req_tog = 1'b0;
-        hold_reg    = '0;
-        dst_ack_tog = 1'b0;
-        dst_valid   = 1'b0;
-        dst_data    = '0;
-    end
+    // Gate src_ready with src_rst_n so upstream masters see backpressure during reset
+    assign src_ready = src_rst_n && ~(src_req_tog ^ src_ack_sync);
 
     always_ff @(posedge src_clk or negedge src_rst_n) begin
         if (!src_rst_n) begin
             src_req_tog <= 1'b0;
-            hold_reg    <= '0;
         end else if (src_valid && src_ready) begin
             src_req_tog <= ~src_req_tog;
-            hold_reg    <= src_data;
+        end
+    end
+
+    // Data-holding register intentionally has NO async reset (qualified by
+    // src_req_tog handshake), eliminating multi-bit RDC paths into dst_data.
+    always_ff @(posedge src_clk) begin
+        if (src_valid && src_ready) begin
+            hold_reg <= src_data;
         end
     end
 

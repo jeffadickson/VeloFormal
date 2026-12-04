@@ -27,13 +27,15 @@ module cdcforge_gray_sync #(
     logic [WIDTH-1:0] bin_next;
     logic [WIDTH-1:0] gray_next;
 
-    assign bin_next  = src_bin + {{(WIDTH-1){1'b0}}, src_inc};
+    assign bin_next  = src_bin + WIDTH'(src_inc);
     assign gray_next = (bin_next >> 1) ^ bin_next;
 
+`ifdef FORMAL
     initial begin
         src_bin  = '0;
         src_gray = '0;
     end
+`endif
 
     // Cummings Rule: register Gray output in source domain before CDC crossing
     always_ff @(posedge src_clk or negedge src_rst_n) begin

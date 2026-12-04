@@ -33,12 +33,12 @@ See [`docs/FPGA_SYNCHRONIZER_DIRECTIVES.md`](docs/FPGA_SYNCHRONIZER_DIRECTIVES.m
 
 | `VENDOR` | Target FPGA Families | Embedded RTL Synthesis Attributes | Adjacent-FF Placement Strategy | Constraint Template |
 | :--- | :--- | :--- | :--- | :--- |
-| `"XILINX"` | AMD/Xilinx 7-Series, UltraScale(+), Versal | `ASYNC_REG="TRUE"`, `SHREG_EXTRACT="NO"`, `DONT_TOUCH="TRUE"` | **Native** (`ASYNC_REG` packs into same SLICE) | `constraints/xilinx_vivado.xdc` |
-| `"ACTEL"` | Microchip/Actel PolarFire, SmartFusion2, IGLOO2 | `syn_preserve=1`, `syn_keep=1`, `syn_srlstyle="registers"` | **Timing-driven** (`set_max_delay 1.5 ns` on `[0]->[1]` + optional PDC region) | `constraints/actel_microchip_libero.sdc` |
-| `"RTG4"` | Microchip/Microsemi **RTG4** (Rad-Tolerant, silicon TMR SLE) | `syn_preserve=1`, `syn_keep=1`, `syn_srlstyle="registers"` (`STAGES=3` recommended) | **Timing-driven** (`set_max_delay 1.5 ns` on `[0]->[1]` & `[1]->[2]` + PDC) | `constraints/microsemi_rtg4_libero.sdc` |
-| `"RTAX"` | Microsemi/Actel **RTAX-S/SL** (Rad-Hard antifuse, silicon R-cell TMR) | `syn_preserve=1`, `syn_keep=1`, `syn_radhardlevel="none"` | **Timing-driven** (`set_max_delay 2.0 ns` on R-cell `[0]->[1]`; no soft-TMR voter split) | `constraints/microsemi_rtax_designer.sdc` |
-| `"LATTICE"` | Lattice CrossLink-NX, Certus-NX, ECP5, MachXO3, iCE40 | `syn_preserve=1`, `syn_keep=1`, `NOMERGE="TRUE"` | **Timing-driven** (`set_max_delay 1.5 ns` + optional `UGROUP`) | `constraints/lattice_radiant.ldc` |
-| `"GOWIN"` | Gowin GW1N, GW2A, GW5A | `syn_preserve=1`, `syn_keep=1`, `syn_ramstyle="distributed_ram"` | **Timing-driven** (`set_max_delay 1.5 ns` + optional `.cst` `INS_LOC`) | `constraints/gowin_eda.sdc` |
+| `"XILINX"` | AMD/Xilinx 7-Series, UltraScale(+), Versal | `ASYNC_REG="TRUE"`, `SHREG_EXTRACT="NO"` | **Native** (`ASYNC_REG` packs into same SLICE) | `constraints/xilinx_vivado.xdc` |
+| `"ACTEL"` | Microchip/Actel PolarFire, SmartFusion2, IGLOO2 | `syn_preserve=1`, `syn_srlstyle="registers"` | **Timing-driven** (`set_max_delay 1.5 ns` on `sync_s0→sync_s1` + optional PDC region) | `constraints/actel_microchip_libero.sdc` |
+| `"RTG4"` | Microchip/Microsemi **RTG4** (Rad-Tolerant, silicon TMR SLE) | `syn_preserve=1`, `syn_srlstyle="registers"` (`STAGES=3` default) | **Timing-driven** (`set_max_delay 2.5 ns` on `s0→s1` & `s1→s2` for SET-filter + TMR SLE closure) | `constraints/microsemi_rtg4_libero.sdc` |
+| `"RTAX"` | Microsemi/Actel **RTAX-S/SL** (Rad-Hard antifuse, silicon R-cell TMR) | `syn_preserve=1`, `syn_radhardlevel="none"` (`STAGES=3` default) | **Timing-driven** (`set_max_delay 3.0 ns` on R-cell `s0→s1`/`s1→s2`; verify `DFC1*` R-cell mapping) | `constraints/microsemi_rtax_designer.sdc` |
+| `"LATTICE"` | Lattice CrossLink-NX, Certus-NX, ECP5, MachXO3, iCE40 | `syn_preserve=1`, `syn_srlstyle="registers"` | **Timing-driven** (`set_max_delay 1.5 ns` + optional `UGROUP`) | `constraints/lattice_radiant.ldc` |
+| `"GOWIN"` | Gowin GW1N, GW2A, GW5A | `syn_preserve=1`, `syn_srlstyle="registers"` | **Timing-driven** (`set_max_delay 1.5 ns` + optional `.cst` `INS_LOC`) | `constraints/gowin_eda.sdc` |
 | `"GENERIC"` | ASIC / Portable RTL | Clean behavioral SystemVerilog | Tool-specific | — |
 
 ## Hardware Self-Checking Demo: Sipeed Tang 20K (`boards/sipeed_tang20k/`)

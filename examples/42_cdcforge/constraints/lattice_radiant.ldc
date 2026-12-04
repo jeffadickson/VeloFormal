@@ -1,21 +1,27 @@
 # =============================================================================
-# CDCForge — Lattice Radiant / Diamond LDC/SDC Constraints
-# (CrossLink-NX, Certus-NX, ECP5, MachXO3, iCE40)
+# CDCForge — Lattice Radiant / Diamond LDC Timing Constraints
+#            (CrossLink-NX, Certus-NX, ECP5, MachXO3, iCE40)
 # =============================================================================
-# Scoped to CDCForge synchronizers (`VENDOR = "LATTICE"`).
-# RTL embeds `(* syn_preserve = 1, syn_keep = 1, NOMERGE = "TRUE" *)` for both
-# Lattice Synthesis Engine (LSE) and Synplify Pro for Lattice.
+# Pair inter-clock `set_max_delay` with `set_false_path -hold` (do NOT use
+# `set_clock_groups -asynchronous` across Gray/MCP crossings).
+# =============================================================================
 
-set min_period 8.0
+set min_period 5.0
 
-# Constrain synchronizer entry path to <= 1 destination cycle
-set_max_delay -from [get_clocks src_clk] \
-    -to [get_cells -hier *gen_lattice.sync_pipe*0*] $min_period
+# 1. Inter-clock CDC entry (both directions: src_clk <-> dst_clk)
+set_max_delay $min_period -from [get_clocks src_clk] -to [get_cells -hier {*sync_s0*}]
+set_false_path -hold      -from [get_clocks src_clk] -to [get_cells -hier {*sync_s0*}]
 
-# Constrain inter-stage synchronizer hop tightly to maximize metastability slack
-set_max_delay -from [get_cells -hier *gen_lattice.sync_pipe*0*] \
-    -to [get_cells -hier *gen_lattice.sync_pipe*1*] [expr {$min_period * 0.5}]
+set_max_delay $min_period -from [get_clocks dst_clk] -to [get_cells -hier {*u_ack_sync*sync_s0* *u_sync_r2w*sync_s0*}]
+set_false_path -hold      -from [get_clocks dst_clk] -to [get_cells -hier {*u_ack_sync*sync_s0* *u_sync_r2w*sync_s0*}]
 
-# MCP / Bus Mailbox held payload path
-set_max_delay -from [get_cells -hier {*hold_reg* *msg_reg*}] \
-    -to [get_cells -hier *dst_data*] $min_period
+# 2. CRITICAL: Tight inter-stage constraint forces adjacent PFU/SLICE placement
+set_max_delay 1.5 -from [get_cells -hier {*sync_s0*}] -to [get_cells -hier {*sync_s1*}]
+set_max_delay 1.5 -from [get_cells -hier {*sync_s1*}] -to [get_cells -hier {*sync_s2*}]
+
+# 3. MCP / Bus Mailbox payload path
+set_max_delay $min_period -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
+set_false_path -hold      -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
+
+# 4. Async reset assertion on cdcforge_reset_sync
+set_false_path -to [get_pins -hier {*u_rst_sync*/CD}]

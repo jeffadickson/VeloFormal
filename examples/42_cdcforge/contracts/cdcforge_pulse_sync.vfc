@@ -17,6 +17,10 @@ contract CdcForgePulseSync for cdcforge_pulse_sync {
     invariant toggle_only_on_accept:
         (prev(src_rst_n) && !stable(src_toggle)) => prev(src_pulse && !src_busy);
 
+    // Destination-side safety: rising dst_pulse can ONLY occur when dst_toggle_sync != dst_toggle_d
+    invariant no_spurious_dst_pulse:
+        (prev(dst_rst_n) && !prev(dst_pulse) && dst_pulse) => (prev(dst_toggle_sync) != prev(dst_toggle_d));
+
     cover pulse_delivered: dst_pulse == 1;
     cover source_busy_hit: src_busy == 1;
 }

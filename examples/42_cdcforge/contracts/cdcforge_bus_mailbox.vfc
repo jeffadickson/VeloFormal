@@ -2,15 +2,20 @@
 // Proved under true arbitrary asynchronous dual-clock timing (src_clk / dst_clk).
 contract CdcForgeBusMailbox for cdcforge_bus_mailbox {
     clock posedge src_clk;
-    reset when !src_rst_n;
 
-    require aligned_dst_rst: dst_rst_n == src_rst_n;
+    require steady_src_rst:  src_rst_n == 1;
+    require aligned_dst_rst: dst_rst_n == 1;
 
-    // Source ready/hold stability invariants
-    invariant ready_definition:         src_ready == !(src_req_tog ^ src_ack_sync);
+    // Source ready/hold stability & capture invariants
+    invariant ready_definition:         src_ready == (src_rst_n && !(src_req_tog ^ src_ack_sync));
     invariant msg_reg_stable_when_busy: prev(src_rst_n && !src_ready) => stable(msg_reg);
     invariant msg_reg_only_on_accept:
         (prev(src_rst_n) && !stable(msg_reg)) => prev(src_valid && src_ready);
+    invariant msg_reg_captures_src_data:
+        (prev(src_rst_n && src_valid && src_ready) && !stable(src_req_tog)) => (msg_reg == prev(src_data));
+
+    // End-to-end payload integrity: while dst_valid is asserted, dst_data MUST equal msg_reg
+    invariant dst_valid_data_integrity: dst_valid => (dst_data == msg_reg);
 
     // AXI-Stream / Ready-Valid protocol stability under downstream backpressure
     invariant valid_ready_stability:

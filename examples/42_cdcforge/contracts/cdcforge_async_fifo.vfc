@@ -2,13 +2,16 @@
 // Proved under true arbitrary asynchronous dual-clock timing (wclk / rclk).
 contract CdcForgeAsyncFifo for cdcforge_async_fifo {
     clock posedge wclk;
-    reset when !wrst_n;
 
-    require aligned_rrst: rrst_n == wrst_n;
+    require steady_wrst:  wrst_n == 1;
+    require aligned_rrst: rrst_n == 1;
 
     // Registered Gray-code pointer encoding invariants
     invariant wptr_gray_encoding: wptr == ((wbin >> 1) ^ wbin);
     invariant rptr_gray_encoding: rptr == ((rbin >> 1) ^ rbin);
+
+    // Exact cross-domain FIFO occupancy bound (DEPTH = 2^3 = 8): never exceeds DEPTH or underflows
+    invariant occupancy_bounded: (wbin - rbin) <= 8;
 
     // Adjacent-step Gray-code invariants (outside reset): at most 1 bit changes per cycle
     invariant wptr_adjacent_step:

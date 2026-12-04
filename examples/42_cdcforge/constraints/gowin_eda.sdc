@@ -1,22 +1,30 @@
 # =============================================================================
-# CDCForge — Gowin EDA SDC Constraints (GW1N, GW2A, GW5A — SUG100 / UG286)
+# CDCForge — Gowin EDA SDC Timing Constraints (GW1N, GW2A / Tang 20K, GW5A)
 # =============================================================================
-# Scoped to CDCForge synchronizers (`VENDOR = "GOWIN"`).
-# RTL embeds `(* syn_preserve = 1, syn_keep = 1 *)` for GowinSynthesis so
-# synchronizer stages are preserved and not merged into shift registers.
+# Reference: Gowin Timing Constraints User Guide (SUG940)
+#
+# IMPORTANT:
+#   - Do NOT use `set_clock_groups -asynchronous` across Gray/MCP crossings
+#     (it overrides `set_max_delay` in Gowin Timing Analyzer).
+#   - Pair every inter-clock `set_max_delay` with `set_false_path -hold`.
+# =============================================================================
 
-set min_period 10.0
+set min_period 5.0
 
-# Bound source -> first synchronizer stage path
-set_max_delay -from [get_clocks src_clk] \
-    -to [get_cells -hier *gen_gowin.sync_pipe*0*] $min_period
+# 1. Inter-clock CDC entry (both directions: src_clk <-> dst_clk)
+set_max_delay $min_period -from [get_clocks src_clk] -to [get_cells -hier {*sync_s0*}]
+set_false_path -hold      -from [get_clocks src_clk] -to [get_cells -hier {*sync_s0*}]
 
-set_max_delay -from [get_clocks dst_clk] \
-    -to [get_cells -hier *u_ack_sync*gen_gowin.sync_pipe*0*] $min_period
+set_max_delay $min_period -from [get_clocks dst_clk] -to [get_cells -hier {*u_ack_sync*sync_s0* *u_sync_r2w*sync_s0*}]
+set_false_path -hold      -from [get_clocks dst_clk] -to [get_cells -hier {*u_ack_sync*sync_s0* *u_sync_r2w*sync_s0*}]
 
-# MCP / Bus Mailbox held data transfer
-set_max_delay -from [get_cells -hier {*hold_reg* *msg_reg*}] \
-    -to [get_cells -hier *dst_data*] $min_period
+# 2. CRITICAL: Tight inter-stage constraint forces adjacent CFU placement on Gowin
+set_max_delay 1.5 -from [get_cells -hier {*sync_s0*}] -to [get_cells -hier {*sync_s1*}]
+set_max_delay 1.5 -from [get_cells -hier {*sync_s1*}] -to [get_cells -hier {*sync_s2*}]
 
-# Async reset bridge false path on asynchronous clear
-set_false_path -from [get_ports arst_n] -to [get_cells -hier *u_rst_sync*]
+# 3. MCP / Bus Mailbox payload path
+set_max_delay $min_period -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
+set_false_path -hold      -from [get_cells -hier {*hold_reg* *msg_reg*}] -to [get_cells -hier {*dst_data*}]
+
+# 4. Async reset assertion on cdcforge_reset_sync (targets internal clear pins)
+set_false_path -to [get_pins -hier {*u_rst_sync*/CLEAR}]

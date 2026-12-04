@@ -1,6 +1,6 @@
 // CDCForge Formal Contract: Sipeed Tang 20K 3-Clock-Domain Self-Test Core
-// Proves LFSR lockup-freedom, monotonic pass_count, sticky error latch,
-// and reachability across the full 8-primitive CDCForge ring!
+// Proves LFSR lockup-freedom, bounded in-flight credit counter (<= 8),
+// monotonic pass_count, sticky error latch, Gray encoding, and reachability!
 contract CdcForgeTang20kSelftest for cdcforge_tang20k_selftest_core {
     clock posedge clk_a;
     reset when !arst_n;
@@ -8,6 +8,9 @@ contract CdcForgeTang20kSelftest for cdcforge_tang20k_selftest_core {
     // 16-bit maximal-length LFSRs NEVER enter the illegal all-zero lockup state
     invariant tx_lfsr_nonzero:  tx_lfsr  != 0;
     invariant exp_lfsr_nonzero: exp_lfsr != 0;
+
+    // Credit-based flow control: in-flight words NEVER exceed FIFO depth (8)
+    invariant inflight_bounded: inflight_cnt <= 8;
 
     // Pass counter advances by at most 1 per cycle (strictly monotonic)
     invariant pass_count_monotonic:

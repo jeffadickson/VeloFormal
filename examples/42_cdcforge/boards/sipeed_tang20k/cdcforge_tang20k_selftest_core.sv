@@ -10,15 +10,16 @@
 //
 // Parallel auxiliary crossings exercised on every epoch:
 //   - cdcforge_reset_sync (×3: independent synced reset per clock domain)
-//   - cdcforge_sync_ff    (enable / run-status bit synchronizer)
-//   - cdcforge_pulse_sync (closed-loop epoch pulse clk_a -> clk_c)
+//   - cdcforge_sync_ff    (run_en input sync + clk_a -> clk_b status sync)
+//   - cdcforge_pulse_sync (closed-loop epoch pulse clk_a -> clk_c, respecting src_busy)
 //   - cdcforge_gray_sync  (monotonic frame counter clk_a -> clk_c)
 //
-// Self-Checker (in clk_a):
-//   - Launches a deterministic 16-bit LFSR stream (`tx_lfsr`) into the ring.
-//   - Compares every returning word against an independent mirror LFSR (`exp_lfsr`).
-//   - Increments 48-bit `pass_count` on every verified error-free round-trip.
-//   - Latches `error_sticky` and increments `error_count` on any mismatch.
+// Flow-Control & Overflow Safety:
+//   - An exact `inflight_cnt` in `clk_a` bounds total in-flight words across
+//     the ring to <= 8 (matching `u_hop2_fifo` DEPTH = 8), mathematically
+//     preventing FIFO overflow under ANY arbitrary clock ratio.
+//   - Zero CDC reconvergence: `u_hop2_fifo.winc` is driven directly by
+//     `mcp_dst_valid` (never gated by a separately synchronized enable).
 // =============================================================================
 module cdcforge_tang20k_selftest_core #(
     parameter int    STAGES = 2,
@@ -34,7 +35,8 @@ module cdcforge_tang20k_selftest_core #(
     output logic [15:0] error_count,
     output logic        error_sticky,
     output logic [7:0]  gray_frame_c,
-    output logic        pulse_seen_c
+    output logic        pulse_seen_c,
+    output logic        aux_en_b
 );
     // -------------------------------------------------------------------------
     // 1. Per-Domain Async-Assert / Sync-Deassert Reset Bridges
@@ -52,32 +54,46 @@ module cdcforge_tang20k_selftest_core #(
     );
 
     // -------------------------------------------------------------------------
-    // 2. Control Bit Synchronizer (`cdcforge_sync_ff`)
+    // 2. Control Bit Synchronizers (`cdcforge_sync_ff`) — No Reconvergence!
     // -------------------------------------------------------------------------
     logic run_en_a, run_en_b;
-    always_ff @(posedge clk_a or negedge rst_a_n) begin
-        if (!rst_a_n) run_en_a <= 1'b0;
-        else          run_en_a <= run_en;
-    end
+    cdcforge_sync_ff #(.WIDTH(1), .STAGES(STAGES), .INIT_VAL(1'b0), .VENDOR(VENDOR)) u_en_sync_a (
+        .dst_clk(clk_a), .dst_rst_n(rst_a_n), .d_async(run_en), .q_sync(run_en_a)
+    );
     cdcforge_sync_ff #(.WIDTH(1), .STAGES(STAGES), .INIT_VAL(1'b0), .VENDOR(VENDOR)) u_en_sync (
         .dst_clk(clk_b), .dst_rst_n(rst_b_n), .d_async(run_en_a), .q_sync(run_en_b)
     );
+    assign aux_en_b = run_en_b;
 
     // -------------------------------------------------------------------------
-    // 3. Deterministic 16-bit LFSR Pattern Generator (clk_a)
+    // 3. Deterministic 16-bit LFSR Generator & Credit Counter (clk_a)
     //    Polynomial: x^16 + x^14 + x^13 + x^11 + 1 (maximal period 65,535)
     // -------------------------------------------------------------------------
-    logic [15:0] tx_lfsr = 16'hACE1;
+    logic [15:0] tx_lfsr;
     logic [15:0] tx_lfsr_next;
+    logic [3:0]  inflight_cnt;
     logic        mcp_src_ready;
+    logic        tx_can_launch;
     logic        tx_fire;
+    logic        rx_valid;
+    logic [15:0] rx_data;
 
-    assign tx_lfsr_next = {tx_lfsr[14:0], tx_lfsr[15] ^ tx_lfsr[13] ^ tx_lfsr[12] ^ tx_lfsr[10]};
-    assign tx_fire      = run_en_a && mcp_src_ready;
+    assign tx_lfsr_next  = {tx_lfsr[14:0], tx_lfsr[15] ^ tx_lfsr[13] ^ tx_lfsr[12] ^ tx_lfsr[10]};
+    assign tx_can_launch = run_en_a && (inflight_cnt < 4'd8);
+    assign tx_fire       = tx_can_launch && mcp_src_ready;
 
     always_ff @(posedge clk_a or negedge rst_a_n) begin
-        if (!rst_a_n)     tx_lfsr <= 16'hACE1;
-        else if (tx_fire) tx_lfsr <= tx_lfsr_next;
+        if (!rst_a_n) begin
+            tx_lfsr      <= 16'hACE1;
+            inflight_cnt <= 4'd0;
+        end else begin
+            if (tx_fire) tx_lfsr <= tx_lfsr_next;
+            case ({tx_fire, rx_valid})
+                2'b10:   inflight_cnt <= inflight_cnt + 4'd1;
+                2'b01:   if (inflight_cnt > 4'd0) inflight_cnt <= inflight_cnt - 4'd1;
+                default: inflight_cnt <= inflight_cnt;
+            endcase
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -86,11 +102,12 @@ module cdcforge_tang20k_selftest_core #(
     logic pulse_busy_a;
     logic pulse_dst_c;
     cdcforge_pulse_sync #(.STAGES(STAGES), .VENDOR(VENDOR)) u_pulse (
-        .src_clk(clk_a), .src_rst_n(rst_a_n), .src_pulse(tx_fire), .src_busy(pulse_busy_a),
+        .src_clk(clk_a), .src_rst_n(rst_a_n),
+        .src_pulse(tx_fire && !pulse_busy_a), .src_busy(pulse_busy_a),
         .dst_clk(clk_c), .dst_rst_n(rst_c_n), .dst_pulse(pulse_dst_c)
     );
     always_ff @(posedge clk_c or negedge rst_c_n) begin
-        if (!rst_c_n)        pulse_seen_c <= 1'b0;
+        if (!rst_c_n)         pulse_seen_c <= 1'b0;
         else if (pulse_dst_c) pulse_seen_c <= 1'b1;
     end
 
@@ -108,13 +125,13 @@ module cdcforge_tang20k_selftest_core #(
     logic [15:0] mcp_dst_data;
     cdcforge_mcp_reg #(.DATA_W(16), .STAGES(STAGES), .VENDOR(VENDOR)) u_hop1_mcp (
         .src_clk(clk_a), .src_rst_n(rst_a_n),
-        .src_valid(run_en_a), .src_ready(mcp_src_ready), .src_data(tx_lfsr),
+        .src_valid(tx_can_launch), .src_ready(mcp_src_ready), .src_data(tx_lfsr),
         .dst_clk(clk_b), .dst_rst_n(rst_b_n),
         .dst_valid(mcp_dst_valid), .dst_data(mcp_dst_data)
     );
 
     // -------------------------------------------------------------------------
-    // 6. Hop 2 (clk_b -> clk_c): Cummings Dual-Clock Async FIFO
+    // 6. Hop 2 (clk_b -> clk_c): Cummings Dual-Clock Async FIFO (DEPTH = 8)
     // -------------------------------------------------------------------------
     logic        fifo_wfull, fifo_rempty;
     logic [15:0] fifo_rdata;
@@ -125,7 +142,7 @@ module cdcforge_tang20k_selftest_core #(
 
     cdcforge_async_fifo #(.DATA_W(16), .ADDR_W(3), .STAGES(STAGES), .VENDOR(VENDOR)) u_hop2_fifo (
         .wclk(clk_b), .wrst_n(rst_b_n),
-        .winc(mcp_dst_valid && run_en_b), .wdata(mcp_dst_data), .wfull(fifo_wfull),
+        .winc(mcp_dst_valid), .wdata(mcp_dst_data), .wfull(fifo_wfull),
         .rclk(clk_c), .rrst_n(rst_c_n),
         .rinc(fifo_rinc), .rdata(fifo_rdata), .rempty(fifo_rempty)
     );
@@ -147,9 +164,6 @@ module cdcforge_tang20k_selftest_core #(
     // -------------------------------------------------------------------------
     // 8. Hop 4 (clk_b -> clk_a): 2-Entry Ping-Pong Gray CDC Skid Buffer
     // -------------------------------------------------------------------------
-    logic        rx_valid;
-    logic [15:0] rx_data;
-
     cdcforge_skid_buffer #(.DATA_W(16), .STAGES(STAGES), .VENDOR(VENDOR)) u_hop4_skid (
         .src_clk(clk_b), .src_rst_n(rst_b_n),
         .src_valid(mbx_dst_valid), .src_ready(skid_src_ready), .src_data(mbx_dst_data),
@@ -160,16 +174,21 @@ module cdcforge_tang20k_selftest_core #(
     // -------------------------------------------------------------------------
     // 9. Self-Checking Scoreboard & Error-Free Iteration Counter (clk_a)
     // -------------------------------------------------------------------------
-    logic [15:0] exp_lfsr = 16'hACE1;
+    logic [15:0] exp_lfsr;
     logic [15:0] exp_lfsr_next;
     assign exp_lfsr_next = {exp_lfsr[14:0], exp_lfsr[15] ^ exp_lfsr[13] ^ exp_lfsr[12] ^ exp_lfsr[10]};
 
+`ifdef FORMAL
     initial begin
+        tx_lfsr      = 16'hACE1;
+        exp_lfsr     = 16'hACE1;
+        inflight_cnt = 4'd0;
         pass_count   = 48'd0;
         error_count  = 16'd0;
         error_sticky = 1'b0;
         pulse_seen_c = 1'b0;
     end
+`endif
 
     always_ff @(posedge clk_a or negedge rst_a_n) begin
         if (!rst_a_n) begin

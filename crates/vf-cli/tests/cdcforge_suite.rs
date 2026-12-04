@@ -4,7 +4,8 @@
 //!   1. Non-invasive `.vfc` contracts + vacuity + reachability covers (via `veloformal contract`)
 //!   2. Lossless Cameo.Formal (`.vfc` <-> `.cameo`) round-trip verification
 //!   3. Structural `veloformal cdc` checks (clean on CDCForge, catches bugs on `cdcforge_buggy_cdc`)
-//!   4. 4-way FPGA vendor SLEC equivalence (`GENERIC == XILINX == ACTEL == LATTICE == GOWIN`)
+//!   4. 6-way FPGA vendor SLEC equivalence (2-stage XILINX/ACTEL/LATTICE/GOWIN + 3-stage RTG4/RTAX)
+//!   5. 4-gate Anti-Cheating Trust Audit (`veloformal audit`)
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -170,6 +171,7 @@ fn cdcforge_structural_cdc_clean_and_catches_buggy_cdc() {
     // 1. Clean CDCForge multi-clock modules have ZERO structural CDC errors
     for (file, top) in [
         ("cdcforge_pulse_sync.sv", "cdcforge_pulse_sync"),
+        ("cdcforge_gray_sync.sv", "cdcforge_gray_sync"),
         ("cdcforge_async_fifo.sv", "cdcforge_async_fifo"),
         ("cdcforge_skid_buffer.sv", "cdcforge_skid_buffer"),
     ] {
@@ -219,24 +221,23 @@ fn cdcforge_structural_cdc_clean_and_catches_buggy_cdc() {
 }
 
 #[test]
-fn cdcforge_vendor_slec_equivalence_xilinx_actel_lattice_gowin() {
+fn cdcforge_vendor_slec_equivalence_all_6_fpgas_2s_and_3s() {
     let files = vec![rtl("cdcforge_sync_ff.sv"), rtl("cdcforge_vendor_wrappers.sv")];
 
-    let mut gold_opts = CompileOptions::for_files(files.clone());
-    gold_opts.top = Some("cdcforge_sync_generic".to_string());
-    let gold = compile_to_ir(&gold_opts).expect("compile generic");
+    // 2-stage commercial/industrial FPGA targets vs GENERIC (STAGES=2)
+    let mut gold2_opts = CompileOptions::for_files(files.clone());
+    gold2_opts.top = Some("cdcforge_sync_generic".to_string());
+    let gold2 = compile_to_ir(&gold2_opts).expect("compile generic 2s");
 
     for vendor_top in [
         "cdcforge_sync_xilinx",
         "cdcforge_sync_actel",
-        "cdcforge_sync_rtg4",
-        "cdcforge_sync_rtax",
         "cdcforge_sync_lattice",
         "cdcforge_sync_gowin",
     ] {
         let mut gate_opts = CompileOptions::for_files(files.clone());
         gate_opts.top = Some(vendor_top.to_string());
-        let gate = compile_to_ir(&gate_opts).expect("compile vendor");
+        let gate = compile_to_ir(&gate_opts).expect("compile vendor 2s");
 
         let cfg = SlecConfig {
             reset: Some(("dst_rst_n".to_string(), 0)),
@@ -245,11 +246,36 @@ fn cdcforge_vendor_slec_equivalence_xilinx_actel_lattice_gowin() {
             solver: "z3".to_string(),
             ..Default::default()
         };
-        let (_, outcome) = check_slec(&gold, &gate, &cfg)
+        let (_, outcome) = check_slec(&gold2, &gate, &cfg)
             .unwrap_or_else(|e| panic!("SLEC failed for {vendor_top}: {e}"));
         assert!(
             matches!(outcome, ProveOutcome::Proved { .. }),
             "expected {vendor_top} to be SLEC-equivalent to cdcforge_sync_generic, got {outcome:?}"
+        );
+    }
+
+    // 3-stage space-flight rad-tolerant/rad-hard FPGA targets vs GENERIC (STAGES=3)
+    let mut gold3_opts = CompileOptions::for_files(files.clone());
+    gold3_opts.top = Some("cdcforge_sync_generic_3s".to_string());
+    let gold3 = compile_to_ir(&gold3_opts).expect("compile generic 3s");
+
+    for vendor_top in ["cdcforge_sync_rtg4", "cdcforge_sync_rtax"] {
+        let mut gate_opts = CompileOptions::for_files(files.clone());
+        gate_opts.top = Some(vendor_top.to_string());
+        let gate = compile_to_ir(&gate_opts).expect("compile vendor 3s");
+
+        let cfg = SlecConfig {
+            reset: Some(("dst_rst_n".to_string(), 0)),
+            reset_cycles: 1,
+            depth: 10,
+            solver: "z3".to_string(),
+            ..Default::default()
+        };
+        let (_, outcome) = check_slec(&gold3, &gate, &cfg)
+            .unwrap_or_else(|e| panic!("SLEC failed for {vendor_top}: {e}"));
+        assert!(
+            matches!(outcome, ProveOutcome::Proved { .. }),
+            "expected {vendor_top} (STAGES=3) to be SLEC-equivalent to cdcforge_sync_generic_3s, got {outcome:?}"
         );
     }
 }
@@ -297,4 +323,44 @@ fn cdcforge_09_tang20k_selftest_core_proves() {
     );
     assert!(stdout.contains("PROVED"), "expected PROVED:\n{stdout}");
     assert!(!stdout.contains("UNREACHED"), "expected covers REACHED:\n{stdout}");
+    assert!(
+        !stdout.contains("VACUOUS\t") && !stdout.contains("\nVACUOUS "),
+        "expected zero vacuous properties on Tang 20K selftest core:\n{stdout}"
+    );
+}
+
+#[test]
+fn cdcforge_10_trust_audit_4gate_passes() {
+    let bin = env!("CARGO_BIN_EXE_veloformal");
+    for (files, spec_name, top) in [
+        (vec!["cdcforge_sync_ff.sv"], "cdcforge_sync_ff.vfc", "cdcforge_sync_ff"),
+        (
+            vec!["cdcforge_sync_ff.sv", "cdcforge_reset_sync.sv"],
+            "cdcforge_reset_sync.vfc",
+            "cdcforge_reset_sync",
+        ),
+    ] {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(repo_root()).arg("audit");
+        for f in files {
+            cmd.arg(rtl(f));
+        }
+        cmd.arg("--spec")
+            .arg(contract_path(spec_name))
+            .arg("--top")
+            .arg(top)
+            .arg("--format")
+            .arg("json");
+        let out = cmd.output().expect("run veloformal audit");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "4-gate audit failed on {top}:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("\"trustworthy\": true") || stdout.contains("\"trustworthy\":true"),
+            "expected trustworthy == true on {top}:\n{stdout}"
+        );
+    }
 }

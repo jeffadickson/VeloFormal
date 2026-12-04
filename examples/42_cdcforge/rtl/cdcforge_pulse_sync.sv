@@ -23,10 +23,10 @@ module cdcforge_pulse_sync #(
     input  logic dst_rst_n,
     output logic dst_pulse
 );
-    logic src_toggle = 1'b0;
+    logic src_toggle;
     logic src_ack_sync;
     logic dst_toggle_sync;
-    logic dst_toggle_d = 1'b0;
+    logic dst_toggle_d;
 
     assign src_busy = src_toggle ^ src_ack_sync;
 

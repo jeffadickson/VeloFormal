@@ -191,12 +191,37 @@ pub struct CdcReport {
 /// NOTE: Pass the raw elaborated `Module` BEFORE `clk2fflogic` and `async2sync` so every `Ff`
 /// retains its exact `ClockSpec` and `AsyncReset`.
 pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
+    let comb_map: HashMap<SignalId, ExprId> = raw
+        .comb
+        .iter()
+        .map(|c| (c.signal, c.value))
+        .collect();
+
+    // Canonicalize hierarchical clock port aliases (e.g. `u_sync.dst_clk` -> `dst_clk`)
+    let canonical_clock = |c: Option<ClockSpec>| -> Option<ClockSpec> {
+        let mut spec = c?;
+        let mut seen = HashSet::new();
+        while seen.insert(spec.signal) {
+            if let Some(&rhs) = comb_map.get(&spec.signal) {
+                if let ExprKind::Signal(next_sig) = raw.expr(rhs).kind {
+                    spec.signal = next_sig;
+                    continue;
+                }
+            }
+            break;
+        }
+        Some(spec)
+    };
+
     let mut domains_set: HashSet<ClockSpec> = HashSet::new();
     let mut ff_by_sig: HashMap<SignalId, &Ff> = HashMap::new();
+    let mut ff_clock: HashMap<SignalId, Option<ClockSpec>> = HashMap::new();
     for ff in &raw.ffs {
         ff_by_sig.insert(ff.signal, ff);
-        if let Some(c) = ff.clock {
-            domains_set.insert(c);
+        let c = canonical_clock(ff.clock);
+        ff_clock.insert(ff.signal, c);
+        if let Some(cs) = c {
+            domains_set.insert(cs);
         }
     }
 
@@ -206,21 +231,35 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
         .collect();
     clock_domains.sort();
 
-    let comb_map: HashMap<SignalId, ExprId> = raw
-        .comb
-        .iter()
-        .map(|c| (c.signal, c.value))
-        .collect();
+    // Strip the FF's own top-level async-reset Mux (if (!rst_n) q <= RESET_VAL; else q <= d;)
+    // so the async reset pin is not misclassified as combinational logic on the CDC data path.
+    let strip_reset_mux = |ff: &Ff| -> ExprId {
+        if ff.async_reset.is_some() {
+            if let ExprKind::Mux {
+                then_val, else_val, ..
+            } = raw.expr(ff.next).kind
+            {
+                if matches!(raw.expr(then_val).kind, ExprKind::Const(_)) {
+                    return else_val;
+                }
+                if matches!(raw.expr(else_val).kind, ExprKind::Const(_)) {
+                    return then_val;
+                }
+            }
+        }
+        ff.next
+    };
 
     // Precompute fanout FFs for each FF signal so we can recognize 2-FF synchronizer chains!
     let mut ff_fanin_info: HashMap<SignalId, Vec<(SignalId, bool)>> = HashMap::new();
     for ff in &raw.ffs {
-        let deps = collect_source_ffs(raw, &ff_by_sig, &comb_map, ff.next);
+        let data_expr = strip_reset_mux(ff);
+        let deps = collect_source_ffs(raw, &ff_by_sig, &comb_map, data_expr);
         ff_fanin_info.insert(ff.signal, deps);
     }
 
-    // Identify 1-bit first-stage synchronizer FFs:
-    // `sync1` has clock C_dst, width == 1, depends directly (no comb gates) on a single foreign FF `src`,
+    // Identify first-stage synchronizer FFs:
+    // `sync1` has clock C_dst, depends directly (no comb gates) on a single foreign FF `src`,
     // and ONLY feeds a second-stage FF `sync2` in the same clock domain C_dst (with no comb gates).
     let mut direct_ff_consumers: HashMap<SignalId, Vec<(SignalId, bool)>> = HashMap::new();
     for (&dst_sig, deps) in &ff_fanin_info {
@@ -236,29 +275,25 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
     let mut sync_stage2_origin: HashMap<SignalId, ClockSpec> = HashMap::new();
 
     for ff in &raw.ffs {
-        let Some(dst_clk) = ff.clock else { continue };
-        if raw.signal(ff.signal).width != 1 {
+        let Some(dst_clk) = ff_clock[&ff.signal] else {
             continue;
-        }
+        };
         let deps = &ff_fanin_info[&ff.signal];
         if deps.len() == 1 && !deps[0].1 {
             let src_sig = deps[0].0;
-            if let Some(src_ff) = ff_by_sig.get(&src_sig) {
-                if src_ff.clock != ff.clock && raw.signal(src_sig).width == 1 {
+            if ff_by_sig.contains_key(&src_sig) {
+                let src_clk = ff_clock[&src_sig];
+                if src_clk != Some(dst_clk) && raw.signal(src_sig).width == raw.signal(ff.signal).width {
                     // Check consumers of `ff.signal`: all FF consumers must be in `dst_clk` with no comb logic,
                     // and at least one such stage-2 FF must exist.
                     if let Some(consumers) = direct_ff_consumers.get(&ff.signal) {
                         let valid_stage2 = !consumers.is_empty()
                             && consumers.iter().all(|&(c_sig, c_comb)| {
-                                !c_comb
-                                    && ff_by_sig
-                                        .get(&c_sig)
-                                        .map(|cf| cf.clock == Some(dst_clk))
-                                        .unwrap_or(false)
+                                !c_comb && ff_clock.get(&c_sig).copied().flatten() == Some(dst_clk)
                             });
                         if valid_stage2 {
                             is_sync_stage1.insert(ff.signal);
-                            if let Some(sc) = src_ff.clock {
+                            if let Some(sc) = src_clk {
                                 for &(c_sig, _) in consumers {
                                     sync_stage2_origin.insert(c_sig, sc);
                                 }
@@ -276,7 +311,8 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
     // 1. CDC crossings & RDC crossings.
     for dst_ff in &raw.ffs {
         let dst_name = &raw.signal(dst_ff.signal).name;
-        let dst_dom = fmt_domain(raw, dst_ff.clock);
+        let dst_clk_c = ff_clock[&dst_ff.signal];
+        let dst_dom = fmt_domain(raw, dst_clk_c);
         let deps = &ff_fanin_info[&dst_ff.signal];
 
         // Track synchronized sources feeding this FF for reconvergence check.
@@ -290,7 +326,8 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
                 continue;
             };
             let src_name = &raw.signal(src_sig).name;
-            let src_dom = fmt_domain(raw, src_ff.clock);
+            let src_clk_c = ff_clock[&src_sig];
+            let src_dom = fmt_domain(raw, src_clk_c);
 
             // Check CDC reconvergence (multiple 2-FF synchronized signals from the same foreign clock).
             if let Some(&orig_clk) = sync_stage2_origin.get(&src_sig) {
@@ -301,9 +338,9 @@ pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
             }
 
             // CDC check: different clocks.
-            if src_ff.clock.is_some() && dst_ff.clock.is_some() && src_ff.clock != dst_ff.clock {
-                let src_clk_name = &raw.signal(src_ff.clock.unwrap().signal).name;
-                let dst_clk_name = &raw.signal(dst_ff.clock.unwrap().signal).name;
+            if src_clk_c.is_some() && dst_clk_c.is_some() && src_clk_c != dst_clk_c {
+                let src_clk_name = &raw.signal(src_clk_c.unwrap().signal).name;
+                let dst_clk_name = &raw.signal(dst_clk_c.unwrap().signal).name;
                 let sdc_waived = cfg
                     .sdc
                     .as_ref()

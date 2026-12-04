@@ -44,21 +44,23 @@ module cdcforge_async_fifo #(
     logic [ADDR_W-1:0] waddr;
     logic [ADDR_W-1:0] raddr;
 
-    // Dual-port FIFO storage (distributed RAM / LUTRAM friendly for small DEPTH)
-    (* ram_style = "distributed", syn_ramstyle = "distributed_ram" *)
+    // Dual-port FIFO storage (distributed/LUTRAM on SRAM FPGAs; registers on RTG4/RTAX)
+    (* ram_style = "distributed", syn_ramstyle = "registers" *)
     logic [DATA_W-1:0] mem [0:DEPTH-1];
 
     assign waddr = wbin[ADDR_W-1:0];
     assign raddr = rbin[ADDR_W-1:0];
 
+`ifdef FORMAL
     initial begin
         wbin   = '0;
         wptr   = '0;
-        wfull  = 1'b0;
+        wfull  = 1'b1;
         rbin   = '0;
         rptr   = '0;
         rempty = 1'b1;
     end
+`endif
 
     always_ff @(posedge wclk) begin
         if (winc && !wfull) begin
@@ -84,7 +86,7 @@ module cdcforge_async_fifo #(
         if (!wrst_n) begin
             wbin  <= '0;
             wptr  <= '0;
-            wfull <= 1'b0;
+            wfull <= 1'b1; // Backpressure upstream during reset
         end else begin
             wbin  <= wbin_next;
             wptr  <= wgray_next;
