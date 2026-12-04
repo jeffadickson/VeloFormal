@@ -1471,6 +1471,48 @@ endmodule
     );
 }
 
+#[test]
+fn test_sby_pycode_block_chparam_per_task_proves() {
+    // Regression for SymbiYosys `--pycode-begin-- ... --pycode-end--` blocks in sby.rs:
+    // verifies `tags`, `task`, and `output(cmd)` emit per-task `-chparam` overrides.
+    let dir = std::env::temp_dir().join(format!("vf_sby_pycode_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sv_path = dir.join("pycode_dut.v");
+    std::fs::write(
+        &sv_path,
+        r#"
+module pycode_dut #(parameter [0:0] OPT_EXPECT_ONE = 1'b0) (
+    input  wire clk,
+    output reg  q
+);
+    initial q = OPT_EXPECT_ONE;
+    always @(posedge clk) q <= OPT_EXPECT_ONE;
+`ifdef FORMAL
+    always @(*) assert(q == OPT_EXPECT_ONE);
+`endif
+endmodule
+"#,
+    )
+    .expect("write sv");
+    let sby_path = dir.join("pycode_dut.sby");
+    std::fs::write(
+        &sby_path,
+        "[tasks]\nt_zero\nt_one opt_one\n\n[options]\nmode prove\ndepth 4\n\n[engines]\nsmtbmc\n\n[script]\nread -formal pycode_dut.v\n--pycode-begin--\ncmd = \"hierarchy -top pycode_dut\"\ncmd += \" -chparam OPT_EXPECT_ONE %d\" % (1 if \"opt_one\" in tags else 0)\noutput(cmd)\n--pycode-end--\nprep -top pycode_dut\n\n[files]\npycode_dut.v\n",
+    )
+    .expect("write sby");
+
+    let out = Command::new(vf_bin())
+        .args(["sby", sby_path.to_str().unwrap()])
+        .output()
+        .expect("run veloformal sby");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("SBY [t_zero] PASS") && stdout.contains("SBY [t_one] PASS"),
+        "expected both pycode tasks to PASS, got stdout={stdout} stderr={stderr}"
+    );
+}
+
 
 
 

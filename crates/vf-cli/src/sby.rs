@@ -136,9 +136,14 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 inline_files.insert(fname, content);
                 continue;
             }
+            let expanded_lines = if matches!(sec_lower.as_str(), "options" | "engines" | "script" | "files") {
+                expand_pycode_blocks(lines, &task_name, &tags)?
+            } else {
+                lines.clone()
+            };
             match sec_lower.as_str() {
                 "options" => {
-                    for raw in lines {
+                    for raw in &expanded_lines {
                         let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
                             continue;
                         };
@@ -170,7 +175,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "engines" => {
-                    for raw in lines {
+                    for raw in &expanded_lines {
                         let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
                             continue;
                         };
@@ -192,7 +197,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "script" => {
-                    for raw in lines {
+                    for raw in &expanded_lines {
                         let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
                             continue;
                         };
@@ -267,7 +272,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "files" => {
-                    for raw in lines {
+                    for raw in &expanded_lines {
                         let Some(line) = match_tag_line(strip_comment(raw), &tags) else {
                             continue;
                         };
@@ -673,4 +678,73 @@ fn parse_chformal(args: &[&str]) -> Option<ScriptPass> {
         }
     }
     action.map(|a| ScriptPass::Chformal { filter, action: a })
+}
+
+/// Evaluate SymbiYosys `--pycode-begin--` ... `--pycode-end--` blocks for a given task
+/// (`task`, `tags`, and `output(line)`), splicing emitted lines back into the section.
+/// Fast-paths with zero subprocess overhead when no `--pycode-begin--` marker is present.
+fn expand_pycode_blocks(
+    lines: &[String],
+    task_name: &str,
+    tags: &HashSet<String>,
+) -> Result<Vec<String>> {
+    if !lines.iter().any(|l| l.trim() == "--pycode-begin--") {
+        return Ok(lines.to_vec());
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "--pycode-begin--" {
+            i += 1;
+            let mut code = String::new();
+            while i < lines.len() && lines[i].trim() != "--pycode-end--" {
+                code.push_str(&lines[i]);
+                code.push('\n');
+                i += 1;
+            }
+            if i < lines.len() && lines[i].trim() == "--pycode-end--" {
+                i += 1;
+            }
+            let emitted = run_sby_pycode(&code, task_name, tags)?;
+            out.extend(emitted);
+        } else {
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn run_sby_pycode(code: &str, task_name: &str, tags: &HashSet<String>) -> Result<Vec<String>> {
+    let mut sorted_tags: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+    sorted_tags.sort_unstable();
+    let tags_json = serde_json::to_string(&sorted_tags)?;
+    let task_json = serde_json::to_string(task_name)?;
+    let wrapper = format!(
+        "import json, sys\n\
+         _out = []\n\
+         def output(s): _out.append(str(s))\n\
+         tags = set(json.loads({tags_json:?}))\n\
+         task = json.loads({task_json:?})\n\
+         exec(sys.stdin.read(), {{'tags': tags, 'task': task, 'output': output}})\n\
+         sys.stdout.write('\\n'.join(_out))\n"
+    );
+    let mut child = std::process::Command::new("python3")
+        .args(["-c", &wrapper])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn python3 for .sby --pycode-begin-- block")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(code.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!(".sby --pycode-begin-- execution failed: {}", err.trim());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.lines().map(|l| l.to_string()).collect())
 }
