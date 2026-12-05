@@ -5,7 +5,9 @@
 #   - 65nm rad-tolerant Flash FPGA with built-in silicon TMR SLE flip-flops.
 #   - No native ASYNC_REG placement directive: tight inter-stage `set_max_delay`
 #     forces Libero P&R to place sync_s0, sync_s1, and sync_s2 in adjacent SLEs.
-#   - Recommended STAGES = 3 (default in `cdcforge_sync_rtg4`) for space missions.
+#   - Use STAGES = 3 for destination clocks > 125 MHz (default in
+#     `cdcforge_sync_rtg4`); STAGES = 2 is sufficient for <= 125 MHz with
+#     tight inter-stage routing.
 #   - Inter-stage budget: `2.5 ns` accounts for RTG4 SLE t_co + t_su + internal
 #     TMR voter + SET filter (~1.5-1.7 ns worst-case PVT+TID) plus ~0.8 ns local
 #     adjacent routing. (Use 2.0 ns only if SET filter is explicitly bypassed.)

@@ -10,7 +10,8 @@
 //   "ACTEL"   : Microchip/Actel PolarFire, SmartFusion2, IGLOO2
 //               (syn_preserve=1, syn_srlstyle="registers")
 //   "RTG4"    : Microchip/Microsemi RTG4 Rad-Tolerant Flash (silicon TMR SLE)
-//               (syn_preserve=1, syn_srlstyle="registers"; STAGES=3 recommended)
+//               (syn_preserve=1, syn_srlstyle="registers"; STAGES=3 for >125 MHz,
+//               STAGES=2 for <=125 MHz with tight inter-stage SDC)
 //   "RTAX"    : Microsemi/Actel RTAX-S/SL Rad-Hard Antifuse (silicon R-cell TMR)
 //               (syn_preserve=1, syn_radhardlevel="none" — verify R-cell DFC1*
 //               mapping in Designer report; prevents soft-TMR voter split on s0)

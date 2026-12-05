@@ -39,10 +39,10 @@ STATUS: Approved
 VERIFICATION: Formal (PDR + 4-Gate Audit) & SLEC
 TITLE: Minimum Multi-Stage Synchronizer Depth
 STATEMENT: >>>
-Every asynchronous signal crossing into a destination clock domain SHALL pass through at least STAGES >= 2 dedicated flip-flop stages (`cdcforge_sync_ff`), with STAGES = 3 as the default for radiation-tolerant/rad-hard space-flight targets (`RTG4`, `RTAX`).
+Every asynchronous signal crossing into a destination clock domain SHALL pass through at least STAGES >= 2 dedicated flip-flop stages (`cdcforge_sync_ff`). For Microsemi/Microchip targets (`RTG4`, `RTAX`, `ACTEL`), STAGES = 2 SHALL be used for destination clocks <= 125 MHz (with tight inter-stage routing), and STAGES = 3 SHALL be used for destination clocks > 125 MHz (`cdcforge_sync_rtg4` and `cdcforge_sync_rtax` default conservatively to STAGES = 3 and are parameterizable to 2 for <= 125 MHz domains).
 <<<
 RATIONALE: >>>
-A single flip-flop provides zero metastability settling margin. Multi-stage synchronization exponentially increases MTBF by exp((N-1) * t_res / tau).
+A single flip-flop provides zero metastability settling margin. Above 125 MHz (T_clk < 8 ns) on Microsemi/Microchip fabrics, SLE/R-cell t_co + t_su + TMR/SET-filter overhead shrinks single-hop resolution slack t_res enough that a 3rd stage is required to maintain space-grade MTBF.
 <<<
 RELATIONS:
 - TYPE: File
