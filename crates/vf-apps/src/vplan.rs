@@ -49,6 +49,12 @@ pub struct PlanRequirement {
     pub auto_fsm: bool,
     #[serde(default)]
     pub min_mutation_score: Option<f64>,
+    /// Optional Lake workspace directory for `kind = "lean"`.
+    #[serde(default)]
+    pub lake_dir: Option<PathBuf>,
+    /// Allow `bv_decide` compiler axioms (`Lean.ofReduceBool`/`Lean.trustCompiler`) when checking Lean proofs.
+    #[serde(default)]
+    pub allow_bv_decide: bool,
 }
 
 fn default_depth() -> usize {
@@ -360,6 +366,44 @@ pub fn run_vplan(plan: &VerificationPlan, base_dir: &Path) -> Result<Verificatio
                         cres.leaf_results.len(),
                         cres.top_ffs_before_blackbox,
                         cres.top_ffs_after_blackbox
+                    ),
+                });
+            }
+            "lean" => {
+                let Some(sf) = spec_file else {
+                    bail!("vplan requirement '{}' (lean) missing spec_file", req.id);
+                };
+                let contract = vf_cameo::parse_spec_file(&sf)?;
+                let theorems: Vec<String> = contract
+                    .lean_proofs
+                    .iter()
+                    .map(|b| b.theorem.clone())
+                    .collect();
+                let lake_dir = req
+                    .lake_dir
+                    .as_ref()
+                    .map(|p| resolve_rel(base_dir, p))
+                    .unwrap_or_else(|| base_dir.to_path_buf());
+                let rep = vf_lean::check_lean_theorems(
+                    &theorems,
+                    &["CDCForge".into()],
+                    &vf_lean::LeanCheckConfig {
+                        lake_dir,
+                        allow_bv_decide: req.allow_bv_decide,
+                    },
+                )?;
+                items.push(PlanItemResult {
+                    id: req.id.clone(),
+                    title: req.title.clone(),
+                    owner: req.owner.clone(),
+                    kind: req.kind.clone(),
+                    passed: rep.all_passed,
+                    trustworthy: Some(rep.all_passed),
+                    mutation_score_pct: None,
+                    detail: format!(
+                        "Lean 4 audited {} theorem(s) (bv_decide={})",
+                        rep.theorems_checked.len(),
+                        rep.allow_bv_decide
                     ),
                 });
             }

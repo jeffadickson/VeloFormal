@@ -22,5 +22,6 @@ vf-cameo = { path = "../vf-cameo" }
 vf-dsl = { path = "../vf-dsl" }
 vf-engine = { path = "../vf-engine" }
 vf-ir = { path = "../vf-ir" }
+vf-lean = { path = "../vf-lean" }
 vf-slang = { path = "../vf-slang" }
 vf-smt = { path = "../vf-smt" }

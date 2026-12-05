@@ -235,6 +235,7 @@ dependencies = [
  "vf-dsl",
  "vf-engine",
  "vf-ir",
+ "vf-lean",
  "vf-slang",
  "vf-smt",
 ]
@@ -262,6 +263,7 @@ dependencies = [
  "vf-dsl",
  "vf-engine",
  "vf-ir",
+ "vf-lean",
  "vf-slang",
  "vf-smt",
 ]
@@ -293,6 +295,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vf-lean"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "vf-cameo",
+ "vf-dsl",
+ "vf-engine",
+ "vf-ir",
+ "vf-slang",
+ "vf-smt",
+]
+
+[[package]]
 name = "vf-lsp"
 version = "0.1.0"
 dependencies = [
@@ -315,6 +332,7 @@ dependencies = [
  "vf-dsl",
  "vf-engine",
  "vf-ir",
+ "vf-lean",
  "vf-slang",
  "vf-smt",
 ]

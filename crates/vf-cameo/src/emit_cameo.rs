@@ -257,6 +257,17 @@ pub fn emit_cameo(c: &Contract) -> String {
         let _ = writeln!(out, "    @secure({})", s_args.join(", "));
     }
 
+    for lp in &c.lean_proofs {
+        let mut l_args = vec![
+            format!("label = \"{}\"", lp.label),
+            format!("theorem = \"{}\"", lp.theorem),
+        ];
+        if let Some(p) = &lp.prop_ref {
+            l_args.push(format!("prop = \"{}\"", p));
+        }
+        let _ = writeln!(out, "    @lean({})", l_args.join(", "));
+    }
+
     let _ = writeln!(out, "}}");
     out
 }

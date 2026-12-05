@@ -118,6 +118,7 @@ impl Parser {
             uses: Vec::new(),
             xfrees: Vec::new(),
             secures: Vec::new(),
+            lean_proofs: Vec::new(),
         };
 
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
@@ -167,6 +168,8 @@ impl Parser {
                 contract.xfrees.push(self.parse_xfree()?);
             } else if self.at_kw("secure") {
                 contract.secures.push(self.parse_secure()?);
+            } else if self.at_kw("lean") {
+                contract.lean_proofs.push(self.parse_lean()?);
             } else {
                 bail!(
                     "unexpected clause token {:?} at {}",
@@ -588,6 +591,40 @@ impl Parser {
             sources,
             targets,
             unless,
+            span,
+        })
+    }
+
+    fn parse_lean(&mut self) -> Result<LeanProofBinding> {
+        let span = self.expect_kw("lean")?;
+        let (label, _) = self.expect_ident()?;
+        let prop_ref = if self.at_kw("for") {
+            self.next();
+            let (p, _) = self.expect_ident()?;
+            Some(p)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Colon)?;
+        let theorem = match &self.peek().kind {
+            TokenKind::Str(_) => {
+                let tok = self.next();
+                match tok.kind {
+                    TokenKind::Str(s) => s,
+                    _ => unreachable!(),
+                }
+            }
+            TokenKind::Ident(_) => {
+                let (s, _) = self.expect_ident()?;
+                s
+            }
+            other => bail!("expected quoted Lean theorem name at {} (found {other:?})", self.peek().span),
+        };
+        self.expect(TokenKind::Semi)?;
+        Ok(LeanProofBinding {
+            label,
+            theorem,
+            prop_ref,
             span,
         })
     }

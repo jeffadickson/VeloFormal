@@ -149,6 +149,16 @@ pub fn format_contract(c: &Contract) -> String {
             out.push_str(";\n");
         }
     }
+    if !c.lean_proofs.is_empty() {
+        out.push('\n');
+        for lp in &c.lean_proofs {
+            if let Some(p) = &lp.prop_ref {
+                let _ = writeln!(out, "    lean {} for {}: \"{}\";", lp.label, p, lp.theorem);
+            } else {
+                let _ = writeln!(out, "    lean {}: \"{}\";", lp.label, lp.theorem);
+            }
+        }
+    }
 
     out.push_str("}\n");
     out

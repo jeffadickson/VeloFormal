@@ -150,4 +150,75 @@ fn DividerSpec() {
         assert_eq!(c.requires.len(), 1);
         assert_eq!(c.invariants.len(), 2);
     }
+
+    #[test]
+    fn lean_proof_binding_roundtrips_vfc_cameo_and_ast_json() {
+        let vfc = r#"
+contract PulseSafety for cdcforge_pulse_sync {
+    clock posedge dst_clk;
+    reset when !dst_rst_n;
+
+    invariant pulse_out_ok: dst_pulse == 0 || dst_pulse == 1;
+    lean pulse_cons for pulse_out_ok: "CDCForge.pulse_conservation";
+    lean no_spurious: "CDCForge.no_spurious_dst_pulse";
+}
+"#;
+        let orig = vf_dsl::parse_contract(vfc).expect("parse vfc with lean clauses");
+        assert_eq!(orig.lean_proofs.len(), 2);
+        assert_eq!(orig.lean_proofs[0].label, "pulse_cons");
+        assert_eq!(orig.lean_proofs[0].prop_ref.as_deref(), Some("pulse_out_ok"));
+        assert_eq!(orig.lean_proofs[0].theorem, "CDCForge.pulse_conservation");
+
+        let cameo_src = emit_cameo(&orig);
+        assert!(cameo_src.contains("@lean("));
+        let from_cameo = parse_cameo_native(&cameo_src).expect("reparse cameo");
+        assert_eq!(from_cameo.lean_proofs.len(), 2);
+        assert_eq!(from_cameo.lean_proofs[0].theorem, orig.lean_proofs[0].theorem);
+        assert_eq!(from_cameo.lean_proofs[0].prop_ref, orig.lean_proofs[0].prop_ref);
+        assert_eq!(from_cameo.lean_proofs[1].label, "no_spurious");
+
+        let fmt_vfc = vf_dsl::fmt::format_contract(&from_cameo);
+        let reparsed_vfc = vf_dsl::parse_contract(&fmt_vfc).expect("reparse formatted vfc");
+        assert_eq!(reparsed_vfc.lean_proofs.len(), 2);
+        assert_eq!(reparsed_vfc.lean_proofs[0].theorem, "CDCForge.pulse_conservation");
+
+        // Stacked `@invariant @lean(...)` and `cameo.ast.v1` JSON form
+        let ast_json = r#"{
+            "schema": "cameo.ast.v1",
+            "body": [
+                {
+                    "kind": "FunctionStat",
+                    "name": "PulseSpec",
+                    "attributes": [{"name": "contract", "args": [{"name": "module", "value": {"kind": "StringExpr", "value": "cdcforge_pulse_sync"}}]}],
+                    "body": {
+                        "body": [
+                            {
+                                "kind": "LocalStat",
+                                "names": [{"name": "pulse_inv"}],
+                                "values": [{"kind": "BoolExpr", "value": true}],
+                                "attributes": [
+                                    {"name": "invariant", "args": []},
+                                    {"name": "lean", "args": [{"name": "theorem", "value": {"kind": "StringExpr", "value": "CDCForge.pulse_conservation"}}]}
+                                ]
+                            },
+                            {
+                                "kind": "LocalStat",
+                                "names": [{"name": "extra_proof"}],
+                                "values": [{"kind": "BoolExpr", "value": true}],
+                                "attributes": [
+                                    {"name": "lean", "args": [{"name": "theorem", "value": {"kind": "StringExpr", "value": "CDCForge.no_spurious_dst_pulse"}}, {"name": "prop", "value": {"kind": "StringExpr", "value": "pulse_inv"}}]}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let from_json = parse_cameo_ast_json(ast_json).expect("parse cameo.ast.v1 with @lean");
+        assert_eq!(from_json.lean_proofs.len(), 2);
+        assert_eq!(from_json.lean_proofs[0].theorem, "CDCForge.pulse_conservation");
+        assert_eq!(from_json.lean_proofs[0].prop_ref.as_deref(), Some("pulse_inv"));
+        assert_eq!(from_json.lean_proofs[1].label, "extra_proof");
+        assert_eq!(from_json.lean_proofs[1].prop_ref.as_deref(), Some("pulse_inv"));
+    }
 }

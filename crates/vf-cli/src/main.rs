@@ -901,6 +901,60 @@ enum Commands {
         #[arg(long)]
         md: Option<PathBuf>,
     },
+    /// Lean 4 formal export, theorem/axiom auditing, and certificate verification (`vf-lean`)
+    Lean {
+        #[command(subcommand)]
+        action: LeanCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeanCmd {
+    /// Emit pure-kernel Lean 4 model from raw elaborated RTL (before clk2fflogic/async2sync) + optional .vfc/.cameo spec
+    Emit {
+        #[command(flatten)]
+        src: SourceArgs,
+        /// Optional .vfc / .cameo / JSON spec file
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Output .lean file path (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Override generated Lean namespace/module name
+        #[arg(long)]
+        module_name: Option<String>,
+    },
+    /// Type-check and kernel-axiom-audit bound @lean theorems via `lake env lean`
+    Check {
+        #[command(flatten)]
+        src: SourceArgs,
+        /// .vfc / .cameo / JSON spec file containing @lean theorem bindings
+        #[arg(long)]
+        spec: PathBuf,
+        /// Lean Lake workspace directory containing lakefile.toml / .lake
+        #[arg(long)]
+        lake_dir: PathBuf,
+        /// Lean module(s) to import in check harness (defaults to CDCForge)
+        #[arg(long = "import")]
+        imports: Vec<String>,
+        /// Permit Lean.ofReduceBool / Lean.trustCompiler axioms (`bv_decide`)
+        #[arg(long)]
+        allow_bv_decide: bool,
+        /// Optional output path for signed ProofCertificate JSON (`.vfcert`)
+        #[arg(long)]
+        emit_cert: Option<PathBuf>,
+    },
+    /// Emit/run a pure-Lean certificate initiation checker from a ProofCertificate JSON
+    VerifyCert {
+        /// Path to ProofCertificate JSON (`.vfcert`)
+        cert: PathBuf,
+        /// Optional Lake workspace directory
+        #[arg(long)]
+        lake_dir: Option<PathBuf>,
+        /// Optional output path for generated Lean checker script
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1272,8 +1326,18 @@ fn run() -> Result<ExitCode> {
                     eprintln!("WITNESS INVALID — inductive invariant failed independent verification!");
                     Ok(ExitCode::from(1))
                 }
+            } else if let Some(lw) = &cert.lean_witness {
+                println!(
+                    "LEAN WITNESS RECORDED — module=`{}` theorem=`{}` lean=`{}` bv_decide={} axioms=[{}]",
+                    lw.module,
+                    lw.theorem,
+                    lw.lean_version,
+                    lw.allow_bv_decide,
+                    lw.axioms.join(", ")
+                );
+                Ok(ExitCode::SUCCESS)
             } else {
-                println!("NOTE — certificate has no embedded AIGER witness (MAC-only attestation)");
+                println!("NOTE — certificate has no embedded AIGER/Lean witness (MAC-only attestation)");
                 Ok(ExitCode::SUCCESS)
             }
         }
@@ -2199,15 +2263,6 @@ fn run() -> Result<ExitCode> {
         } => {
             let spec_text = fs::read_to_string(&spec)?;
             let contract = vf_cameo::parse_spec_file(&spec)?;
-            if let Some(cp) = &verify_cert {
-                let cert = ProofCertificate::load_and_verify(cp, Some(&spec_text))?;
-                if format == "text" {
-                    println!(
-                        "CERT VERIFIED `{}` (module `{}`, engine `{}`, hash `{}`)",
-                        cert.contract_name, cert.module_name, cert.engine, cert.rtl_hash
-                    );
-                }
-            }
             let mut param_map: HashMap<String, i64> = HashMap::new();
             for p in &src.params {
                 if let Some((k, v)) = p.split_once('=') {
@@ -2217,6 +2272,19 @@ fn run() -> Result<ExitCode> {
                 }
             }
             let base = src.compile_and_prepare()?;
+            if let Some(cp) = &verify_cert {
+                let cert = ProofCertificate::load_and_verify_with_rtl_hash(
+                    cp,
+                    Some(&spec_text),
+                    Some(&base),
+                )?;
+                if format == "text" {
+                    println!(
+                        "CERT VERIFIED `{}` (module `{}`, engine `{}`, hash `{}`)",
+                        cert.contract_name, cert.module_name, cert.engine, cert.rtl_hash
+                    );
+                }
+            }
             let c_role = match role.as_str() {
                 "caller" => ContractRole::Caller,
                 _ => ContractRole::Provider,
@@ -3385,6 +3453,162 @@ fn run() -> Result<ExitCode> {
                 ExitCode::from(1)
             })
         }
+        Commands::Lean { action } => match action {
+            LeanCmd::Emit {
+                src,
+                spec,
+                out,
+                module_name,
+            } => {
+                // Lower RAW elaborated IR BEFORE clk2fflogic / async2sync (Review Fix C4).
+                let raw = src.compile_raw()?;
+                let contract = match &spec {
+                    Some(sp) => Some(vf_cameo::parse_spec_file(sp)?),
+                    None => None,
+                };
+                let emitted = vf_lean::emit_raw_module_to_lean(
+                    &raw,
+                    contract.as_ref(),
+                    &vf_lean::LeanEmitOptions {
+                        module_name,
+                        include_properties: true,
+                    },
+                )?;
+                if let Some(p) = &out {
+                    if let Some(parent) = p.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(p, &emitted.lean_source)?;
+                    println!(
+                        "EMITTED `{}` -> {} (rtl_hash={}, {} state, {} input fields, {} @lean bindings)",
+                        emitted.lean_module_name,
+                        p.display(),
+                        emitted.rtl_hash,
+                        emitted.state_fields.len(),
+                        emitted.input_fields.len(),
+                        emitted.bound_theorems.len()
+                    );
+                } else {
+                    print!("{}", emitted.lean_source);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LeanCmd::Check {
+                src,
+                spec,
+                lake_dir,
+                imports,
+                allow_bv_decide,
+                emit_cert,
+            } => {
+                let raw = src.compile_raw()?;
+                let spec_text = fs::read_to_string(&spec)?;
+                let contract = vf_cameo::parse_spec_str(&spec_text, Some(&spec.to_string_lossy()))?;
+                let theorems: Vec<String> = contract
+                    .lean_proofs
+                    .iter()
+                    .map(|b| b.theorem.clone())
+                    .collect();
+                let imps = if imports.is_empty() {
+                    vec!["CDCForge".to_string()]
+                } else {
+                    imports
+                };
+                let report = vf_lean::check_lean_theorems(
+                    &theorems,
+                    &imps,
+                    &vf_lean::LeanCheckConfig {
+                        lake_dir,
+                        allow_bv_decide,
+                    },
+                )?;
+                for t in &report.theorems_checked {
+                    let st = if t.valid { "PASS" } else { "FAIL" };
+                    println!(
+                        "{st:<5} `{}` axioms=[{}]{}",
+                        t.theorem,
+                        t.axioms.join(", "),
+                        t.reason
+                            .as_ref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
+                    );
+                }
+                if report.all_passed {
+                    if let Some(cp) = &emit_cert {
+                        let summary = theorems.join(", ");
+                        let cert = vf_lean::build_lean_certificate(
+                            &contract.name,
+                            &raw,
+                            &spec_text,
+                            &imps.join(", "),
+                            &summary,
+                            &report,
+                            Some(spec_text.as_bytes()),
+                        )?;
+                        cert.save(cp)?;
+                        println!("PROOF CERTIFICATE written to {}", cp.display());
+                    }
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::from(1))
+                }
+            }
+            LeanCmd::VerifyCert {
+                cert: cert_path,
+                lake_dir,
+                out,
+            } => {
+                let cert = ProofCertificate::load_and_verify(&cert_path, None)?;
+                if cert.aiger_hex.is_some() && cert.invariant_clauses.is_some() {
+                    let src = vf_lean::emit_aiger_cert_checker_lean(&cert)?;
+                    if let Some(p) = &out {
+                        fs::write(p, &src)?;
+                        println!("Lean certificate checker written to {}", p.display());
+                    }
+                    let ok = vf_lean::verify_cert_in_lean(&cert, lake_dir.as_deref())?;
+                    println!("LEAN CERT INIT CHECK: {}", if ok { "PASS" } else { "FAIL" });
+                    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+                } else if let Some(lw) = &cert.lean_witness {
+                    let ld = lake_dir.ok_or_else(|| {
+                        anyhow::anyhow!("--lake-dir is required to re-check a LeanWitness certificate")
+                    })?;
+                    let theorems: Vec<String> = lw
+                        .theorem
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let imports: Vec<String> = lw
+                        .module
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let rep = vf_lean::check_lean_theorems(
+                        &theorems,
+                        &imports,
+                        &vf_lean::LeanCheckConfig {
+                            lake_dir: ld,
+                            allow_bv_decide: lw.allow_bv_decide,
+                        },
+                    )?;
+                    println!(
+                        "LEAN WITNESS RE-CHECK: {} ({} theorem(s))",
+                        if rep.all_passed { "PASS" } else { "FAIL" },
+                        rep.theorems_checked.len()
+                    );
+                    Ok(if rep.all_passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    })
+                } else {
+                    println!("NOTE — certificate has neither AIGER witness nor LeanWitness");
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        },
     }
 }
 

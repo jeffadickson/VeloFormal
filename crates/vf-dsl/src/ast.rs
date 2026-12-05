@@ -22,6 +22,15 @@ pub struct Contract {
     pub uses: Vec<UseClause>,
     pub xfrees: Vec<XFreeClause>,
     pub secures: Vec<SecureClause>,
+    pub lean_proofs: Vec<LeanProofBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanProofBinding {
+    pub label: String,
+    pub theorem: String,
+    pub prop_ref: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

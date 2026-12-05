@@ -15,6 +15,7 @@ impl std::fmt::Display for Span {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Ident(String),
+    Str(String),
     Int(u64),
     SizedLit {
         width: u32,
@@ -122,6 +123,40 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
 
         let span = Span { line, col };
+
+        // Double-quoted string literal `"..."`
+        if b == b'"' {
+            advance(&mut i, &mut line, &mut col);
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = advance(&mut i, &mut line, &mut col);
+                if c == b'"' {
+                    closed = true;
+                    break;
+                }
+                if c == b'\\' && i < bytes.len() {
+                    let esc = advance(&mut i, &mut line, &mut col);
+                    match esc {
+                        b'n' => s.push('\n'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        other => s.push(other as char),
+                    }
+                } else {
+                    s.push(c as char);
+                }
+            }
+            if !closed {
+                bail!("unterminated string literal starting at {span}");
+            }
+            out.push(Token {
+                kind: TokenKind::Str(s),
+                span,
+            });
+            continue;
+        }
 
         // Identifiers (supporting dotted hierarchical paths like `u_sub.cnt`, NOT `1..8`)
         if b.is_ascii_alphabetic() || b == b'_' {

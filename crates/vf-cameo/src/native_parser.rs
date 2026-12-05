@@ -2,8 +2,8 @@ use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
 use vf_dsl::ast::{
     BinOp, ClockDecl, Contract, EdgeKind, EnsureClause, EnsureTiming, Expr, ExprKind, GhostDecl,
-    LabeledExpr, Operation, ParamDecl, ResetDecl, SecureClause, SymbolicDecl, SymbolicKind, UnOp,
-    UpdateBlock, UpdateStmt, UseClause, XFreeClause,
+    LabeledExpr, LeanProofBinding, Operation, ParamDecl, ResetDecl, SecureClause, SymbolicDecl,
+    SymbolicKind, UnOp, UpdateBlock, UpdateStmt, UseClause, XFreeClause,
 };
 use vf_dsl::lexer::Span;
 
@@ -592,6 +592,7 @@ impl Parser {
                     uses: Vec::new(),
                     xfrees: Vec::new(),
                     secures: Vec::new(),
+                    lean_proofs: Vec::new(),
                 };
 
                 self.expect(&Tok::LBrace)?;
@@ -634,7 +635,8 @@ impl Parser {
                 );
             }
 
-            let primary = &attrs[0];
+            let primary_idx = attrs.iter().position(|a| a.name != "lean").unwrap_or(0);
+            let primary = &attrs[primary_idx];
             match primary.name.as_str() {
                 "param" => {
                     let _ = self.eat_kw("let") || self.eat_kw("const");
@@ -745,7 +747,7 @@ impl Parser {
                     self.expect(&Tok::Eq)?;
                     let expr = self.parse_expr()?;
                     let le = LabeledExpr {
-                        label,
+                        label: label.clone(),
                         expr,
                         span: lspan,
                     };
@@ -757,6 +759,27 @@ impl Parser {
                         "eventually" => c.eventuallys.push(le),
                         "cover" => c.covers.push(le),
                         _ => unreachable!(),
+                    }
+                    for a in attrs.iter().filter(|a| a.name == "lean") {
+                        let thm = a
+                            .named
+                            .get("theorem")
+                            .or_else(|| a.positional.first())
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("@lean requires `theorem = \"...\"` at {}", a.span))?
+                            .to_string();
+                        let bind_label = a
+                            .named
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("{label}_lean"));
+                        c.lean_proofs.push(LeanProofBinding {
+                            label: bind_label,
+                            theorem: thm,
+                            prop_ref: Some(label.clone()),
+                            span: a.span,
+                        });
                     }
                 }
                 "operation" => {
@@ -936,7 +959,90 @@ impl Parser {
                         span: primary.span,
                     });
                 }
+                "lean" => {
+                    for (idx, a) in attrs.iter().enumerate() {
+                        if a.name != "lean" {
+                            continue;
+                        }
+                        let mut thm = a
+                            .named
+                            .get("theorem")
+                            .or_else(|| a.positional.first())
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let mut lbl = a
+                            .named
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let prop_ref = a
+                            .named
+                            .get("prop")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        if idx + 1 == attrs.len() && (self.eat_kw("let") || self.eat_kw("var")) {
+                            let (l, _) = self.expect_ident()?;
+                            if lbl.is_none() {
+                                lbl = Some(l);
+                            }
+                            if self.eat(&Tok::Eq) {
+                                match &self.peek().kind {
+                                    Tok::Str(s) if thm.is_none() => {
+                                        thm = Some(s.clone());
+                                        self.advance();
+                                    }
+                                    _ => {
+                                        let _ = self.parse_expr()?;
+                                    }
+                                }
+                            }
+                        }
+                        let theorem = thm.ok_or_else(|| {
+                            anyhow!("@lean requires `theorem = \"<Module.thm>\"` at {}", a.span)
+                        })?;
+                        let label = lbl.unwrap_or_else(|| {
+                            theorem
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or("lean_proof")
+                                .to_string()
+                        });
+                        c.lean_proofs.push(LeanProofBinding {
+                            label,
+                            theorem,
+                            prop_ref,
+                            span: a.span,
+                        });
+                    }
+                }
                 other => bail!("unknown Cameo.Formal attribute `@{other}` at {}", primary.span),
+            }
+            if !matches!(
+                primary.name.as_str(),
+                "require" | "lemma" | "invariant" | "fair" | "eventually" | "cover" | "lean"
+            ) {
+                for a in attrs.iter().filter(|a| a.name == "lean") {
+                    let thm = a
+                        .named
+                        .get("theorem")
+                        .or_else(|| a.positional.first())
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("@lean requires `theorem = \"<Module.thm>\"` at {}", a.span))?
+                        .to_string();
+                    let label = a
+                        .named
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| thm.rsplit('.').next().unwrap_or("lean_proof").to_string());
+                    let prop_ref = a.named.get("prop").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    c.lean_proofs.push(LeanProofBinding {
+                        label,
+                        theorem: thm,
+                        prop_ref,
+                        span: a.span,
+                    });
+                }
             }
             self.skip_semis();
         }

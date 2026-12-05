@@ -17,6 +17,8 @@ pub enum SatOutcome {
     Sat(Vec<bool>),
     /// UNSAT with the subset of assumption literals responsible for the conflict.
     Unsat(Vec<SatLit>),
+    /// Solver hit conflict/resource limit before proving SAT or UNSAT.
+    Unknown,
 }
 
 /// Compact pure-Rust CDCL SAT solver supporting incremental clause addition and assumptions.
@@ -309,6 +311,14 @@ impl CdclSolver {
     }
 
     pub fn solve(&mut self, assumptions: &[SatLit]) -> SatOutcome {
+        self.solve_with_budget(assumptions, 200_000)
+    }
+
+    pub fn solve_with_budget(
+        &mut self,
+        assumptions: &[SatLit],
+        max_conflicts: usize,
+    ) -> SatOutcome {
         self.backtrack(0);
         if self.unsat_at_root {
             return SatOutcome::Unsat(Vec::new());
@@ -345,10 +355,10 @@ impl CdclSolver {
                     self.watches[w1].push(cid);
                     self.enqueue(asserting, Some(cid));
                 }
-                if conflict_budget > 200_000 {
-                    // Safety cap against pathological instances
+                if conflict_budget > max_conflicts {
+                    // Soundness guard: budget exhaustion must report Unknown, never Unsat.
                     self.backtrack(0);
-                    return SatOutcome::Unsat(assumptions.to_vec());
+                    return SatOutcome::Unknown;
                 }
             } else {
                 // Apply remaining assumptions first.
@@ -552,16 +562,20 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
     {
         let mut a0 = init_assumps.clone();
         a0.push(bad_cur);
-        if matches!(solver.solve(&a0), SatOutcome::Sat(_)) {
-            return NativePdrOutcome::Fail { depth: 0 };
+        match solver.solve(&a0) {
+            SatOutcome::Sat(_) => return NativePdrOutcome::Fail { depth: 0 },
+            SatOutcome::Unknown => return NativePdrOutcome::Unknown,
+            SatOutcome::Unsat(_) => {}
         }
     }
     // 1-step init check (cycle 1): all latches = 0 AND T AND bad_next.
     {
         let mut a1 = init_assumps.clone();
         a1.push(bad_next);
-        if matches!(solver.solve(&a1), SatOutcome::Sat(_)) {
-            return NativePdrOutcome::Fail { depth: 1 };
+        match solver.solve(&a1) {
+            SatOutcome::Sat(_) => return NativePdrOutcome::Fail { depth: 1 },
+            SatOutcome::Unknown => return NativePdrOutcome::Unknown,
+            SatOutcome::Unsat(_) => {}
         }
     }
 
@@ -609,6 +623,7 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
             assumps.push(bad_next);
             match solver.solve(&assumps) {
                 SatOutcome::Unsat(_) => break, // No more CTIs at frame k!
+                SatOutcome::Unknown => return NativePdrOutcome::Unknown,
                 SatOutcome::Sat(model) => {
                     // Extract predecessor state cube over latches from `model`.
                     let cube: Vec<SatLit> = (0..num_l)
@@ -635,8 +650,10 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
                         for &l in &cur_cube {
                             chk.push(l2s(l, 0));
                         }
-                        if matches!(solver.solve(&chk), SatOutcome::Unsat(_)) {
-                            continue;
+                        match solver.solve(&chk) {
+                            SatOutcome::Unsat(_) => continue,
+                            SatOutcome::Unknown => return NativePdrOutcome::Unknown,
+                            SatOutcome::Sat(_) => {}
                         }
 
                         // Query `F_{lvl-1} & T & cur_cube'` (with `!cur_cube` as extra clause? Standard IC3
@@ -653,6 +670,7 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
                         }
 
                         match solver.solve(&rel_assumps) {
+                            SatOutcome::Unknown => return NativePdrOutcome::Unknown,
                             SatOutcome::Sat(pred_model) => {
                                 let pred_cube: Vec<SatLit> = (0..num_l)
                                     .map(|j| {
@@ -709,8 +727,10 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
                 for &l in cl {
                     prop_assumps.push(-l2s(l, stride));
                 }
-                if matches!(solver.solve(&prop_assumps), SatOutcome::Unsat(_)) {
-                    to_move.push(ci);
+                match solver.solve(&prop_assumps) {
+                    SatOutcome::Unsat(_) => to_move.push(ci),
+                    SatOutcome::Sat(_) => {}
+                    SatOutcome::Unknown => return NativePdrOutcome::Unknown,
                 }
             }
             // Move propagated clauses from frame `i` to `i + 1`.
@@ -810,7 +830,7 @@ pub fn verify_aiger_inductive_invariant(
     // 1b. Initiation of safety: `I & Bad(0)` must be UNSAT.
     let mut init_bad: Vec<SatLit> = (0..num_l).map(|j| -((first_l + j) as SatLit)).collect();
     init_bad.push(bad_cur);
-    if matches!(solver.solve(&init_bad), SatOutcome::Sat(_)) {
+    if !matches!(solver.solve(&init_bad), SatOutcome::Unsat(_)) {
         return Ok(false);
     }
 
@@ -821,14 +841,14 @@ pub fn verify_aiger_inductive_invariant(
     }
 
     // 2. Consecution of safety: `Inv(0) & T & Bad(1)` must be UNSAT.
-    if matches!(solver.solve(&[bad_next]), SatOutcome::Sat(_)) {
+    if !matches!(solver.solve(&[bad_next]), SatOutcome::Unsat(_)) {
         return Ok(false);
     }
 
     // 3. Consecution of clauses: for every `cl` in `Inv_c`, `Inv(0) & T & !cl(1)` must be UNSAT.
     for cl in invariant_clauses {
         let neg_next: Vec<SatLit> = cl.iter().map(|&l| -l2s(l, stride)).collect();
-        if matches!(solver.solve(&neg_next), SatOutcome::Sat(_)) {
+        if !matches!(solver.solve(&neg_next), SatOutcome::Unsat(_)) {
             return Ok(false);
         }
     }
@@ -884,5 +904,25 @@ mod tests {
             }
             other => panic!("expected NativePdrOutcome::Proved, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cdcl_budget_exhaustion_returns_unknown_not_unsat() {
+        // 3-var XOR-like CNF where first conflict occurs at decision level >= 1 (> assumptions.len() = 0),
+        // so max_conflicts = 0 triggers budget exhaustion -> SatOutcome::Unknown (never Unsat).
+        let mut solver = CdclSolver::new(3);
+        solver.add_clause(vec![1, 2, 3]);
+        solver.add_clause(vec![1, 2, -3]);
+        solver.add_clause(vec![1, -2, 3]);
+        solver.add_clause(vec![1, -2, -3]);
+        solver.add_clause(vec![-1, 2, 3]);
+        solver.add_clause(vec![-1, 2, -3]);
+        solver.add_clause(vec![-1, -2, 3]);
+        solver.add_clause(vec![-1, -2, -3]);
+        let outcome = solver.solve_with_budget(&[], 0);
+        assert!(
+            matches!(outcome, SatOutcome::Unknown),
+            "budget exhaustion must return SatOutcome::Unknown, got {outcome:?}"
+        );
     }
 }

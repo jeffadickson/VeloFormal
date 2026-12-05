@@ -505,6 +505,35 @@ fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["vfc", "sva"], "description": "Output format (default: vfc)" }
                 }
             }
+        },
+        {
+            "name": "lean_emit",
+            "description": "Lower raw elaborated SystemVerilog RTL (before clk2fflogic/async2sync) and an optional .vfc/.cameo contract to pure-kernel Lean 4 State/Inputs/next/initPred definitions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "top": { "type": "string" },
+                    "params": { "type": "array", "items": { "type": "string" } },
+                    "contract_file": { "type": "string" },
+                    "module_name": { "type": "string" }
+                },
+                "required": ["files"]
+            }
+        },
+        {
+            "name": "lean_check",
+            "description": "Type-check and kernel-axiom-audit bound @lean theorems in a Lake workspace (rejecting sorryAx and compiler axioms unless allow_bv_decide=true), optionally emitting a signed ProofCertificate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "theorems": { "type": "array", "items": { "type": "string" } },
+                    "imports": { "type": "array", "items": { "type": "string" } },
+                    "lake_dir": { "type": "string" },
+                    "allow_bv_decide": { "type": "boolean" }
+                },
+                "required": ["theorems", "lake_dir"]
+            }
         }
     ])
 }
@@ -1081,6 +1110,62 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                     .collect();
                 Ok(json!({ "vips": list }))
             }
+        }
+        "lean_emit" => {
+            let opts = compile_opts_from_args(args, "files")?;
+            let raw = compile_to_ir(&opts)?;
+            let contract = if let Some(cf) = args.get("contract_file").and_then(|v| v.as_str()) {
+                Some(vf_cameo::parse_spec_file(&PathBuf::from(cf))?)
+            } else {
+                None
+            };
+            let mod_name = args
+                .get("module_name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let emitted = vf_lean::emit_raw_module_to_lean(
+                &raw,
+                contract.as_ref(),
+                &vf_lean::LeanEmitOptions {
+                    module_name: mod_name,
+                    include_properties: true,
+                },
+            )?;
+            Ok(json!({
+                "lean_module_name": emitted.lean_module_name,
+                "rtl_hash": emitted.rtl_hash,
+                "state_fields": emitted.state_fields,
+                "input_fields": emitted.input_fields,
+                "bound_theorems": emitted.bound_theorems,
+                "lean_source": emitted.lean_source
+            }))
+        }
+        "lean_check" => {
+            let theorems = str_array(args, "theorems");
+            let imports = {
+                let mut imps = str_array(args, "imports");
+                if imps.is_empty() {
+                    imps.push("CDCForge".into());
+                }
+                imps
+            };
+            let lake_dir = args
+                .get("lake_dir")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("lean_check requires `lake_dir`"))?;
+            let allow_bv_decide = args
+                .get("allow_bv_decide")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rep = vf_lean::check_lean_theorems(
+                &theorems,
+                &imports,
+                &vf_lean::LeanCheckConfig {
+                    lake_dir: PathBuf::from(lake_dir),
+                    allow_bv_decide,
+                },
+            )?;
+            Ok(serde_json::to_value(rep)?)
         }
         other => bail!("unknown MCP tool '{other}'"),
     }

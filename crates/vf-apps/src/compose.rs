@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use vf_dsl::{lower_contract_to_ir, lower_contract_to_ir_for_instance, ContractRole};
+use vf_engine::cert::ProofCertificate;
 use vf_engine::kind::ProveOutcome;
 use vf_engine::portfolio::{run_portfolio, PortfolioConfig};
 use vf_ir::passes::{
@@ -28,6 +29,9 @@ pub struct SubmoduleSpec {
     /// Optional `-G` contract parameters.
     #[serde(default)]
     pub params: HashMap<String, i64>,
+    /// Optional pre-verified proof certificate (e.g., Lean 4 or AIGER witness) checked against RTL & spec hashes.
+    #[serde(default)]
+    pub cert_file: Option<PathBuf>,
 }
 
 /// Complete specification for automated hierarchical assume-guarantee composition (`veloformal compose`).
@@ -119,6 +123,7 @@ pub fn parse_sub_arg(raw: &str) -> Result<SubmoduleSpec> {
                 .collect(),
             spec_file: PathBuf::from(spec.trim()),
             params: HashMap::new(),
+            cert_file: None,
         }),
         [rtl, mod_name, spec] => Ok(SubmoduleSpec {
             instance: inst.trim().to_string(),
@@ -129,6 +134,7 @@ pub fn parse_sub_arg(raw: &str) -> Result<SubmoduleSpec> {
                 .collect(),
             spec_file: PathBuf::from(spec.trim()),
             params: HashMap::new(),
+            cert_file: None,
         }),
         _ => bail!("invalid --sub '{raw}': expected `instance=rtl.sv:spec.vfc` or `instance=rtl.sv:top_mod:spec.vfc`"),
     }
@@ -179,7 +185,25 @@ pub fn run_compose(cfg: &ComposeConfig) -> Result<ComposeResult> {
             .module_name
             .clone()
             .or_else(|| Some(contract.target_module.clone()));
-        let base = prepare_ir(compile_to_ir(&opts)?);
+        let raw_base = compile_to_ir(&opts)?;
+        if let Some(cp) = &sub.cert_file {
+            let cert = ProofCertificate::load_and_verify_with_rtl_hash(
+                cp,
+                Some(&spec_text),
+                Some(&raw_base),
+            )?;
+            let winner = format!("cert:{}", cert.engine);
+            leaf_results.push(LeafProofResult {
+                instance: sub.instance.clone(),
+                contract_name: contract.name.clone(),
+                original_ffs: raw_base.ffs.len(),
+                outcome: ProveOutcome::Proved { k: 0 },
+                winner,
+            });
+            parsed_sub_contracts.push((sub, contract));
+            continue;
+        }
+        let base = prepare_ir(raw_base);
         let original_ffs = base.ffs.len();
         let lowered = lower_contract_to_ir(&base, &contract, ContractRole::Provider, &sub.params)?;
         let pr = run_portfolio(&lowered.module, &pcfg)?;

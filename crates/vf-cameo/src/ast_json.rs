@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use vf_dsl::ast::{
     BinOp, ClockDecl, Contract, EdgeKind, EnsureClause, EnsureTiming, Expr, ExprKind, GhostDecl,
-    LabeledExpr, Operation, ParamDecl, ResetDecl, SecureClause, SymbolicDecl, SymbolicKind, UnOp,
-    UpdateBlock, UpdateStmt, UseClause, XFreeClause,
+    LabeledExpr, LeanProofBinding, Operation, ParamDecl, ResetDecl, SecureClause, SymbolicDecl,
+    SymbolicKind, UnOp, UpdateBlock, UpdateStmt, UseClause, XFreeClause,
 };
 use vf_dsl::lexer::Span;
 
@@ -331,6 +331,7 @@ pub fn parse_cameo_ast_json(json_str: &str) -> Result<Contract> {
                     uses: Vec::new(),
                     xfrees: Vec::new(),
                     secures: Vec::new(),
+                    lean_proofs: Vec::new(),
                 };
 
                 let fn_stmts = st
@@ -357,7 +358,10 @@ pub fn parse_cameo_ast_json(json_str: &str) -> Result<Contract> {
                         }
                         continue;
                     }
-                    let primary = &iattrs[0];
+                    let primary = iattrs
+                        .iter()
+                        .find(|a| a.get("name").and_then(|n| n.as_str()) != Some("lean"))
+                        .unwrap_or(&iattrs[0]);
                     let aname = primary.get("name").and_then(|n| n.as_str()).unwrap_or("");
                     let ispan = span_of(inner);
 
@@ -454,7 +458,7 @@ pub fn parse_cameo_ast_json(json_str: &str) -> Result<Contract> {
                                 .ok_or_else(|| anyhow!("@{aname} requires an initializer expression"))?;
                             let expr = lower_json_expr(val, &helpers)?;
                             let le = LabeledExpr {
-                                label,
+                                label: label.clone(),
                                 expr,
                                 span: ispan,
                             };
@@ -465,6 +469,22 @@ pub fn parse_cameo_ast_json(json_str: &str) -> Result<Contract> {
                                 "eventually" => c.eventuallys.push(le),
                                 "cover" => c.covers.push(le),
                                 _ => unreachable!(),
+                            }
+                            for a in &iattrs {
+                                if a.get("name").and_then(|n| n.as_str()) == Some("lean") {
+                                    let thm = attr_str(a, "theorem", Some(0))
+                                        .ok_or_else(|| anyhow!("@lean requires `theorem = \"...\"`"))?
+                                        .to_string();
+                                    let bl = attr_str(a, "label", None)
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| format!("{label}_lean"));
+                                    c.lean_proofs.push(LeanProofBinding {
+                                        label: bl,
+                                        theorem: thm,
+                                        prop_ref: Some(label.clone()),
+                                        span: ispan,
+                                    });
+                                }
                             }
                         }
                         "operation" => {
@@ -633,6 +653,31 @@ pub fn parse_cameo_ast_json(json_str: &str) -> Result<Contract> {
                                     .filter(|s| !s.is_empty())
                                     .collect(),
                                 unless,
+                                span: ispan,
+                            });
+                        }
+                        "lean" => {
+                            let thm = attr_str(primary, "theorem", Some(0))
+                                .ok_or_else(|| anyhow!("@lean requires `theorem = \"...\"`"))?
+                                .to_string();
+                            let lbl = attr_str(primary, "label", None)
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    inner
+                                        .get("names")
+                                        .and_then(|n| n.as_array())
+                                        .and_then(|a| a.first())
+                                        .and_then(|x| x.get("name").and_then(|s| s.as_str()).or_else(|| x.as_str()))
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| {
+                                    thm.rsplit('.').next().unwrap_or("lean_proof").to_string()
+                                });
+                            let prop_ref = attr_str(primary, "prop", None).map(|s| s.to_string());
+                            c.lean_proofs.push(LeanProofBinding {
+                                label: lbl,
+                                theorem: thm,
+                                prop_ref,
                                 span: ispan,
                             });
                         }
