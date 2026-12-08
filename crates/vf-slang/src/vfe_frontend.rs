@@ -390,6 +390,8 @@ fn lower_uhdm_database(db: &UhdmDatabase, opts: &CompileOptions) -> Result<Elabo
         struct_fields: HashMap::new(),
         local_scope_vars: Vec::new(),
         local_array_meta: Vec::new(),
+        top_name: top_name.clone(),
+        skipped_vars: HashSet::new(),
     };
 
     // Pass 1a: collect functions from all elaborated packages and compilation-unit ($unit) scope
@@ -547,6 +549,10 @@ struct UhdmToAst<'a> {
     struct_fields: HashMap<String, HashMap<String, (u32, u32)>>,
     local_scope_vars: Vec<String>,
     local_array_meta: Vec<(String, MemMeta)>,
+    /// Name of the elaborated top module (used to resolve `$root.<top>.<path>` hierarchical references).
+    top_name: String,
+    /// Non-synthesizable variables (virtual interfaces, classes, chandles) that are skipped during lowering.
+    skipped_vars: HashSet<String>,
 }
 
 impl<'a> UhdmToAst<'a> {
@@ -1011,6 +1017,46 @@ impl<'a> UhdmToAst<'a> {
         }
     }
 
+    fn is_non_synthesizable_var(&self, vid: UhdmNodeId) -> bool {
+        let vn = self.db.node(vid);
+        match vn.object_type() {
+            UhdmObjectType::VirtualInterfaceVar
+            | UhdmObjectType::ClassVar
+            | UhdmObjectType::ChandleVar => return true,
+            UhdmObjectType::ArrayVar => {
+                if vn
+                    .get_list_field("Variables")
+                    .iter()
+                    .any(|&c| self.is_non_synthesizable_var(c))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if let Some(ts) = vn.get_ref_field("Typespec") {
+            let ts = self.unwrap_typespec(ts);
+            matches!(
+                self.db.node(ts).object_type(),
+                UhdmObjectType::InterfaceTypespec
+                    | UhdmObjectType::ClassTypespec
+                    | UhdmObjectType::ChandleTypespec
+            )
+        } else {
+            false
+        }
+    }
+
+    fn expr_refs_skipped_var(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ref { name, .. } => self.skipped_vars.contains(name),
+            Expr::BitSelect { value, .. }
+            | Expr::MemSelect { value, .. }
+            | Expr::RangeSelect { value, .. } => self.expr_refs_skipped_var(value),
+            _ => false,
+        }
+    }
+
     fn collect_decls_scope(&mut self, scope_id: UhdmNodeId, prefix: &str, is_top: bool) {
         self.collect_scope_params(scope_id, prefix, None);
         let node = self.db.node(scope_id);
@@ -1123,6 +1169,10 @@ impl<'a> UhdmToAst<'a> {
                 continue;
             };
             let full = format!("{prefix}{name}");
+            if self.is_non_synthesizable_var(vid) {
+                self.skipped_vars.insert(full);
+                continue;
+            }
             if vn.object_type() == UhdmObjectType::ArrayVar {
                 let (dw, signed, depth, lo_idx) = self.extract_array_var_meta(vid);
                 if !self.mem_meta.contains_key(&full) {
@@ -1526,6 +1576,9 @@ impl<'a> UhdmToAst<'a> {
             let can = self.db.node(ca_id);
             if let (Some(lhs_id), Some(rhs_id)) = (can.get_ref_field("Lhs"), can.get_ref_field("Rhs")) {
                 let lhs = self.lower_expr(lhs_id, prefix);
+                if self.expr_refs_skipped_var(&lhs) {
+                    continue;
+                }
                 let mut rhs = self.lower_expr(rhs_id, prefix);
                 propagate_context_width(&mut rhs, lhs.width());
                 if rhs.width() != lhs.width() && lhs.width() > 0 {
@@ -1789,6 +1842,16 @@ impl<'a> UhdmToAst<'a> {
         if self.sig_meta.contains_key(raw_name) || self.mem_meta.contains_key(raw_name) {
             return raw_name.to_string();
         }
+        // `$root.<top>.<path>` / `<top>.<path>` hierarchical references resolve relative to the top module.
+        let trimmed = raw_name.strip_prefix("$root.").unwrap_or(raw_name);
+        if self.sig_meta.contains_key(trimmed) || self.mem_meta.contains_key(trimmed) {
+            return trimmed.to_string();
+        }
+        if let Some(rel) = trimmed.strip_prefix(&format!("{}.", self.top_name)) {
+            if self.sig_meta.contains_key(rel) || self.mem_meta.contains_key(rel) {
+                return rel.to_string();
+            }
+        }
         // Fallback: keep raw_name for function-local variables / loop variables
         raw_name.to_string()
     }
@@ -1950,6 +2013,9 @@ impl<'a> UhdmToAst<'a> {
                     return Stmt::Empty;
                 };
                 let lhs = self.lower_expr(lhs_id, prefix);
+                if self.expr_refs_skipped_var(&lhs) {
+                    return Stmt::Empty;
+                }
                 let mut rhs = self.lower_expr(rhs_id, prefix);
                 let op_type = n.get_int_field("VpiOpType").unwrap_or(0) as i32;
                 if op_type != 0 {
@@ -2419,6 +2485,15 @@ impl<'a> UhdmToAst<'a> {
                 } else {
                     inner
                 }
+            }
+            UhdmObjectType::FuncCall
+                if !n
+                    .get_string_field("VpiName")
+                    .map(|nm| nm.starts_with('$') || self.funcs.contains_key(nm))
+                    .unwrap_or(false) =>
+            {
+                // Unresolvable (e.g. cross-module property/sequence) instance: not lowerable.
+                AssertionExpr::Unsupported
             }
             UhdmObjectType::PropertyInst => {
                 if let Some(pdecl_id) = n.get_ref_field("Property_decl") {

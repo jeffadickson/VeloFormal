@@ -1723,3 +1723,104 @@ endmodule
 
 
 
+
+// ---------------------------------------------------------------------------
+// Tier 1 slang-unittests lowering gaps (IDs 4, 115, 176, 212)
+// ---------------------------------------------------------------------------
+
+fn dump_ir_ok(name: &str, sv_src: &str, top: Option<&str>) -> String {
+    let sv = write_temp_sv(name, sv_src);
+    let mut args = vec!["dump-ir".to_string()];
+    if let Some(t) = top {
+        args.push("--top".into());
+        args.push(t.into());
+    }
+    args.push(sv.to_str().unwrap().into());
+    let out = Command::new(vf_bin()).args(&args).output().expect("run veloformal");
+    assert!(
+        out.status.success(),
+        "dump-ir failed for {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn test_tier1_sequence_and_property_instances_cross_module() {
+    let ir = dump_ir_ok(
+        "tier1_id4.sv",
+        r#"
+module m;
+    assert property (n.a(3));
+    assert property (b);
+    logic c, d;
+    sequence b; ##1 c ##1 d; endsequence
+endmodule
+module n;
+    logic c, d;
+    property a(int i, foo = 1); ##1 c ##1 d ##1 i > 0; endproperty
+endmodule
+"#,
+        None,
+    );
+    assert!(ir.contains("assert \"assert_0@"), "{ir}");
+    assert!(ir.contains("assert \"assert_1@"), "{ir}");
+}
+
+#[test]
+fn test_tier1_virtual_interface_array_concat_is_skipped() {
+    let ir = dump_ir_ok(
+        "tier1_id115.sv",
+        r#"
+interface I; endinterface
+module m;
+    virtual I i[3];
+    I i1();
+    I i2 [2] ();
+    assign i = {i1, i2};
+endmodule
+"#,
+        Some("m"),
+    );
+    assert!(ir.contains("module \\m"), "{ir}");
+}
+
+#[test]
+fn test_tier1_root_in_port_connection() {
+    let ir = dump_ir_ok(
+        "tier1_id176.sv",
+        r#"
+module M;
+    N n1($root.M.n1.foo);
+    N n2(M.n1.foo);
+endmodule
+module N(input logic f);
+    logic foo;
+endmodule
+"#,
+        Some("M"),
+    );
+    assert!(ir.contains("connect \\n1.f = \\n1.foo"), "{ir}");
+    assert!(ir.contains("connect \\n2.f = \\n1.foo"), "{ir}");
+}
+
+#[test]
+fn test_tier1_system_timing_check_delayed_nets() {
+    let ir = dump_ir_ok(
+        "tier1_id212.sv",
+        r#"
+module m(input a, clk, data, output b);
+    reg notify; wire bar; wire [1:0] w;
+    specify
+        specparam tSU = 1, tHLD = 3:4:5;
+        $setuphold(posedge clk, data, tSU, tHLD, notify, 0:1:0, bar, dclk, ddata);
+    endspecify
+    wire x = dclk;
+    wire y = ~ddata;
+endmodule
+"#,
+        Some("m"),
+    );
+    assert!(ir.contains("wire width 1 \\dclk"), "{ir}");
+    assert!(ir.contains("connect \\x = \\dclk"), "{ir}");
+}
