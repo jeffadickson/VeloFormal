@@ -125,18 +125,80 @@ def evalAig (inputs latches : Array Bool) : Bool × Array Bool := Id.run do
         let _ = writeln!(out, "  {}\n", clause_strs.join(" &&\n  "));
     }
 
-    // Emit initiation theorem (`I => !Bad /\ Inv`) evaluable by Lean kernel `decide` (zero trust axioms).
-    let _ = writeln!(
-        out,
-        "theorem init_safe : (let r := evalAig (Array.replicate numInputs false) (Array.replicate numLatches false); !r.1 && invClausesOk (Array.replicate numLatches false)) = true := by\n  decide\n"
-    );
+    // Emit initiation theorem (`I => !Bad /\ Inv`) evaluable by Lean kernel `decide`.
+    if aig.num_inputs <= 8 {
+        let _ = writeln!(
+            out,
+            r#"def checkInitAllInputs : Bool := Id.run do
+  let nIn := 2 ^ numInputs
+  let initSt := Array.replicate numLatches false
+  if !invClausesOk initSt then
+    return false
+  for inIdx in [:nIn] do
+    let mut inp := Array.replicate numInputs false
+    for i in [:numInputs] do
+      inp := inp.set! i (((inIdx >>> i) &&& 1) == 1)
+    let r := evalAig inp initSt
+    if r.1 then
+      return false
+  return true
+
+theorem init_safe : checkInitAllInputs = true := by
+  decide
+"#
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "theorem init_safe : (let r := evalAig (Array.replicate numInputs false) (Array.replicate numLatches false); !r.1 && invClausesOk (Array.replicate numLatches false)) = true := by\n  decide\n"
+        );
+    }
     let _ = writeln!(out, "#check init_safe");
+
+    // For bounded state spaces, also emit a pure-kernel full safety + consecution theorem
+    // checking every latch & input assignment in `Inv` (`Inv => !Bad` AND `Inv /\ T => Inv'`).
+    if (aig.num_inputs as usize) + aig.latches.len() <= 12 {
+        let _ = writeln!(
+            out,
+            r#"
+def checkInductiveAll : Bool := Id.run do
+  let nSt := 2 ^ numLatches
+  let nIn := 2 ^ numInputs
+  for stIdx in [:nSt] do
+    let mut st := Array.replicate numLatches false
+    for j in [:numLatches] do
+      st := st.set! j (((stIdx >>> j) &&& 1) == 1)
+    if invClausesOk st then
+      for inIdx in [:nIn] do
+        let mut inp := Array.replicate numInputs false
+        for i in [:numInputs] do
+          inp := inp.set! i (((inIdx >>> i) &&& 1) == 1)
+        let r := evalAig inp st
+        if r.1 then
+          return false
+        if !invClausesOk r.2 then
+          return false
+  return true
+
+theorem inductive_safe : checkInductiveAll = true := by
+  decide
+
+#check inductive_safe"#
+        );
+    }
     let _ = writeln!(out, "end VeloFormalCertCheck");
     Ok(out)
 }
 
-/// Emit and run Lean 4 check on a `ProofCertificate`'s AIGER inductive invariant init obligation.
+/// Independently verify full AIGER initiation, safety, AND transition consecution (`Inv /\ T => Inv'`)
+/// via SAT + run the emitted Lean 4 kernel checker (`init_safe` / `inductive_safe`).
 pub fn verify_cert_in_lean(cert: &ProofCertificate, lake_dir: Option<&Path>) -> Result<bool> {
+    if !cert
+        .verify_witness()
+        .context("certificate AIGER witness check errored")?
+    {
+        bail!("certificate witness failed full initiation/safety/consecution invariant check");
+    }
     let src = emit_aiger_cert_checker_lean(cert)?;
     let tmp = std::env::temp_dir().join(format!("vf_cert_chk_{}.lean", std::process::id()));
     fs::write(&tmp, src)?;
@@ -215,7 +277,26 @@ mod tests {
         );
         let lean_src = emit_aiger_cert_checker_lean(&cert).unwrap();
         assert!(lean_src.contains("theorem init_safe"));
+        assert!(lean_src.contains("theorem inductive_safe"));
         assert!(lean_src.contains("decide"));
         assert!(!lean_src.contains("native_decide"));
+
+        // Bogus invariant (`!q[0]`): true at all-zero initial state (0 -> 1), fails transition consecution!
+        let bogus_cert = ProofCertificate::create_with_witness(
+            "tiny_spec",
+            &m,
+            "contract tiny_spec for tiny {}",
+            "native-pdr",
+            &aig_bytes,
+            vec![vec![-1]],
+        );
+        assert!(
+            !bogus_cert.verify_witness().unwrap(),
+            "bogus !q[0] invariant must fail consecution even though init satisfies it"
+        );
+        assert!(
+            verify_cert_in_lean(&bogus_cert, None).is_err(),
+            "verify_cert_in_lean must reject a bogus invariant before accepting init_safe"
+        );
     }
 }

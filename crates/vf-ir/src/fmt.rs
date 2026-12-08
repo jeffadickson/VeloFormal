@@ -63,9 +63,13 @@ pub fn dump_module(m: &Module) -> String {
     }
 
     for mw in &m.mem_writes {
+        let clk = match &mw.clock {
+            Some(c) => format!(" @({:?} \\{})", c.edge, m.signal(c.signal).name),
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "  memwr \\{}[{}] <= {} if {}",
+            "  memwr{clk} \\{}[{}] <= {} if {}",
             m.memory(mw.mem).name,
             fmt_expr(m, mw.addr),
             fmt_expr(m, mw.data),

@@ -190,7 +190,76 @@ pub struct CdcReport {
 ///
 /// NOTE: Pass the raw elaborated `Module` BEFORE `clk2fflogic` and `async2sync` so every `Ff`
 /// retains its exact `ClockSpec` and `AsyncReset`.
-pub fn run_cdc_analysis(raw: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
+pub fn normalize_cdc_aliases(raw: &Module) -> Module {
+    let mut m = raw.clone();
+    // Normalize FF signals, clock nets, and async-reset signal aliases to their canonical
+    // top-level drivers so hierarchical submodule port aliases (e.g., `u_sync.dst_clk`) do not
+    // create phantom clock/reset domains.
+    for idx in 0..m.ffs.len() {
+        let sig_res = vf_ir::passes::resolve_signal_alias(&m, m.ffs[idx].signal);
+        m.ffs[idx].signal = sig_res;
+        if let Some(mut c) = m.ffs[idx].clock {
+            c.signal = vf_ir::passes::resolve_signal_alias(&m, c.signal);
+            m.ffs[idx].clock = Some(c);
+        }
+        if let Some(ar) = m.ffs[idx].async_reset.clone() {
+            let new_cond = resolve_expr_sig_aliases(&mut m, ar.cond);
+            if let Some(ref mut ar_mut) = m.ffs[idx].async_reset {
+                ar_mut.cond = new_cond;
+            }
+        }
+    }
+    for idx in 0..m.mem_writes.len() {
+        if let Some(mut c) = m.mem_writes[idx].clock {
+            c.signal = vf_ir::passes::resolve_signal_alias(&m, c.signal);
+            m.mem_writes[idx].clock = Some(c);
+        }
+    }
+    m
+}
+
+fn resolve_expr_sig_aliases(m: &mut Module, expr: ExprId) -> ExprId {
+    let node = m.expr(expr).clone();
+    match node.kind {
+        ExprKind::Signal(s) => {
+            let root = vf_ir::passes::resolve_signal_alias(m, s);
+            if root == s {
+                expr
+            } else {
+                m.sig_expr(root)
+            }
+        }
+        ExprKind::Not(a) => {
+            let na = resolve_expr_sig_aliases(m, a);
+            if na == a { expr } else { m.not(na) }
+        }
+        ExprKind::Eq(a, b) => {
+            let na = resolve_expr_sig_aliases(m, a);
+            let nb = resolve_expr_sig_aliases(m, b);
+            if na == a && nb == b { expr } else { m.intern(node.width, ExprKind::Eq(na, nb)) }
+        }
+        ExprKind::Ne(a, b) => {
+            let na = resolve_expr_sig_aliases(m, a);
+            let nb = resolve_expr_sig_aliases(m, b);
+            if na == a && nb == b { expr } else { m.intern(node.width, ExprKind::Ne(na, nb)) }
+        }
+        ExprKind::And(a, b) => {
+            let na = resolve_expr_sig_aliases(m, a);
+            let nb = resolve_expr_sig_aliases(m, b);
+            if na == a && nb == b { expr } else { m.intern(node.width, ExprKind::And(na, nb)) }
+        }
+        ExprKind::Or(a, b) => {
+            let na = resolve_expr_sig_aliases(m, a);
+            let nb = resolve_expr_sig_aliases(m, b);
+            if na == a && nb == b { expr } else { m.intern(node.width, ExprKind::Or(na, nb)) }
+        }
+        _ => expr,
+    }
+}
+
+pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
+    let raw_norm = normalize_cdc_aliases(raw_in);
+    let raw = &raw_norm;
     let mut domains_set: HashSet<ClockSpec> = HashSet::new();
     let mut ff_by_sig: HashMap<SignalId, &Ff> = HashMap::new();
     for ff in &raw.ffs {

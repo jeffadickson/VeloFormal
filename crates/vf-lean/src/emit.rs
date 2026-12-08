@@ -5,7 +5,7 @@ use vf_dsl::ast::Contract;
 use vf_dsl::ast::{BinOp, Expr as DslExpr, ExprKind as DslExprKind, UnOp};
 use vf_engine::cache::module_fingerprint;
 use vf_ir::passes::resolve_signal_alias;
-use vf_ir::{ConstBits, ExprId, ExprKind, MemId, Module, SignalId, SignalKind};
+use vf_ir::{ClockEdge, ClockSpec, ConstBits, ExprId, ExprKind, MemId, Module, SignalId, SignalKind};
 
 #[derive(Debug, Clone)]
 pub struct LeanEmitOptions {
@@ -37,6 +37,7 @@ const LEAN_KEYWORDS: &[&str] = &[
     "if", "then", "else", "let", "in", "fun", "def", "theorem", "lemma", "structure", "where",
     "match", "with", "true", "false", "Prop", "Type", "Nat", "Bool", "BitVec", "State", "Inputs",
     "next", "init", "initPred", "end", "namespace", "import", "open", "by", "do", "return",
+    "Outputs", "outputs", "ClockTick", "stepDomain",
 ];
 
 fn san_ident(raw: &str) -> String {
@@ -555,11 +556,35 @@ pub fn emit_raw_module_to_lean(
     opts: &LeanEmitOptions,
 ) -> Result<EmittedLean> {
     let mut m = raw_module.clone();
-    // Resolve any clock/reset/ff signal aliases cleanly without altering raw clock domains.
+    // Resolve any clock/reset/ff signal aliases cleanly so multi-clock domains collapse to root signals.
     let resolved_ff_sigs: Vec<SignalId> =
         m.ffs.iter().map(|ff| resolve_signal_alias(&m, ff.signal)).collect();
-    for (ff, rs) in m.ffs.iter_mut().zip(resolved_ff_sigs) {
+    let resolved_ff_clks: Vec<Option<ClockSpec>> = m
+        .ffs
+        .iter()
+        .map(|ff| {
+            ff.clock.map(|c| ClockSpec {
+                signal: resolve_signal_alias(&m, c.signal),
+                edge: c.edge,
+            })
+        })
+        .collect();
+    let resolved_mw_clks: Vec<Option<ClockSpec>> = m
+        .mem_writes
+        .iter()
+        .map(|mw| {
+            mw.clock.map(|c| ClockSpec {
+                signal: resolve_signal_alias(&m, c.signal),
+                edge: c.edge,
+            })
+        })
+        .collect();
+    for ((ff, rs), rc) in m.ffs.iter_mut().zip(resolved_ff_sigs).zip(resolved_ff_clks) {
         ff.signal = rs;
+        ff.clock = rc;
+    }
+    for (mw, rc) in m.mem_writes.iter_mut().zip(resolved_mw_clks) {
+        mw.clock = rc;
     }
     let _ = m.topo_sort_comb();
 
@@ -771,6 +796,250 @@ pub fn emit_raw_module_to_lean(
     }
     let _ = writeln!(out, "  }}\n");
 
+    // Emit combinational `Outputs` view (applying async reset on directly-backed output FFs).
+    let mut output_sigs_sorted: Vec<SignalId> = m
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Output)
+        .map(|s| s.id)
+        .collect();
+    output_sigs_sorted.sort_by_key(|s| s.0);
+    let mut used_out_names = HashSet::new();
+    let mut out_fields: Vec<(SignalId, String, u32)> = Vec::new();
+    for sid in output_sigs_sorted {
+        let base = san_ident(&m.signal(sid).name);
+        let mut nm = base.clone();
+        let mut idx = 1usize;
+        while !used_out_names.insert(nm.clone()) {
+            nm = format!("{base}_{idx}");
+            idx += 1;
+        }
+        out_fields.push((sid, nm, m.signal(sid).width));
+    }
+
+    let _ = writeln!(out, "structure Outputs where");
+    if out_fields.is_empty() {
+        let _ = writeln!(out, "  dummy : Unit := ()");
+    } else {
+        for (_, nm, w) in &out_fields {
+            let _ = writeln!(out, "  {nm} : BitVec {w}");
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "def outputs (s : State) (inp : Inputs) : Outputs :=");
+    let out_mv = emit_comb_and_mem_preamble(&m, &naming, "  ", "out", &mut out);
+    let mut out_assigns = Vec::new();
+    for (sid, nm, _) in &out_fields {
+        let root_sid = resolve_signal_alias(&m, *sid);
+        let base_expr = naming.sig_ref(&m, *sid);
+        let final_val = if let Some(ff) = ff_map.get(&root_sid) {
+            if let Some(ar) = &ff.async_reset {
+                let ar_c = emit_expr_dag(&m, &naming, &out_mv, ar.cond, "  ", &format!("_oarc_{nm}"), &mut out);
+                let ar_v = emit_expr_dag(&m, &naming, &out_mv, ar.reset_val, "  ", &format!("_oarv_{nm}"), &mut out);
+                format!("(if {ar_c} == 1#1 then {ar_v} else {base_expr})")
+            } else {
+                base_expr
+            }
+        } else {
+            base_expr
+        };
+        out_assigns.push((nm.clone(), final_val));
+    }
+    let _ = writeln!(out, "  {{");
+    if out_assigns.is_empty() {
+        let _ = writeln!(out, "    dummy := ()");
+    } else {
+        for (nm, val) in out_assigns {
+            let _ = writeln!(out, "    {nm} := {val}");
+        }
+    }
+    let _ = writeln!(out, "  }}\n");
+
+    // Emit explicit per-clock / per-edge transition function `stepDomain` preserving posedge/negedge separation.
+    let mut domains: Vec<Option<ClockSpec>> = Vec::new();
+    for ff in &m.ffs {
+        if !domains.contains(&ff.clock) {
+            domains.push(ff.clock);
+        }
+    }
+    for mw in &m.mem_writes {
+        if !domains.contains(&mw.clock) {
+            domains.push(mw.clock);
+        }
+    }
+    if domains.is_empty() {
+        domains.push(None);
+    }
+    domains.sort_by_key(|c| match c {
+        None => (0u8, 0u8, String::new()),
+        Some(cs) => {
+            let e = match cs.edge {
+                ClockEdge::PosEdge => 0u8,
+                ClockEdge::NegEdge => 1u8,
+            };
+            (1u8, e, m.signal(cs.signal).name.clone())
+        }
+    });
+    let mut used_ctors = HashSet::new();
+    let mut domain_ctors: Vec<(Option<ClockSpec>, String)> = Vec::new();
+    for d in domains {
+        let base = match d {
+            None => "global".to_string(),
+            Some(ClockSpec { signal, edge: ClockEdge::PosEdge }) => {
+                san_ident(&format!("posedge_{}", m.signal(signal).name))
+            }
+            Some(ClockSpec { signal, edge: ClockEdge::NegEdge }) => {
+                san_ident(&format!("negedge_{}", m.signal(signal).name))
+            }
+        };
+        let mut ctor = base.clone();
+        let mut idx = 1usize;
+        while !used_ctors.insert(ctor.clone()) {
+            ctor = format!("{base}_{idx}");
+            idx += 1;
+        }
+        domain_ctors.push((d, ctor));
+    }
+
+    let _ = writeln!(out, "inductive ClockTick where");
+    for (_, ctor) in &domain_ctors {
+        let _ = writeln!(out, "  | {ctor}");
+    }
+    let _ = writeln!(out, "  deriving DecidableEq, Repr\n");
+
+    let _ = writeln!(out, "def stepDomain (tick : ClockTick) (s : State) (inp : Inputs) : State :=");
+    let sd_comb_mv = emit_comb_and_mem_preamble(&m, &naming, "  ", "sd", &mut out);
+    let _ = writeln!(out, "  match tick with");
+    for (dom_idx, (dom_clk, ctor)) in domain_ctors.iter().enumerate() {
+        let _ = writeln!(out, "  | .{ctor} =>");
+        let mut dom_reg_exprs = Vec::new();
+        for &sid in &state_sigs_sorted {
+            let fnm = naming.sig_names[&sid].clone();
+            if let Some(ff) = ff_map.get(&sid) {
+                if ff.clock == *dom_clk {
+                    let rhs = emit_expr_dag(
+                        &m,
+                        &naming,
+                        &sd_comb_mv,
+                        ff.next,
+                        "    ",
+                        &format!("_d{dom_idx}_nx_{fnm}"),
+                        &mut out,
+                    );
+                    let final_rhs = if let Some(ar) = &ff.async_reset {
+                        let ar_c = emit_expr_dag(
+                            &m,
+                            &naming,
+                            &sd_comb_mv,
+                            ar.cond,
+                            "    ",
+                            &format!("_d{dom_idx}_arc_{fnm}"),
+                            &mut out,
+                        );
+                        let ar_v = emit_expr_dag(
+                            &m,
+                            &naming,
+                            &sd_comb_mv,
+                            ar.reset_val,
+                            "    ",
+                            &format!("_d{dom_idx}_arv_{fnm}"),
+                            &mut out,
+                        );
+                        format!("(if {ar_c} == 1#1 then {ar_v} else {rhs})")
+                    } else {
+                        rhs
+                    };
+                    dom_reg_exprs.push((fnm, final_rhs));
+                } else {
+                    dom_reg_exprs.push((fnm.clone(), format!("s.{fnm}")));
+                }
+            } else {
+                dom_reg_exprs.push((fnm.clone(), format!("s.{fnm}")));
+            }
+        }
+        let mut dom_mem_vars = sd_comb_mv.clone();
+        for (idx, mw) in m.mem_writes.iter().enumerate() {
+            if mw.clock != *dom_clk {
+                continue;
+            }
+            let Some(mm) = m.memories.get(mw.mem.0) else {
+                continue;
+            };
+            let prev_mem = dom_mem_vars
+                .get(&mw.mem)
+                .cloned()
+                .unwrap_or_else(|| format!("s.mem_{}", mw.mem.0));
+            let en = emit_expr_dag(
+                &m,
+                &naming,
+                &dom_mem_vars,
+                mw.enable,
+                "    ",
+                &format!("_d{dom_idx}_mw_en_{idx}"),
+                &mut out,
+            );
+            let addr_raw = emit_expr_dag(
+                &m,
+                &naming,
+                &dom_mem_vars,
+                mw.addr,
+                "    ",
+                &format!("_d{dom_idx}_mw_ad_{idx}"),
+                &mut out,
+            );
+            let addr_w = m.width(mw.addr);
+            let addr = if addr_w == mm.addr_width {
+                addr_raw
+            } else if addr_w < mm.addr_width {
+                format!("(BitVec.zeroExtend {} {addr_raw})", mm.addr_width)
+            } else {
+                format!("(BitVec.extractLsb' 0 {} {addr_raw})", mm.addr_width)
+            };
+            let data_raw = emit_expr_dag(
+                &m,
+                &naming,
+                &dom_mem_vars,
+                mw.data,
+                "    ",
+                &format!("_d{dom_idx}_mw_da_{idx}"),
+                &mut out,
+            );
+            let data_w = m.width(mw.data);
+            let data = if data_w == mm.data_width {
+                data_raw
+            } else if data_w < mm.data_width {
+                format!("(BitVec.zeroExtend {} {data_raw})", mm.data_width)
+            } else {
+                format!("(BitVec.extractLsb' 0 {} {data_raw})", mm.data_width)
+            };
+            let mvar = format!("_d{dom_idx}_smem_{idx}");
+            let _ = writeln!(
+                out,
+                "    let {mvar} : BitVec {} → BitVec {} := fun a => if {en} == 1#1 && a == {addr} then {data} else {prev_mem} a",
+                mm.addr_width, mm.data_width
+            );
+            dom_mem_vars.insert(mw.mem, mvar);
+        }
+        let _ = writeln!(out, "    {{");
+        if state_sigs_sorted.is_empty() && m.memories.is_empty() {
+            let _ = writeln!(out, "      dummy := ()");
+        } else {
+            for (fnm, rhs) in dom_reg_exprs {
+                let _ = writeln!(out, "      {fnm} := {rhs}");
+            }
+            for mm in &m.memories {
+                let mnm = &naming.mem_names[&mm.id];
+                let rhs = dom_mem_vars
+                    .get(&mm.id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("s.{mnm}"));
+                let _ = writeln!(out, "      {mnm} := {rhs}");
+            }
+        }
+        let _ = writeln!(out, "    }}");
+    }
+    let _ = writeln!(out);
+
     let mut property_names = Vec::new();
     let mut bound_theorems = Vec::new();
 
@@ -882,5 +1151,51 @@ mod tests {
             "FF with init=None must remain unconstrained:\n{}",
             em.lean_source
         );
+    }
+
+    #[test]
+    fn emits_multiclock_step_domain_and_outputs() {
+        let mut m = Module::new("dual_edge_mux");
+        let clk_a = m.add_signal("clk_a", 1, false, SignalKind::Input);
+        m.signal_mut(clk_a).is_clock = true;
+        let d_in = m.add_signal("d_in", 1, false, SignalKind::Input);
+        let q_pos = m.add_signal("q_pos", 1, false, SignalKind::Reg);
+        let q_neg = m.add_signal("q_neg", 1, false, SignalKind::Reg);
+        let q_out = m.add_signal("q_out", 1, false, SignalKind::Output);
+        let e_d = m.sig_expr(d_in);
+        let e_qp = m.sig_expr(q_pos);
+        let e_qn = m.sig_expr(q_neg);
+        m.ffs.push(vf_ir::Ff {
+            signal: q_pos,
+            next: e_d,
+            init: Some(ConstBits::zero(1)),
+            clock: Some(ClockSpec {
+                signal: clk_a,
+                edge: ClockEdge::PosEdge,
+            }),
+            async_reset: None,
+        });
+        m.ffs.push(vf_ir::Ff {
+            signal: q_neg,
+            next: e_qp,
+            init: Some(ConstBits::zero(1)),
+            clock: Some(ClockSpec {
+                signal: clk_a,
+                edge: ClockEdge::NegEdge,
+            }),
+            async_reset: None,
+        });
+        m.comb.push(CombAssign {
+            signal: q_out,
+            value: e_qn,
+        });
+
+        let em = emit_raw_module_to_lean(&m, None, &LeanEmitOptions::default()).unwrap();
+        assert!(em.lean_source.contains("inductive ClockTick where"));
+        assert!(em.lean_source.contains("| posedge_clk_a"));
+        assert!(em.lean_source.contains("| negedge_clk_a"));
+        assert!(em.lean_source.contains("def stepDomain (tick : ClockTick)"));
+        assert!(em.lean_source.contains("structure Outputs where"));
+        assert!(em.lean_source.contains("def outputs (s : State) (inp : Inputs) : Outputs"));
     }
 }
