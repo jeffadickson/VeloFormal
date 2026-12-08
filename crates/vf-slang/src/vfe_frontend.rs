@@ -2691,7 +2691,9 @@ impl<'a> UhdmToAst<'a> {
                 let sz = raw_sz.unwrap_or(32).max(1) as u32;
                 let signed = self.const_node_signed(id);
                 let fill_bit = if raw_sz == Some(-1) {
-                    vstr.strip_prefix("SCAL:").and_then(|s| s.trim().chars().next())
+                    vstr.strip_prefix("BIN:")
+                        .or_else(|| vstr.strip_prefix("SCAL:"))
+                        .and_then(|s| s.trim().chars().next())
                 } else {
                     None
                 };
