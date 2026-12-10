@@ -2879,7 +2879,57 @@ impl<'a> UhdmToAst<'a> {
                 } else {
                     joined.join(".")
                 };
-                let name = self.resolve_signal_name(&raw, prefix);
+                let mut name = self.resolve_signal_name(&raw, prefix);
+                if !self.sig_meta.contains_key(&name)
+                    && !self.mem_meta.contains_key(&name)
+                    && joined.len() >= 2
+                {
+                    // 1. Try generate-block transparent hierarchical resolution: match a signal
+                    //    sharing the same root instance and leaf signal name (e.g. `u.gen_blk.sub.sig`).
+                    let root = &joined[0];
+                    let leaf_suffix = format!(".{}", joined.last().unwrap());
+                    let pref_root_dot = format!("{prefix}{root}.");
+                    let raw_root_dot = format!("{root}.");
+                    let mut matches: Vec<&String> = self
+                        .sig_meta
+                        .keys()
+                        .filter(|k| {
+                            (k.starts_with(&pref_root_dot) || k.starts_with(&raw_root_dot))
+                                && k.ends_with(&leaf_suffix)
+                        })
+                        .collect();
+                    if matches.len() == 1 {
+                        name = matches.pop().unwrap().clone();
+                    } else {
+                        // 2. Sound over-approximation for unresolved cross-module debug probes
+                        //    (e.g. CVA6 `instr_tracer_i` referencing removed `store_buffer_i.valid_i`)
+                        //    or interface-array modport refs (`mem_export_veer.veer_iccm_sink` where
+                        //    `mem_export_veer[0].*` exists): declare a free symbolic `anyseq` wire.
+                        let pref_root_arr = format!("{prefix}{root}[");
+                        let raw_root_arr = format!("{root}[");
+                        let root_known = self.sig_meta.keys().any(|k| {
+                            k.starts_with(&pref_root_dot)
+                                || k.starts_with(&raw_root_dot)
+                                || k.starts_with(&pref_root_arr)
+                                || k.starts_with(&raw_root_arr)
+                        });
+                        if root_known {
+                            let w = n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32;
+                            let signed = n.get_bool_field("VpiSigned");
+                            self.register_signal(
+                                name.clone(),
+                                w,
+                                signed,
+                                "internal".to_string(),
+                                None,
+                                vec!["anyseq".to_string()],
+                                false,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
                 let meta = self.sig_meta.get(&name).cloned().unwrap_or(SigMeta {
                     width: n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32,
                     signed: n.get_bool_field("VpiSigned"),

@@ -1824,3 +1824,56 @@ endmodule
     assert!(ir.contains("wire width 1 \\dclk"), "{ir}");
     assert!(ir.contains("connect \\x = \\dclk"), "{ir}");
 }
+
+#[test]
+fn test_corpus_400_cva6_hier_probe_and_veer_iface_array_modport() {
+    // Regression for the last 7 harnessed 400-module corpus failures:
+    // 1. CVA6 `instr_tracer_i` passing unresolved hierarchical debug probe
+    //    `ex_stage_i.lsu_i.i_store_unit.store_buffer_i.valid_i` (6 CVA6 tops).
+    // 2. VeeR EL2 `el2_tmr_complex` passing interface-array modport `mem_export_veer.veer_iccm_sink`
+    //    to an unbundled submodule port.
+    let sv_src = r#"
+interface el2_mem_if;
+    logic valid;
+    modport veer_iccm_sink(input valid);
+endinterface
+
+module tracer_stub(input logic st_valid, input logic iccm_port);
+endmodule
+
+module sub_lsu(input logic clk, input logic d, output logic q);
+    assign q = d;
+endmodule
+
+module corpus_400_hier_top(input logic clk, input logic d, output logic q);
+    sub_lsu ex_stage_i(.clk(clk), .d(d), .q(q));
+    el2_mem_if mem_export_veer[2:0]();
+    assign mem_export_veer[0].valid = d;
+    tracer_stub u_tr(
+        .st_valid(ex_stage_i.lsu_i.i_store_unit.store_buffer_i.valid_i),
+        .iccm_port(mem_export_veer.veer_iccm_sink)
+    );
+endmodule
+"#;
+    let sv = write_temp_sv("corpus_400_hier_top.sv", sv_src);
+    for fe in ["rust", "cpp", "csharp"] {
+        let out = Command::new(vf_bin())
+            .args([
+                "dump-btor2",
+                "--frontend",
+                fe,
+                "--top",
+                "corpus_400_hier_top",
+                sv.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run dump-btor2");
+        assert!(
+            out.status.success(),
+            "[{fe}] expected valid BTOR2 on corpus_400_hier_top, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let btor = String::from_utf8_lossy(&out.stdout);
+        assert!(btor.contains("sort bitvec"), "[{fe}] empty BTOR2:\n{btor}");
+    }
+}
