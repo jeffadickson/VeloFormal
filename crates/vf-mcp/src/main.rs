@@ -785,6 +785,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                     .get("valid_cond")
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                cutpoints: str_array(args, "cutpoints"),
             };
             let (miter, outcome) = check_slec(&gold, &gate, &cfg)?;
             match outcome {
