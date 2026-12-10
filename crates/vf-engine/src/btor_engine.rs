@@ -271,6 +271,23 @@ pub fn run_btor_cancellable(
     if lower.lines().any(|l| l.trim() == "sat") || lower.contains("falsified") || avr_failed {
         let witness_depth = parse_btor_witness_depth(&combined);
         let bmc_depth = witness_depth.unwrap_or(cfg.depth) + 1;
+        // Prefer direct BTOR2 witness parsing when there is a single assertion and witness frames are present,
+        // avoiding a redundant SMT BMC replay! Fall back to BMC for full combinational trace / multi-prop attribution.
+        let assert_props: Vec<&vf_ir::Property> = m
+            .properties
+            .iter()
+            .filter(|p| p.kind == PropertyKind::Assert)
+            .collect();
+        if assert_props.len() == 1 {
+            if let Some(direct_trace) = vf_smt::btor2::parse_btor2_witness(&combined, m) {
+                let step = witness_depth.unwrap_or_else(|| direct_trace.len().saturating_sub(1));
+                return Ok(ProveOutcome::Fail {
+                    property: assert_props[0].name.clone(),
+                    step,
+                    trace: direct_trace,
+                });
+            }
+        }
         if let Ok(BmcOutcome::Fail {
             property,
             step,

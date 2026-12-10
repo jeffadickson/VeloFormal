@@ -45,6 +45,12 @@ pub fn run_kinduction(m: &Module, cfg: &ProveConfig) -> Result<ProveOutcome> {
     run_kinduction_cancellable(m, cfg, None)
 }
 
+/// Complete finite-state k-induction with simple-path (unique-state) constraints
+/// (`state(k) != state(j)` for all `0 <= j < k`), equivalent to SymbiYosys `smtbmc --unique`.
+pub fn run_kinduction_unique(m: &Module, cfg: &ProveConfig) -> Result<ProveOutcome> {
+    run_kinduction_inner(m, cfg, None, true).map(|(out, _)| out)
+}
+
 /// Cancellable k-induction runner used by the parallel portfolio so losing solver subprocesses
 /// terminate immediately when another engine finishes first.
 pub fn run_kinduction_cancellable(
@@ -62,7 +68,7 @@ pub fn run_kinduction_with_unproved(
     cfg: &ProveConfig,
     cancel: Option<Arc<CancelToken>>,
 ) -> Result<(ProveOutcome, Vec<usize>)> {
-    match run_kinduction_inner(m, cfg, cancel.clone()) {
+    match run_kinduction_inner(m, cfg, cancel.clone(), false) {
         Ok(out) => Ok(out),
         Err(_) if cancel.as_ref().is_some_and(|c| c.is_cancelled()) => {
             Ok((ProveOutcome::Unknown { max_k: 0 }, Vec::new()))
@@ -94,6 +100,7 @@ fn run_kinduction_inner(
     m: &Module,
     cfg: &ProveConfig,
     cancel: Option<Arc<CancelToken>>,
+    unique_states: bool,
 ) -> Result<(ProveOutcome, Vec<usize>)> {
     let assert_indices: Vec<usize> = m
         .properties
@@ -234,6 +241,33 @@ fn run_kinduction_inner(
             }
         }
         ind.send(&smt2::encode_assumes_cached(m, k, &mut ic))?;
+
+        // Simple-path / unique-state constraints (`--unique`): every shortest counterexample
+        // from an arbitrary state to a bad state visits distinct states, so asserting
+        // `state(k) != state(prev)` for all `prev < k` makes k-induction complete on finite-state systems!
+        if unique_states && k > 0 && (!m.ffs.is_empty() || !m.memories.is_empty()) {
+            for prev in 0..k {
+                let mut diffs = Vec::with_capacity(m.ffs.len() + m.memories.len());
+                for ff in &m.ffs {
+                    diffs.push(format!(
+                        "(distinct {} {})",
+                        smt2::sig_name(ff.signal, k),
+                        smt2::sig_name(ff.signal, prev)
+                    ));
+                }
+                for mem in &m.memories {
+                    diffs.push(format!(
+                        "(distinct {} {})",
+                        smt2::mem_name(mem.id, k),
+                        smt2::mem_name(mem.id, prev)
+                    ));
+                }
+                if !diffs.is_empty() {
+                    let neq = disjunction(&diffs);
+                    ind.send(&format!("(assert {neq})\n"))?;
+                }
+            }
+        }
 
         // Check if any assertion can fail at step k given that assertions held at 0..k.
         ind.push()?;

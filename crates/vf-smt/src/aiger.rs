@@ -317,6 +317,41 @@ impl CanonicalAig {
         bytes
     }
 
+    /// Encode into standard AIGER 1.9 binary format (`aig M I L 0 A B`) with explicit bad-property
+    /// section `B` and `b{i}` symbol table (compatible with `rIC3`, `suprove`, `avy`, `aigsim`, Certifaiger).
+    pub fn to_binary_aig19(&self) -> Vec<u8> {
+        let num_i = self.num_inputs;
+        let num_l = self.latches.len() as u32;
+        let num_a = self.ands.len() as u32;
+        let max_var = num_i + num_l + num_a;
+        let num_b = self.outputs.len() as u32;
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            format!("aig {max_var} {num_i} {num_l} 0 {num_a} {num_b}\n").as_bytes(),
+        );
+        for &nl in &self.latches {
+            bytes.extend_from_slice(format!("{nl}\n").as_bytes());
+        }
+        for &bl in &self.outputs {
+            bytes.extend_from_slice(format!("{bl}\n").as_bytes());
+        }
+        for (i, &(rhs0, rhs1)) in self.ands.iter().enumerate() {
+            let lhs = (1 + num_i + num_l + i as u32) << 1;
+            debug_assert!(lhs > rhs0 && rhs0 >= rhs1);
+            encode_uleb128(lhs - rhs0, &mut bytes);
+            encode_uleb128(rhs0 - rhs1, &mut bytes);
+        }
+        for (i, name) in self.output_names.iter().enumerate() {
+            let clean: String = name
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' { '_' } else { c })
+                .collect();
+            bytes.extend_from_slice(format!("b{i} {clean}\n").as_bytes());
+        }
+        bytes
+    }
+
     pub fn from_binary_aig(bytes: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
         let next_line = |pos: &mut usize| -> Result<String> {
@@ -483,6 +518,55 @@ fn encode_uleb128(mut x: u32, out: &mut Vec<u8>) {
         x >>= 7;
     }
     out.push(x as u8);
+}
+
+/// Parsed AIGER 1.9 witness summary (status `1`, failing bad-property indices `b<n>`,
+/// initial latch bit-string, and per-cycle primary input vectors).
+#[derive(Debug, Clone)]
+pub struct AigerWitness {
+    pub bad_indices: Vec<usize>,
+    pub init_latches: String,
+    pub input_frames: Vec<String>,
+}
+
+/// Parse a standard AIGER 1.9 witness stream (`1\nb0\n<init>\n<in0>\n...\n.\n`).
+pub fn parse_aiger_witness(text: &str) -> Option<AigerWitness> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    // Find status line `1` (SAT / counterexample).
+    let mut found_sat = false;
+    for l in lines.by_ref() {
+        if l == "1" {
+            found_sat = true;
+            break;
+        }
+    }
+    if !found_sat {
+        return None;
+    }
+    let prop_line = lines.next()?;
+    let mut bad_indices = Vec::new();
+    for tok in prop_line.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('b') {
+            if let Ok(idx) = rest.parse::<usize>() {
+                bad_indices.push(idx);
+            }
+        }
+    }
+    let init_latches = lines.next().unwrap_or("").to_string();
+    let mut input_frames = Vec::new();
+    for l in lines {
+        if l == "." {
+            break;
+        }
+        if l.bytes().all(|b| matches!(b, b'0' | b'1' | b'x' | b'X')) {
+            input_frames.push(l.to_string());
+        }
+    }
+    Some(AigerWitness {
+        bad_indices,
+        init_latches,
+        input_frames,
+    })
 }
 
 /// Bit-blast a word-level `vf_ir::Module` into a zero-initialized, constraint-folded AIGER circuit.

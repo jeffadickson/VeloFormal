@@ -2,6 +2,117 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use vf_ir::{ConstBits, ExprId, ExprKind, MemId, Module, PropertyKind, SignalId, SignalKind};
 
+/// Parse a standard BTOR2 witness (`sat`, `b<idx>`, `#<t>` state frames, `@<t>` input frames)
+/// directly into `TraceFrame`s (populated with state/input signal values from the witness),
+/// avoiding a redundant SMT BMC replay when Pono / btormc emits a complete witness!
+pub fn parse_btor2_witness(text: &str, m: &Module) -> Option<Vec<crate::solver::TraceFrame>> {
+    let ff_sigs: HashSet<SignalId> = m.ffs.iter().map(|f| f.signal).collect();
+    let comb_sigs: HashSet<SignalId> = m.comb.iter().map(|c| c.signal).collect();
+
+    // Reconstruct the exact 0-based BTOR2 state & input ordering emitted by `BtorBuilder::build`:
+    let mut state_sigs: Vec<SignalId> = Vec::new();
+    let mut input_sigs: Vec<SignalId> = Vec::new();
+    for s in &m.signals {
+        if ff_sigs.contains(&s.id) || s.kind == SignalKind::AnyConst {
+            state_sigs.push(s.id);
+        } else if !comb_sigs.contains(&s.id) {
+            input_sigs.push(s.id);
+        }
+    }
+
+    let mut frame_maps: Vec<HashMap<String, ConstBits>> = Vec::new();
+    let mut cur_step: Option<usize> = None;
+    let mut in_state_section = false;
+    let mut saw_frame = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line == "." {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            if let Ok(t) = rest.parse::<usize>() {
+                cur_step = Some(t);
+                in_state_section = true;
+                saw_frame = true;
+                if frame_maps.len() <= t {
+                    frame_maps.resize_with(t + 1, HashMap::new);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('@') {
+            if let Ok(t) = rest.parse::<usize>() {
+                cur_step = Some(t);
+                in_state_section = false;
+                saw_frame = true;
+                if frame_maps.len() <= t {
+                    frame_maps.resize_with(t + 1, HashMap::new);
+                }
+            }
+            continue;
+        }
+        let Some(step) = cur_step else { continue };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        // Skip array slot lines (`idx [addr] val`) for scalar TraceFrame extraction.
+        if parts[1].starts_with('[') {
+            continue;
+        }
+        let Ok(idx) = parts[0].parse::<usize>() else {
+            continue;
+        };
+        let raw_bits = parts[1];
+        if !raw_bits
+            .bytes()
+            .all(|b| matches!(b, b'0' | b'1' | b'x' | b'X'))
+        {
+            continue;
+        }
+        let clean_bits: String = raw_bits
+            .bytes()
+            .map(|b| if b == b'1' { '1' } else { '0' })
+            .collect();
+        // Optional trailing symbol name in witness (`<idx> <bits> <sym>`) overrides positional index.
+        let sig_opt = parts
+            .get(2)
+            .and_then(|sym| m.find_signal(sym))
+            .or_else(|| {
+                if in_state_section {
+                    state_sigs.get(idx).copied()
+                } else {
+                    input_sigs.get(idx).copied()
+                }
+            });
+        if let Some(sid) = sig_opt {
+            let s = m.signal(sid);
+            let cb = ConstBits::new(clean_bits.len() as u32, clean_bits).resize_zext(s.width);
+            frame_maps[step].insert(s.name.clone(), cb);
+        }
+    }
+
+    if !saw_frame || frame_maps.is_empty() {
+        return None;
+    }
+
+    let mut frames = Vec::with_capacity(frame_maps.len());
+    for (step, fmap) in frame_maps.into_iter().enumerate() {
+        let mut values = Vec::with_capacity(m.signals.len());
+        for s in &m.signals {
+            if let Some(v) = fmap.get(&s.name) {
+                values.push((s.name.clone(), v.clone()));
+            }
+        }
+        frames.push(crate::solver::TraceFrame { step, values });
+    }
+    Some(frames)
+}
+
 /// Export a `vf_ir::Module` to standard BTOR2 format (compatible with Bitwuzla, Pono, rIC3, AVR).
 pub fn export_btor2(m: &Module) -> String {
     let mut b = BtorBuilder::new(m, false);

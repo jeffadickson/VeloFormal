@@ -1,3 +1,5 @@
+mod eqy;
+mod mcy;
 mod questa_tcl;
 mod report;
 mod sby;
@@ -202,6 +204,9 @@ enum Commands {
         /// Apply Cone-of-Influence (COI) pruning before proving
         #[arg(long)]
         coi: bool,
+        /// Enforce simple-path / unique-state constraints in k-induction (SymbiYosys `smtbmc --unique`)
+        #[arg(long)]
+        unique: bool,
         /// Parallel case-splitting specification (e.g. `mode=0..3` or `sel=0,1,2`)
         #[arg(long)]
         case_split: Option<String>,
@@ -802,6 +807,22 @@ enum Commands {
         /// Output `.aig` file path
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Emit AIGER 1.9 format (`aig M I L 0 A B` with bad-property section `B`) instead of AIGER 1.0
+        #[arg(long)]
+        aiger19: bool,
+    },
+    /// Run a Yosys MCY (`.mcy`) mutation coverage project file
+    Mcy {
+        /// Path to `.mcy` project file
+        file: PathBuf,
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Run a Yosys EQY (`.eqy`) partitioned equivalence-checking project file
+    Eqy {
+        /// Path to `.eqy` project file
+        file: PathBuf,
     },
     /// Inspect elaborated RTL ports, clocks, reset polarity, registers, FSMs, and bus protocols (human & AI agent introspection)
     Inspect {
@@ -1119,6 +1140,7 @@ fn run() -> Result<ExitCode> {
             depth,
             engine,
             coi,
+            unique,
             case_split,
             blackbox,
             cutpoints,
@@ -1209,7 +1231,18 @@ fn run() -> Result<ExitCode> {
                             },
                         )?
                     }
-                    "kind" => run_kinduction(
+                    "kind" => {
+                        let pcfg = ProveConfig {
+                            max_k: depth,
+                            solver,
+                        };
+                        if unique {
+                            vf_engine::kind::run_kinduction_unique(&module, &pcfg)?
+                        } else {
+                            run_kinduction(&module, &pcfg)?
+                        }
+                    }
+                    _ if unique => vf_engine::kind::run_kinduction_unique(
                         &module,
                         &ProveConfig {
                             max_k: depth,
@@ -3079,18 +3112,82 @@ fn run() -> Result<ExitCode> {
             print!("{}", smt2::dump_standalone_smt2(&module));
             Ok(ExitCode::SUCCESS)
         }
-        Commands::DumpAiger { src, output } => {
+        Commands::DumpAiger {
+            src,
+            output,
+            aiger19,
+        } => {
             let module = src.compile_and_prepare()?;
             let aig = aiger::bitblast_to_aig(&module)?;
-            fs::write(&output, aig.to_binary_aig())?;
+            let bytes = if aiger19 {
+                aig.to_canonical_aig().to_binary_aig19()
+            } else {
+                aig.to_binary_aig()
+            };
+            fs::write(&output, bytes)?;
             println!(
-                "Wrote binary AIGER ({} inputs, {} latches, {} bad outputs) to {}",
+                "Wrote binary AIGER{} ({} inputs, {} latches, {} bad outputs) to {}",
+                if aiger19 { " 1.9" } else { "" },
                 aig.num_inputs,
                 aig.latches.len(),
                 aig.bad_outputs.len(),
                 output.display()
             );
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Mcy { file, format } => {
+            let (proj, report) = mcy::run_mcy_file(&file)?;
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "MCY SUMMARY: score={:.1}% (killed={} [formal={}, sim={}], survived={}, equivalent={}, total={})",
+                    report.score_percent,
+                    report.killed,
+                    report.killed_formal,
+                    report.killed_sim,
+                    report.survived,
+                    report.equivalent,
+                    report.total
+                );
+            }
+            if let Some(min_pct) = proj.min_score {
+                if report.score_percent < min_pct {
+                    eprintln!(
+                        "FAIL — MCY mutation score {:.1}% is below min_score {:.1}%",
+                        report.score_percent, min_pct
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Eqy { file } => {
+            let (_, results) = eqy::run_eqy_file(&file)?;
+            let mut all_ok = true;
+            for r in &results {
+                match &r.outcome {
+                    ProveOutcome::Proved { k } => {
+                        println!("EQY [{}] PASS — EQUIVALENT (k={k})", r.partition);
+                    }
+                    ProveOutcome::Fail { property, step, .. } => {
+                        all_ok = false;
+                        println!(
+                            "EQY [{}] FAIL — NOT EQUIVALENT (`{property}` diverged at cycle {step})",
+                            r.partition
+                        );
+                    }
+                    other => {
+                        all_ok = false;
+                        println!("EQY [{}] UNKNOWN — {other:?}", r.partition);
+                    }
+                }
+            }
+            Ok(if all_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
         Commands::Inspect { src, format } => {
             let module = src.compile_raw()?;

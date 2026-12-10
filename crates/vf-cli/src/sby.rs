@@ -10,7 +10,7 @@ use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
 use vf_engine::live::{LiveConfig, LiveOutcome};
 use vf_engine::pdr::{run_pdr, PdrConfig};
 use vf_ir::passes::{
-    async2sync, chformal, clk2fflogic, has_multiple_clocks, sync_single_clock_props, ChformalAction,
+    async2sync, clk2fflogic, has_multiple_clocks, sync_single_clock_props, ChformalAction,
 };
 use vf_ir::{Module, PropertyKind};
 use vf_slang::{compile_to_ir, CompileOptions};
@@ -26,18 +26,21 @@ pub enum SbyMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SbyEngine {
-    SmtBmc { solver: String },
+    SmtBmc { solver: String, unique: bool },
     AbcPdr,
+    Btor { solver: vf_engine::btor_engine::BtorSolver },
 }
 
 #[derive(Debug, Clone)]
 pub enum ScriptPass {
     Chformal {
-        filter: Option<PropertyKind>,
+        filters: Vec<PropertyKind>,
+        prefix: Option<String>,
         action: ChformalAction,
     },
     Async2Sync,
     Clk2FfLogic,
+    Cutpoint(String),
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +142,14 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 inline_files.insert(fname, content);
                 continue;
             }
+            let expanded_lines = if matches!(sec_lower.as_str(), "options" | "engines" | "script" | "files") {
+                expand_pycode_blocks(lines, &task_name, &tags)?
+            } else {
+                lines.clone()
+            };
             match sec_lower.as_str() {
                 "options" => {
-                    for line in filter_section_lines(lines, &tags) {
+                    for line in filter_section_lines(&expanded_lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         match parts.as_slice() {
                             ["mode", "bmc"] => mode = SbyMode::Bmc,
@@ -170,7 +178,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "engines" => {
-                    for line in filter_section_lines(lines, &tags) {
+                    for line in filter_section_lines(&expanded_lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         if parts.is_empty() {
                             continue;
@@ -179,18 +187,47 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                             if !engines.contains(&SbyEngine::AbcPdr) {
                                 engines.push(SbyEngine::AbcPdr);
                             }
-                        } else if parts[0] == "smtbmc" || parts[0] == "btor" {
+                        } else if parts[0] == "btor" {
+                            let btor_kind = match parts.get(1).copied() {
+                                Some("pono") => Some(vf_engine::btor_engine::BtorSolver::PonoIc3ia),
+                                Some("avr") => Some(vf_engine::btor_engine::BtorSolver::Avr),
+                                Some("btormc") => Some(vf_engine::btor_engine::BtorSolver::Btormc),
+                                _ => None,
+                            };
+                            if let Some(bk) = btor_kind {
+                                let bin_name = match bk {
+                                    vf_engine::btor_engine::BtorSolver::PonoIc3ia
+                                    | vf_engine::btor_engine::BtorSolver::PonoKind => "pono",
+                                    vf_engine::btor_engine::BtorSolver::Avr => "avr",
+                                    _ => "btormc",
+                                };
+                                if vf_smt::solver::is_solver_available(bin_name) {
+                                    let eng = SbyEngine::Btor { solver: bk };
+                                    if !engines.contains(&eng) {
+                                        engines.push(eng);
+                                    }
+                                    continue;
+                                }
+                            }
+                            let eng = SbyEngine::SmtBmc {
+                                solver: "z3".to_string(),
+                                unique: false,
+                            };
+                            if !engines.contains(&eng) {
+                                engines.push(eng);
+                            }
+                        } else if parts[0] == "smtbmc" {
                             let mut solver = "z3".to_string();
+                            let mut unique = false;
                             for &tok in &parts[1..] {
-                                if tok == "z3"
+                                if tok == "--unique" {
+                                    unique = true;
+                                } else if tok == "z3"
                                     || tok == "bitwuzla"
                                     || tok == "cvc5"
                                 {
                                     solver = tok.to_string();
                                 } else if tok == "boolector" {
-                                    // Bitwuzla is the official SMT-LIB2 successor to Boolector
-                                    // (distro packages often ship legacy Boolector 1.5 which lacks
-                                    // incremental SMT-LIB2 `declare-const`/`set-option`).
                                     if vf_smt::solver::is_solver_available("bitwuzla") {
                                         solver = "bitwuzla".to_string();
                                     } else {
@@ -198,7 +235,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                                     }
                                 }
                             }
-                            let eng = SbyEngine::SmtBmc { solver };
+                            let eng = SbyEngine::SmtBmc { solver, unique };
                             if !engines.contains(&eng) {
                                 engines.push(eng);
                             }
@@ -206,7 +243,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "script" => {
-                    for line in filter_section_lines(lines, &tags) {
+                    for line in filter_section_lines(&expanded_lines, &tags) {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         if parts.is_empty() {
                             continue;
@@ -257,6 +294,13 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                             }
                             "async2sync" => passes.push(ScriptPass::Async2Sync),
                             "clk2fflogic" => passes.push(ScriptPass::Clk2FfLogic),
+                            "cutpoint" => {
+                                for &sig in &parts[1..] {
+                                    if !sig.starts_with('-') {
+                                        passes.push(ScriptPass::Cutpoint(sig.to_string()));
+                                    }
+                                }
+                            }
                             "chformal" => {
                                 if let Some(pass) = parse_chformal(&parts[1..]) {
                                     passes.push(pass);
@@ -267,7 +311,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                     }
                 }
                 "files" => {
-                    for line in filter_section_lines(lines, &tags) {
+                    for line in filter_section_lines(&expanded_lines, &tags) {
                         let line = line.trim();
                         if line.is_empty() {
                             continue;
@@ -301,6 +345,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
         if engines.is_empty() {
             engines.push(SbyEngine::SmtBmc {
                 solver: "z3".to_string(),
+                unique: false,
             });
         }
 
@@ -382,15 +427,22 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
         let _ = fs::remove_dir_all(d);
     }
 
-    // Apply requested script passes (`chformal`, `async2sync`, `clk2fflogic`).
+    // Apply requested script passes (`chformal`, `async2sync`, `clk2fflogic`, `cutpoint`).
     let mut applied_clk2ff = false;
     for pass in &cfg.passes {
         match pass {
-            ScriptPass::Chformal { filter, action } => chformal(&mut module, *filter, *action),
+            ScriptPass::Chformal {
+                filters,
+                prefix,
+                action,
+            } => vf_ir::passes::chformal_multi(&mut module, filters, prefix.as_deref(), *action),
             ScriptPass::Async2Sync => async2sync(&mut module),
             ScriptPass::Clk2FfLogic => {
                 clk2fflogic(&mut module);
                 applied_clk2ff = true;
+            }
+            ScriptPass::Cutpoint(sig) => {
+                vf_ir::passes::apply_cutpoint(&mut module, sig);
             }
         }
     }
@@ -569,14 +621,26 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
 fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutcome> {
     if cfg.engines.len() == 1 {
         return match &cfg.engines[0] {
-            SbyEngine::SmtBmc { solver } => run_kinduction(
-                module,
-                &ProveConfig {
+            SbyEngine::SmtBmc { solver, unique } => {
+                let pcfg = ProveConfig {
                     max_k: cfg.depth,
                     solver: solver.clone(),
+                };
+                if *unique {
+                    vf_engine::kind::run_kinduction_unique(module, &pcfg)
+                } else {
+                    run_kinduction(module, &pcfg)
+                }
+            }
+            SbyEngine::AbcPdr => run_pdr(module, &PdrConfig::default()),
+            SbyEngine::Btor { solver } => vf_engine::btor_engine::run_btor(
+                module,
+                &vf_engine::btor_engine::BtorConfig {
+                    solver: *solver,
+                    depth: cfg.depth,
+                    ..Default::default()
                 },
             ),
-            SbyEngine::AbcPdr => run_pdr(module, &PdrConfig::default()),
         };
     }
 
@@ -591,14 +655,33 @@ fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutc
         let cancel_clone = std::sync::Arc::clone(&cancel);
         handles.push(thread::spawn(move || {
             let res = match eng_clone {
-                SbyEngine::SmtBmc { solver } => vf_engine::kind::run_kinduction_cancellable(
-                    &m_clone,
-                    &ProveConfig { max_k: depth, solver },
-                    Some(cancel_clone),
-                ),
+                SbyEngine::SmtBmc { solver, unique } => {
+                    let pcfg = ProveConfig {
+                        max_k: depth,
+                        solver,
+                    };
+                    if unique {
+                        vf_engine::kind::run_kinduction_unique(&m_clone, &pcfg)
+                    } else {
+                        vf_engine::kind::run_kinduction_cancellable(
+                            &m_clone,
+                            &pcfg,
+                            Some(cancel_clone),
+                        )
+                    }
+                }
                 SbyEngine::AbcPdr => vf_engine::pdr::run_pdr_cancellable(
                     &m_clone,
                     &PdrConfig::default(),
+                    Some(cancel_clone),
+                ),
+                SbyEngine::Btor { solver } => vf_engine::btor_engine::run_btor_cancellable(
+                    &m_clone,
+                    &vf_engine::btor_engine::BtorConfig {
+                        solver,
+                        depth,
+                        ..Default::default()
+                    },
                     Some(cancel_clone),
                 ),
             };
@@ -631,7 +714,7 @@ fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutc
 
 fn first_smt_solver(engines: &[SbyEngine]) -> String {
     for e in engines {
-        if let SbyEngine::SmtBmc { solver } = e {
+        if let SbyEngine::SmtBmc { solver, .. } = e {
             return solver.clone();
         }
     }
@@ -704,23 +787,206 @@ fn filter_section_lines<'a>(lines: &'a [String], tags: &HashSet<String>) -> Vec<
 }
 
 fn parse_chformal(args: &[&str]) -> Option<ScriptPass> {
-    let mut filter = None;
+    let mut filters = Vec::new();
+    let mut prefix = None;
     let mut action = None;
     for &a in args {
         match a {
-            "-assert" => filter = Some(PropertyKind::Assert),
-            "-assume" => filter = Some(PropertyKind::Assume),
-            "-cover" => filter = Some(PropertyKind::Cover),
-            "-live" => filter = Some(PropertyKind::Live),
-            "-fair" => filter = Some(PropertyKind::Fair),
+            "-assert" => filters.push(PropertyKind::Assert),
+            "-assume" => filters.push(PropertyKind::Assume),
+            "-cover" => filters.push(PropertyKind::Cover),
+            "-live" => filters.push(PropertyKind::Live),
+            "-fair" => filters.push(PropertyKind::Fair),
             "-remove" => action = Some(ChformalAction::Remove),
             "-assert2assume" => action = Some(ChformalAction::Assert2Assume),
             "-assume2assert" => action = Some(ChformalAction::Assume2Assert),
             "-cover2assert" => action = Some(ChformalAction::Cover2Assert),
             "-live2fair" => action = Some(ChformalAction::Live2Fair),
             "-fair2live" => action = Some(ChformalAction::Fair2Live),
+            other if !other.starts_with('-') => {
+                prefix = Some(other.trim_start_matches("top/").to_string());
+            }
             _ => {}
         }
     }
-    action.map(|a| ScriptPass::Chformal { filter, action: a })
+    action.map(|a| ScriptPass::Chformal {
+        filters,
+        prefix,
+        action: a,
+    })
+}
+
+/// Evaluate SymbiYosys `--pycode-begin--` ... `--pycode-end--` blocks per task.
+/// Uses `python3` / `python` / `py -3` when installed, with a pure-Rust fallback evaluator for
+/// common `output(...)` / `if "..." in tags:` blocks so `.sby` files work even without Python.
+fn expand_pycode_blocks(
+    lines: &[String],
+    task_name: &str,
+    tags: &HashSet<String>,
+) -> Result<Vec<String>> {
+    if !lines.iter().any(|l| l.trim() == "--pycode-begin--") {
+        return Ok(lines.to_vec());
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "--pycode-begin--" {
+            i += 1;
+            let mut code = String::new();
+            while i < lines.len() && lines[i].trim() != "--pycode-end--" {
+                code.push_str(&lines[i]);
+                code.push('\n');
+                i += 1;
+            }
+            if i < lines.len() && lines[i].trim() == "--pycode-end--" {
+                i += 1;
+            }
+            let emitted = run_sby_pycode(&code, task_name, tags)?;
+            out.extend(emitted);
+        } else {
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn run_sby_pycode(code: &str, task_name: &str, tags: &HashSet<String>) -> Result<Vec<String>> {
+    let mut sorted_tags: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+    sorted_tags.sort_unstable();
+    let tags_json = serde_json::to_string(&sorted_tags)?;
+    let task_json = serde_json::to_string(task_name)?;
+    let wrapper = format!(
+        "import json, sys\n\
+         _out = []\n\
+         def output(s): _out.append(str(s))\n\
+         tags = set(json.loads({tags_json:?}))\n\
+         task = json.loads({task_json:?})\n\
+         exec(sys.stdin.read(), {{'tags': tags, 'task': task, 'output': output}})\n\
+         sys.stdout.write('\\n'.join(_out))\n"
+    );
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("python3", &["-c"]),
+        ("python", &["-c"]),
+        ("py", &["-3", "-c"]),
+    ];
+    for (bin, pre_args) in candidates {
+        if let Ok(mut child) = std::process::Command::new(bin)
+            .args(*pre_args)
+            .arg(&wrapper)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(code.as_bytes());
+            }
+            if let Ok(output) = child.wait_with_output() {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    return Ok(stdout.lines().map(|l| l.to_string()).collect());
+                }
+            }
+        }
+    }
+
+    // Pure-Rust fallback for standard SBY pycode idioms when Python is not on PATH:
+    // supports `if "<tag>" in tags:` / `elif ...:` / `else:` and `output("...")` / `output(f"...")`.
+    let mut out = Vec::new();
+    let mut active_indent: Option<usize> = None;
+    let mut branch_active = true;
+    let mut branch_taken = false;
+    for raw in code.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if let Some(ai) = active_indent {
+            if indent <= ai && !trimmed.starts_with("elif ") && !trimmed.starts_with("else:") {
+                active_indent = None;
+                branch_active = true;
+                branch_taken = false;
+            }
+        }
+        if let Some(cond_s) = trimmed.strip_prefix("if ").and_then(|s| s.strip_suffix(':')) {
+            active_indent = Some(indent);
+            branch_active = eval_simple_py_cond(cond_s, task_name, tags);
+            branch_taken = branch_active;
+            continue;
+        }
+        if let Some(cond_s) = trimmed.strip_prefix("elif ").and_then(|s| s.strip_suffix(':')) {
+            if branch_taken {
+                branch_active = false;
+            } else {
+                branch_active = eval_simple_py_cond(cond_s, task_name, tags);
+                branch_taken = branch_active;
+            }
+            continue;
+        }
+        if trimmed == "else:" {
+            branch_active = !branch_taken;
+            branch_taken = true;
+            continue;
+        }
+        if !branch_active {
+            continue;
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("output(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mut s = inner.trim();
+            let is_fstr = s.starts_with("f\"") || s.starts_with("f'");
+            if is_fstr {
+                s = &s[1..];
+            }
+            let unquoted = s
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                .unwrap_or(s);
+            let rendered = if is_fstr {
+                unquoted.replace("{task}", task_name)
+            } else {
+                unquoted.to_string()
+            };
+            out.push(rendered);
+        }
+    }
+    Ok(out)
+}
+
+fn eval_simple_py_cond(cond: &str, task_name: &str, tags: &HashSet<String>) -> bool {
+    let c = cond.trim();
+    if let Some((a, b)) = c.split_once(" and ") {
+        return eval_simple_py_cond(a, task_name, tags) && eval_simple_py_cond(b, task_name, tags);
+    }
+    if let Some((a, b)) = c.split_once(" or ") {
+        return eval_simple_py_cond(a, task_name, tags) || eval_simple_py_cond(b, task_name, tags);
+    }
+    if let Some(rest) = c.strip_prefix("not ") {
+        return !eval_simple_py_cond(rest, task_name, tags);
+    }
+    if let Some((lhs, rhs)) = c.split_once(" not in ") {
+        if rhs.trim() == "tags" {
+            let tok = lhs.trim().trim_matches(&['"', '\''][..]);
+            return !tags.contains(tok);
+        }
+    }
+    if let Some((lhs, rhs)) = c.split_once(" in ") {
+        if rhs.trim() == "tags" {
+            let tok = lhs.trim().trim_matches(&['"', '\''][..]);
+            return tags.contains(tok);
+        }
+    }
+    if let Some((lhs, rhs)) = c.split_once("==") {
+        if lhs.trim() == "task" {
+            return rhs.trim().trim_matches(&['"', '\''][..]) == task_name;
+        }
+    }
+    false
 }
