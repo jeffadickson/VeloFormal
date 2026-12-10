@@ -1,6 +1,6 @@
 # VeloFormal Examples
 
-Twenty-six self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0 Contract DSL vs traditional SVA, ZipCPU's formal verification corpus, real-world Questa Formal AXI suites & formally verified RISC / RISC-V CPUs (NERV, OpenTitan Ibex, ZipCPU), industry-standard formats, and reusable `vip/` QFL checkers.
+Forty-two self-contained, verified formal verification examples covering every SymbiYosys-class engine, Questa One / Questa Formal App (including ISO 26262 Fault Analysis, UPF PowerCheck, SLEC LPGC, APB Register Check, PropCheck Dead-End & AutoCheck FSM Livelock/Unreachable), `.vfc` v1.0/v1.1 Contract DSL & Cameo.Formal vs traditional SVA, ZipCPU's formal verification corpus, real-world Questa Formal AXI suites & formally verified RISC / RISC-V CPUs (NERV, OpenTitan Ibex, SERV, PicoRV32, ZipCPU), pure-Rust `vfe-rs` / `vfe-cpp` / `vfe-cs` parity suites, industry-standard formats, and reusable `vip/` QFL checkers.
 
 All examples are executed continuously in CI via [`examples_suite.rs`](../crates/vf-cli/tests/examples_suite.rs), [`dsl_and_standards.rs`](../crates/vf-cli/tests/dsl_and_standards.rs), [`flagship_tracks.rs`](../crates/vf-cli/tests/flagship_tracks.rs), [`questa_deep_gaps.rs`](../crates/vf-cli/tests/questa_deep_gaps.rs), [`agentic_formal.rs`](../crates/vf-cli/tests/agentic_formal.rs), [`silicon_gauntlet.rs`](../crates/vf-cli/tests/silicon_gauntlet.rs), [`v1_platform_suite.rs`](../crates/vf-cli/tests/v1_platform_suite.rs), [`zipcpu_formal.rs`](../crates/vf-cli/tests/zipcpu_formal.rs), and [`questa_and_risc_cpus.rs`](../crates/vf-cli/tests/questa_and_risc_cpus.rs).
 
@@ -35,6 +35,19 @@ All examples are executed continuously in CI via [`examples_suite.rs`](../crates
 | 27 | [`27_industry_silicon_formal_benchmarks`](27_industry_silicon_formal_benchmarks/) | Industry Silicon Formal Benchmarks: OpenTitan JasperGold FPV (`prim_secded_39_32` ECC + `prim_arbiter_ppc`), `YosysHQ/picorv32` (3,040 LOC), `olofk/serv` bit-serial RISC-V CPU, ETH Zurich PULP `common_cells` (`cc_lzc`, Gray bijection/Hamming-1, `cc_fifo`), `ZipCPU/wb2axip` `axil2apb` bridge + Xilinx Vivado `xlnxdemo` bug hunt | All 5 targets verified (`PROVED`, `NON-VACUOUS`, `AUDIT TRUSTWORTHY`, Xilinx Vivado bug caught @ cycle 6) |
 | 28 | [`28_extended_silicon_and_vfc_v1_1`](28_extended_silicon_and_vfc_v1_1/) | Extended Open-Source Silicon Benchmarks & `.vfc` v1.1 Showcase (`initstate`, `let`, `lemma`, `forall`, `>>>`, `zext`, `{N{...}}`, `ensure ... on <event>:`): Google/XLSynth `bedrock-rtl`, `ZipCPU/wbuart32` (`ufifo` + `txuartlite`), OpenHW `cv32e40p` (`popcnt`, `ff_one`, full 5-file `alu`), & `ZipCPU/div.v` v1.1 | All 4 suites verified (`PROVED`, `SBY PASS`, `NON-VACUOUS`, `AUDIT TRUSTWORTHY`, 100% mutation on `popcnt`) |
 | 29 | [`29_crypto_streaming_and_sby_benchmarks`](29_crypto_streaming_and_sby_benchmarks/) | Crypto, AXI-Stream, OpenTitan Security Primitives & YosysHQ SBY Official Benchmarks: `alexforencich/verilog-axis` (`axis_register`, `axis_broadcast`), `secworks/aes` (FIPS-197 `aes_sbox` & `aes_inv_sbox` bijectivity / no-fixed-points), OpenTitan (`prim_fifo_sync`, `prim_onehot_enc`, `prim_onehot_check`), & `YosysHQ/sby` official puzzles + FIFO | All 4 suites verified (`PROVED`, `SBY PASS`, `NON-VACUOUS`, 101-cycle FIFO cover) |
+| 30 | [`30_ecc_rvc_arbiter_and_crypto_formal`](30_ecc_rvc_arbiter_and_crypto_formal/) | OpenTitan SECDED ECC, Ibex RVC compressed decoder, PULP bit-ops (`lzc`/`popcount`), Forencich RR arbiter & Secworks ChaCha20 quarter-round (`.vfc` v1.1) | All 5 suites `PROVED` |
+| 31 | [`31_litex_serv_axil_and_crc_formal`](31_litex_serv_axil_and_crc_formal/) | LiteX / SERV RISC-V ALU & compressed decoder, 5-channel AXI4-Lite register slice & IEEE 802.3 Ethernet CRC32 (`.vfc` v1.1) | All 3 suites `PROVED` |
+| 32 | [`32_forencich_silicon_suite`](32_forencich_silicon_suite/) | Alex Forencich production FPGA/ASIC silicon suite (`axil_ram`, `axis_demux`/`cobs`, `uart_tx`/`rx`, `i2c_master`, `axis_eth_fcs`) | All 5 suites `PROVED` |
+| 33 | [`33_wb2axip_gray_blake2s_and_cam_formal`](33_wb2axip_gray_blake2s_and_cam_formal/) | ZipCPU `wb2axip` (`sfifo`/`wbarbiter`), PULP 16-bit Gray-code bijection/Hamming-1, Secworks BLAKE2s G, OpenTitan PPC arbiter & Forencich CAM | All 5 suites `PROVED` |
+| 34 | [`34_native_sby_sva_and_formal_compat`](34_native_sby_sva_and_formal_compat/) | 100% Native Upstream `.sby` & IEEE 1800 SVA compatibility (ZipCPU `wb2axip`, YosysHQ `fib.sby` unbounded `mode live` & `indinv`, OpenTitan concurrent SVA — zero `.vfc`) | All 3 suites `PASS` / `PROVED` |
+| 35 | [`35_native_vs_vfc_gap_hunt`](35_native_vs_vfc_gap_hunt/) | Head-to-head Native Upstream Formal vs `.vfc` v1.1 (`wbarbiter`, `axilgpio`, OpenTitan `prim_arbiter_ppc`) | All 3 dual-verified `PROVED` |
+| 36 | [`36_opentitan_native_reset_and_zipcpu_bridges`](36_opentitan_native_reset_and_zipcpu_bridges/) | `veloformal prove --reset` on uninitialized-reg OpenTitan native SVA (`prim_fifo_sync`, `prim_onehot_check`) & ZipCPU AXI4-Lite/APB bridges | All 4 dual-verified `PROVED` |
+| 37 | [`37_bridges_security_counters_and_false_loop_hunt`](37_bridges_security_counters_and_false_loop_hunt/) | AXI4-Lite↔Wishbone bridges (`axilrd2wbsp`, `axilwr2wbsp`), OpenTitan `prim_count` & `prim_crc32`, ZipCPU `axisbroadcast` | All 5 verified `PROVED` |
+| 38 | [`38_triple_native_vfc_and_cameo_formal`](38_triple_native_vfc_and_cameo_formal/) | Triple-mode verification: Native SVA vs `.vfc` v1.1 vs Cameo.Formal (`.cameo`) on OpenTitan `prim_arbiter_tree`, `prim_ascon_round`, ZipCPU `axilsafety` & `axisswitch` | All 4 triple-verified `PROVED` |
+| 39 | [`39_rust_frontend_interconnect_10`](39_rust_frontend_interconnect_10/) | Pure-Rust `vfe-rs` frontend 10-target Interconnect & AXI-Stream gauntlet (Native + `.vfc` + `.cameo`) | All 10 targets `PROVED` |
+| 40 | [`40_rust_frontend_security_pulp_10`](40_rust_frontend_security_pulp_10/) | Pure-Rust `vfe-rs` frontend 10-target OpenTitan security & PULP `common_cells` suite (`.vfc` + `.cameo`) | All 10 targets `PROVED` |
+| 41 | [`41_rust_frontend_riscv_axi_10`](41_rust_frontend_riscv_axi_10/) | Pure-Rust `vfe-rs` frontend 10-target SERV RISC-V, AXI4 & telemetry suite (`.vfc` + `.cameo`) | All 10 targets `PROVED` |
+| 42 | [`42_questa_sva_and_yosys_l2s_parity`](42_questa_sva_and_yosys_l2s_parity/) | Questa IEEE 1800 SVA (`throughout`, `accept_on`/`reject_on`, `first_match`, `intersect`, `within`, `#=#`, multi-step consequents across `rust`/`cpp`/`csharp`), unbounded `.sby` `mode live` (`l2s` + COI), bit-accurate X-Check shift/div0, & Questa `.do` Tcl `$var`/`\` | `PROVED`, `SBY [live] PASS` (unbounded), `X-FREE` & `X-LEAK` |
 
 ## Commands
 
@@ -128,6 +141,13 @@ veloformal audit examples/25_zipcpu_formal/12_pitfalls/contradiction.v
 veloformal compose examples/25_zipcpu_formal/12_pitfalls/skynet.v --top cyberdyne_systems --no-formal \
     --spec examples/25_zipcpu_formal/12_pitfalls/cyberdyne.vfc \
     --sub determine_fate_of_humanity=examples/25_zipcpu_formal/12_pitfalls/skynet.v:skynet:examples/25_zipcpu_formal/12_pitfalls/skynet.vfc
+
+# 42: Questa IEEE 1800 SVA (`throughout`/`accept_on`/`reject_on`/`first_match`), Unbounded SBY `mode live` (`l2s`), Bit-Accurate X-Check & Questa `.do` Tcl
+veloformal prove examples/42_questa_sva_and_yosys_l2s_parity/tx_burst_sva.sv --frontend rust
+veloformal bmc   examples/42_questa_sva_and_yosys_l2s_parity/tx_burst_sva_buggy.sv --depth 6
+veloformal sby   examples/42_questa_sva_and_yosys_l2s_parity/fair_arbiter_l2s.sby
+veloformal xcheck examples/42_questa_sva_and_yosys_l2s_parity/xcheck_alu_shift.sv --target aligned_lsb
+veloformal tcl   examples/42_questa_sva_and_yosys_l2s_parity/questa_tcl_parity.do
 
 # Scalability & Sign-Off Coverage (Portfolio, Case-Splitting, COI Cache, Proof Core, Mutation Testing)
 veloformal prove tests/verilog/pdr_non_inductive.sv --engine portfolio --cache-dir .vf-cache
