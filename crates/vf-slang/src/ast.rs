@@ -219,6 +219,10 @@ pub enum AssertionExpr {
     Unary {
         op: String,
         expr: Box<AssertionExpr>,
+        #[serde(default)]
+        range_min: Option<u32>,
+        #[serde(default)]
+        range_max: Option<u32>,
     },
     Binary {
         op: String,

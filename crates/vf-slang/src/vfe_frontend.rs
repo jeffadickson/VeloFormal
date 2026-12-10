@@ -2594,9 +2594,17 @@ impl<'a> UhdmToAst<'a> {
                             _ => "Not",
                         };
                         let inner = self.lower_assertion_expr(ops[0], prefix);
+                        let (range_min, range_max) = if ops.len() >= 2 {
+                            let (lo, hi) = self.extract_sva_range(ops[1], prefix);
+                            (Some(lo as u32), hi.map(|v| v as u32))
+                        } else {
+                            (None, None)
+                        };
                         AssertionExpr::Unary {
                             op: op_name.to_string(),
                             expr: Box::new(inner),
+                            range_min,
+                            range_max,
                         }
                     }
                     VPI_STRONG_OP | VPI_WEAK_OP if !ops.is_empty() => {

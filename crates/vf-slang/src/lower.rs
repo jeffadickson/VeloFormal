@@ -1678,17 +1678,83 @@ impl Lowerer {
                 }
                 Ok(())
             }
-            AssertionExpr::Unary { op, expr } => match op.as_str() {
+            AssertionExpr::Unary {
+                op,
+                expr,
+                range_min,
+                range_max,
+            } => match op.as_str() {
                 "Always" | "SAlways" => {
-                    self.lower_concurrent_assert(assert_kind, expr, guard, env, loc)
+                    if let (Some(lo), Some(hi)) = (*range_min, *range_max) {
+                        // Bounded `always [lo:hi] expr`: `expr` must hold on EVERY cycle `lo..=hi` after `guard`!
+                        let mut cur_g = guard;
+                        for step in 0..=hi {
+                            if step > 0 {
+                                cur_g = self.make_sva_delay_reg(cur_g);
+                            }
+                            if step >= lo {
+                                self.lower_concurrent_assert(assert_kind, expr, cur_g, env, loc)?;
+                            }
+                        }
+                        Ok(())
+                    } else if let Some(lo) = *range_min {
+                        let mut cur_g = guard;
+                        for _ in 0..lo {
+                            cur_g = self.make_sva_delay_reg(cur_g);
+                        }
+                        self.lower_concurrent_assert(assert_kind, expr, cur_g, env, loc)
+                    } else {
+                        self.lower_concurrent_assert(assert_kind, expr, guard, env, loc)
+                    }
                 }
                 "Eventually" | "SEventually" => {
+                    if let (Some(lo), Some(hi)) = (*range_min, *range_max) {
+                        // Bounded `eventually [lo:hi] expr` / `s_eventually [lo:hi] expr`:
+                        // `expr` must hold on AT LEAST ONE cycle in `lo..=hi` after `guard`!
+                        let target = self.lower_assertion_bool(expr, env)?;
+                        let d_min = lo as usize;
+                        let d_max = hi.max(lo) as usize;
+                        let mut prev_trig = guard;
+                        let mut prev_met = if d_min == 0 {
+                            target
+                        } else {
+                            self.module.c_bool(false)
+                        };
+                        if d_max == 0 {
+                            let en = self.apply_disable(guard);
+                            self.add_property(assert_kind, target, en, loc);
+                        } else {
+                            for slot in 1..=d_max {
+                                let slot_trig = self.make_sva_delay_reg(prev_trig);
+                                let slot_prev_met = self.make_sva_delay_reg(prev_met);
+                                let met_now = if slot >= d_min {
+                                    self.module.logic_or(slot_prev_met, target)
+                                } else {
+                                    slot_prev_met
+                                };
+                                if slot == d_max {
+                                    let en = self.apply_disable(slot_trig);
+                                    self.add_property(assert_kind, met_now, en, loc);
+                                } else {
+                                    prev_trig = slot_trig;
+                                    prev_met = met_now;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     let c = self.lower_assertion_bool(expr, env)?;
                     let mapped_kind = match assert_kind {
                         "assume" => "fair",
                         _ => "live",
                     };
-                    let en = self.apply_disable(guard);
+                    let mut eff_guard = guard;
+                    if let Some(lo) = *range_min {
+                        for _ in 0..lo {
+                            eff_guard = self.make_sva_delay_reg(eff_guard);
+                        }
+                    }
+                    let en = self.apply_disable(eff_guard);
                     let is_unconditional = matches!(
                         &self.module.expr(en).kind,
                         ExprKind::Const(cb) if cb.is_all_ones()
@@ -1722,7 +1788,11 @@ impl Lowerer {
                     Ok(())
                 }
                 "Nexttime" | "SNexttime" | "NextTime" | "SNextTime" => {
-                    let next_guard = self.make_sva_delay_reg(guard);
+                    let steps = range_min.unwrap_or(1) as usize;
+                    let mut next_guard = guard;
+                    for _ in 0..steps {
+                        next_guard = self.make_sva_delay_reg(next_guard);
+                    }
                     self.lower_concurrent_assert(assert_kind, expr, next_guard, env, loc)
                 }
                 "Not" => {
@@ -2182,7 +2252,7 @@ impl Lowerer {
             AssertionExpr::FirstMatch { expr } | AssertionExpr::StrongWeak { expr } => {
                 self.lower_assertion_bool(expr, env)
             }
-            AssertionExpr::Unary { op, expr } if op == "Not" => {
+            AssertionExpr::Unary { op, expr, .. } if op == "Not" => {
                 let c = self.lower_assertion_bool(expr, env)?;
                 Ok(self.module.logic_not(c))
             }
@@ -5545,18 +5615,26 @@ mod tests {
             AssertionExpr::Unary {
                 op: "Always".into(),
                 expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                range_min: None,
+                range_max: None,
             },
             AssertionExpr::Unary {
                 op: "Eventually".into(),
                 expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                range_min: None,
+                range_max: None,
             },
             AssertionExpr::Unary {
                 op: "Nexttime".into(),
                 expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                range_min: None,
+                range_max: None,
             },
             AssertionExpr::Unary {
                 op: "Not".into(),
                 expr: Box::new(AssertionExpr::Simple { expr: cond_s.clone(), repetition: None }),
+                range_min: None,
+                range_max: None,
             },
             AssertionExpr::Binary {
                 op: "OverlappedImplication".into(),

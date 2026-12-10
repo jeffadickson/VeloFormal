@@ -315,6 +315,9 @@ enum Commands {
         /// Low-Power Clock Gating (LPGC) / observability condition (compare only when true)
         #[arg(long)]
         valid_cond: Option<String>,
+        /// Synchronized internal cutpoint signal(s) for compositional SLEC equivalence checking
+        #[arg(long = "cutpoint")]
+        cutpoints: Vec<String>,
         /// Maximum k-induction depth
         #[arg(long, default_value_t = 20)]
         depth: usize,
@@ -1467,6 +1470,7 @@ fn run() -> Result<ExitCode> {
             outputs,
             ignore_outputs,
             valid_cond,
+            cutpoints,
             depth,
             solver,
             vcd: vcd_path,
@@ -1503,6 +1507,7 @@ fn run() -> Result<ExitCode> {
                     outputs,
                     ignore_outputs,
                     valid_cond,
+                    cutpoints,
                 },
             )?;
             match outcome {
@@ -2236,6 +2241,7 @@ fn run() -> Result<ExitCode> {
                 &raw,
                 &CdcConfig {
                     gray_signals,
+                    dmux_checks: Vec::new(),
                     sdc: sdc_constraints,
                     depth,
                     solver,

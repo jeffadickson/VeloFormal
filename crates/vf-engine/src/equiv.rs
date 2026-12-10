@@ -340,6 +340,10 @@ pub struct SlecConfig {
     pub ignore_outputs: Vec<String>,
     /// Optional Low-Power Clock Gating (LPGC) / observability condition (compare outputs only when true).
     pub valid_cond: Option<String>,
+    /// Optional synchronized cutpoint signal names (Questa SLEC / EQY compositional equivalence):
+    /// replaces matching internal drivers on both `gold` and `gate` with a shared symbolic input,
+    /// AND asserts that the original cutpoint drivers are themselves equivalent!
+    pub cutpoints: Vec<String>,
 }
 
 impl Default for SlecConfig {
@@ -356,6 +360,7 @@ impl Default for SlecConfig {
             outputs: Vec::new(),
             ignore_outputs: Vec::new(),
             valid_cond: None,
+            cutpoints: Vec::new(),
         }
     }
 }
@@ -385,6 +390,72 @@ pub fn parse_reset_spec(spec: &str) -> Result<(String, u64)> {
 /// output filtering, and LPGC observability qualifier.
 pub fn build_slec_miter(gold: &Module, gate: &Module, cfg: &SlecConfig) -> Result<Module> {
     let mut miter = build_miter_filtered(gold, gate, &cfg.outputs, &cfg.ignore_outputs)?;
+
+    // 0. Optional Synchronized Cutpoints (Questa SLEC compositional equivalence):
+    // For each cutpoint signal `sig`, save the original `gold.<sig>` and `gate.<sig>` drivers,
+    // assert that the cutpoint drivers themselves are equivalent, and replace BOTH `gold.<sig>`
+    // and `gate.<sig>` with a shared free symbolic `AnySeq` input so downstream logic is proved
+    // independently of the upstream cone!
+    if !cfg.cutpoints.is_empty() {
+        let one_cp = miter.c_bool(true);
+        for cp in &cfg.cutpoints {
+            let gname = format!("gold.{cp}");
+            let tname = format!("gate.{cp}");
+            let Some(gsid) = miter.find_signal(&gname) else {
+                bail!("SLEC cutpoint '{cp}' not found in gold module");
+            };
+            let Some(tsid) = miter.find_signal(&tname) else {
+                bail!("SLEC cutpoint '{cp}' not found in gate module");
+            };
+            let gw = miter.signal(gsid).width;
+            let tw = miter.signal(tsid).width;
+            if gw != tw {
+                bail!("SLEC cutpoint '{cp}' width mismatch: gold={gw} vs gate={tw}");
+            }
+            let signed = miter.signal(gsid).signed;
+            // Create shadow wire capturing each side's original driver for equivalence assertion,
+            // and drive both `gold.<cp>` and `gate.<cp>` from one shared `AnySeq` cutpoint!
+            let g_drv = miter.add_signal(format!("$slec_cp_gold_{cp}"), gw, signed, SignalKind::Wire);
+            let t_drv = miter.add_signal(format!("$slec_cp_gate_{cp}"), tw, signed, SignalKind::Wire);
+            for ca in &mut miter.comb {
+                if ca.signal == gsid {
+                    ca.signal = g_drv;
+                } else if ca.signal == tsid {
+                    ca.signal = t_drv;
+                }
+            }
+            for ff in &mut miter.ffs {
+                if ff.signal == gsid {
+                    ff.signal = g_drv;
+                } else if ff.signal == tsid {
+                    ff.signal = t_drv;
+                }
+            }
+            let shared_cp =
+                miter.add_signal(format!("$slec_cp_in_{cp}"), gw, signed, SignalKind::AnySeq);
+            let cp_e = miter.sig_expr(shared_cp);
+            miter.comb.push(CombAssign {
+                signal: gsid,
+                value: cp_e,
+            });
+            miter.comb.push(CombAssign {
+                signal: tsid,
+                value: cp_e,
+            });
+            let ge = miter.sig_expr(g_drv);
+            let te = miter.sig_expr(t_drv);
+            let eq = miter.eq(ge, te, false);
+            miter.properties.push(Property {
+                name: format!("equiv_cutpoint_{cp}"),
+                kind: PropertyKind::Assert,
+                cond: eq,
+                en: one_cp,
+                source: None,
+            });
+        }
+        miter.topo_sort_comb().map_err(|e| anyhow::anyhow!(e))?;
+    }
+
     let max_lat = cfg.latency_gold.max(cfg.latency_gate);
     let rst_cycles = if cfg.reset.is_some() {
         cfg.reset_cycles.max(1)

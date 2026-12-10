@@ -142,10 +142,27 @@ fn extract_flag_clocks(line: &str, flag: &str) -> Vec<String> {
     }
 }
 
+/// Formal DMUX / handshake CDC data-stability check specification:
+/// proves that whenever `en_sig` is asserted, `data_sig` remains stable (`data == $past(data)`).
+#[derive(Debug, Clone)]
+pub struct CdcDmuxCheck {
+    pub en_sig: String,
+    pub data_sig: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DmuxResult {
+    pub en_sig: String,
+    pub data_sig: String,
+    pub status: GrayStatus,
+}
+
 #[derive(Debug, Clone)]
 pub struct CdcConfig {
     /// Signals that should be formally verified to be Gray-coded (`popcount(s ^ $past(s)) <= 1`).
     pub gray_signals: Vec<String>,
+    /// Optional formal DMUX / handshake data-stability protocol checks (`en => $stable(data)`).
+    pub dmux_checks: Vec<CdcDmuxCheck>,
     /// Optional SDC timing/clock-group/false-path constraints.
     pub sdc: Option<SdcConstraints>,
     pub depth: usize,
@@ -157,6 +174,7 @@ impl Default for CdcConfig {
     fn default() -> Self {
         Self {
             gray_signals: Vec::new(),
+            dmux_checks: Vec::new(),
             sdc: None,
             depth: 15,
             solver: "z3".to_string(),
@@ -201,6 +219,7 @@ pub struct CdcReport {
     pub clock_domains: Vec<String>,
     pub findings: Vec<CdcFinding>,
     pub gray_results: Vec<GrayResult>,
+    pub dmux_results: Vec<DmuxResult>,
 }
 
 /// Questa CDC / RDC equivalent:
@@ -535,9 +554,10 @@ pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
         }
     }
 
-    // 2. Formal Gray-code checks (`popcount(sig ^ $past(sig)) <= 1`).
+    // 2. Formal Gray-code checks (`popcount(sig ^ $past(sig)) <= 1`) & DMUX stability checks.
     let mut gray_results = Vec::new();
-    if !cfg.gray_signals.is_empty() {
+    let mut dmux_results = Vec::new();
+    if !cfg.gray_signals.is_empty() || !cfg.dmux_checks.is_empty() {
         let mut prepared = raw.clone();
         if vf_ir::passes::has_multiple_clocks(&prepared) {
             vf_ir::passes::clk2fflogic(&mut prepared);
@@ -554,12 +574,21 @@ pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
                 status,
             });
         }
+        for dmux in &cfg.dmux_checks {
+            let status = verify_dmux_stability(&prepared, &dmux.en_sig, &dmux.data_sig, cfg)?;
+            dmux_results.push(DmuxResult {
+                en_sig: dmux.en_sig.clone(),
+                data_sig: dmux.data_sig.clone(),
+                status,
+            });
+        }
     }
 
     Ok(CdcReport {
         clock_domains,
         findings,
         gray_results,
+        dmux_results,
     })
 }
 
@@ -787,6 +816,101 @@ fn verify_gray_code(base: &Module, sig_name: &str, cfg: &CdcConfig) -> Result<Gr
         name: format!("gray_code_{sig_name}"),
         kind: PropertyKind::Assert,
         cond: onehot0,
+        en,
+        source: None,
+    });
+    vf_ir::passes::coi_prune(&mut m);
+
+    match run_kinduction(
+        &m,
+        &ProveConfig {
+            max_k: cfg.depth.min(8),
+            solver: cfg.solver.clone(),
+        },
+    )? {
+        ProveOutcome::Proved { .. } => Ok(GrayStatus::Proved),
+        ProveOutcome::Fail { step, trace, .. } => Ok(GrayStatus::Fail { step, trace }),
+        ProveOutcome::AssumptionsUnsat { .. } => Ok(GrayStatus::Unknown),
+        ProveOutcome::Unknown { .. } if cfg.use_pdr => match run_pdr(
+            &m,
+            &PdrConfig {
+                smt_solver: cfg.solver.clone(),
+                ..Default::default()
+            },
+        ) {
+            Ok(ProveOutcome::Proved { .. }) => Ok(GrayStatus::Proved),
+            Ok(ProveOutcome::Fail { step, trace, .. }) => Ok(GrayStatus::Fail { step, trace }),
+            _ => Ok(GrayStatus::Unknown),
+        },
+        ProveOutcome::Unknown { .. } => Ok(GrayStatus::Unknown),
+    }
+}
+
+/// Formal Questa CDC DMUX / handshake data-stability protocol check:
+/// proves that whenever qualifier `en_sig` is asserted (after reset), `data_sig` stays stable
+/// (`data_sig == $past(data_sig)`) across the capture edge so multi-bit CDC data cannot glitch!
+fn verify_dmux_stability(
+    base: &Module,
+    en_sig_name: &str,
+    data_sig_name: &str,
+    cfg: &CdcConfig,
+) -> Result<GrayStatus> {
+    let mut m = base.clone();
+    m.properties.retain(|p| p.kind == PropertyKind::Assume);
+
+    let en_sid = m
+        .find_signal(en_sig_name)
+        .ok_or_else(|| anyhow!("cdc dmux qualifier signal '{en_sig_name}' not found"))?;
+    let data_sid = m
+        .find_signal(data_sig_name)
+        .ok_or_else(|| anyhow!("cdc dmux data signal '{data_sig_name}' not found"))?;
+    let w = m.signal(data_sid).width;
+    let cur_data = m.sig_expr(data_sid);
+    let en_raw = m.sig_expr(en_sid);
+    let en_b = m.to_bool(en_raw);
+
+    let prev_data_sig = m.add_signal(format!("$dmux_prev_{data_sig_name}"), w, false, SignalKind::Reg);
+    m.ffs.push(Ff {
+        signal: prev_data_sig,
+        next: cur_data,
+        init: None,
+        clock: None,
+        async_reset: None,
+    });
+    let prev_data = m.sig_expr(prev_data_sig);
+
+    let valid_sig = m.add_signal("$dmux_valid", 1, false, SignalKind::Reg);
+    m.signal_mut(valid_sig).init = Some(ConstBits::zero(1));
+    let one_b = m.c_bool(true);
+    let mut not_rst = one_b;
+    for cand in [
+        "rst", "rst_n", "rst_i", "rst_ni", "reset", "reset_n", "resetn", "aresetn", "presetn",
+    ] {
+        if let Some(rsid) = m.find_signal(cand) {
+            if m.signal(rsid).kind == SignalKind::Input && m.signal(rsid).width == 1 {
+                let low = cand.ends_with("_n") || cand.ends_with("_ni") || cand.ends_with("resetn");
+                let re = m.sig_expr(rsid);
+                let ok = if low { re } else { m.logic_not(re) };
+                not_rst = m.logic_and(not_rst, ok);
+            }
+        }
+    }
+    m.ffs.push(Ff {
+        signal: valid_sig,
+        next: not_rst,
+        init: Some(ConstBits::zero(1)),
+        clock: None,
+        async_reset: None,
+    });
+    let valid_e = m.sig_expr(valid_sig);
+    let g1 = m.logic_and(valid_e, not_rst);
+    let en = m.logic_and(g1, en_b);
+    let stable = m.eq(cur_data, prev_data, false);
+
+    m.properties.push(Property {
+        name: format!("dmux_stable_{en_sig_name}_{data_sig_name}"),
+        kind: PropertyKind::Assert,
+        cond: stable,
         en,
         source: None,
     });

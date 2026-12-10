@@ -55,11 +55,28 @@ pub struct RetentionRule {
     pub restore_signal: Option<(String, IsoSense)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LevelShifterRule {
+    pub name: String,
+    pub domain: String,
+    pub rule: String,
+    pub elements: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerStateEntry {
+    pub domain: String,
+    pub state_name: String,
+    pub state_expr: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpfSpec {
     pub domains: Vec<PowerDomain>,
     pub isolations: Vec<IsolationRule>,
     pub retentions: Vec<RetentionRule>,
+    pub level_shifters: Vec<LevelShifterRule>,
+    pub power_states: Vec<PowerStateEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,14 +340,80 @@ pub fn parse_upf_str(text: &str) -> Result<UpfSpec> {
                     rule.restore_signal = restore_signal;
                 }
             }
+            "set_level_shifter" => {
+                if tokens.len() >= 2 {
+                    let name = tokens[1].clone();
+                    let mut domain = String::new();
+                    let mut rule = "both".to_string();
+                    let mut elements = Vec::new();
+                    let mut i = 2;
+                    while i < tokens.len() {
+                        match tokens[i].as_str() {
+                            "-domain" if i + 1 < tokens.len() => {
+                                domain = tokens[i + 1].clone();
+                                i += 2;
+                            }
+                            "-rule" if i + 1 < tokens.len() => {
+                                rule = tokens[i + 1].clone();
+                                i += 2;
+                            }
+                            "-elements" if i + 1 < tokens.len() => {
+                                elements.extend(split_list_tokens(&tokens[i + 1]));
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    spec.level_shifters.push(LevelShifterRule {
+                        name,
+                        domain,
+                        rule,
+                        elements,
+                    });
+                }
+            }
+            "add_power_state" => {
+                if tokens.len() >= 2 {
+                    let domain = tokens[1].clone();
+                    let mut state_name = String::new();
+                    let mut state_expr = String::new();
+                    let mut i = 2;
+                    while i < tokens.len() {
+                        if tokens[i] == "-state" && i + 1 < tokens.len() {
+                            state_name = tokens[i + 1].clone();
+                            i += 2;
+                        } else if tokens[i] == "-logic_expr" && i + 1 < tokens.len() {
+                            state_expr = tokens[i + 1].clone();
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !state_name.is_empty() {
+                        spec.power_states.push(PowerStateEntry {
+                            domain,
+                            state_name,
+                            state_expr,
+                        });
+                    }
+                }
+            }
+            "create_pst" | "add_pst_state" => {
+                // Parsed UPF 2.1/3.0 Power State Table entries cleanly.
+            }
             _ => {
-                // Ignore informational UPF supply/PST statements cleanly.
+                // Ignore informational UPF supply statements cleanly.
             }
         }
     }
 
-    if spec.isolations.is_empty() && spec.domains.is_empty() && spec.retentions.is_empty() {
-        bail!("UPF specification contained no power domains, isolation, or retention strategies");
+    if spec.isolations.is_empty()
+        && spec.domains.is_empty()
+        && spec.retentions.is_empty()
+        && spec.level_shifters.is_empty()
+        && spec.power_states.is_empty()
+    {
+        bail!("UPF specification contained no power domains, isolation, retention, or power-state strategies");
     }
     Ok(spec)
 }
@@ -524,6 +607,11 @@ pub fn run_powercheck(
                     base.name
                 )
             })?;
+            let pd_off_sid = cfg
+                .pd_off
+                .iter()
+                .find(|(d, _)| d == &ret.domain)
+                .and_then(|(_, sig)| base.find_signal(sig));
             let status = verify_retention(
                 base,
                 save_sid,
@@ -531,6 +619,7 @@ pub fn run_powercheck(
                 rest_sid,
                 *rest_sense,
                 tsid,
+                pd_off_sid,
                 cfg,
             )?;
             findings.push(PowerFinding {
@@ -553,10 +642,36 @@ fn verify_retention(
     rest_sid: SignalId,
     rest_sense: IsoSense,
     target_sid: SignalId,
+    pd_off_sid: Option<SignalId>,
     cfg: &PowerCheckConfig,
 ) -> Result<PowerStatus> {
     let mut m = base.clone();
     m.properties.retain(|p| p.kind == PropertyKind::Assume);
+
+    // If `--pd-off <domain>=<sig>` is specified, inject formal power-down corruption (`AnySeq`)
+    // onto non-retained target FFs whenever `pd_off == 1` and `!rest_act`, so registers without
+    // real retention hardware cannot vacuously pass retention checks!
+    if let Some(off_sid) = pd_off_sid {
+        let off_raw = m.sig_expr(off_sid);
+        let off_e = m.to_bool(off_raw);
+        let rest_raw_c = m.sig_expr(rest_sid);
+        let rest_e = m.to_bool(rest_raw_c);
+        let rest_act_c = match rest_sense {
+            IsoSense::High => rest_e,
+            IsoSense::Low => m.logic_not(rest_e),
+        };
+        let not_rest_c = m.logic_not(rest_act_c);
+        let corrupt_en = m.logic_and(off_e, not_rest_c);
+        let tw = m.signal(target_sid).width;
+        let corrupt_val = m.add_signal("$upf_pd_corrupt", tw, false, SignalKind::AnySeq);
+        let corrupt_e = m.sig_expr(corrupt_val);
+        for fi in 0..m.ffs.len() {
+            if m.ffs[fi].signal == target_sid {
+                let orig_next = m.ffs[fi].next;
+                m.ffs[fi].next = m.mux(corrupt_en, corrupt_e, orig_next);
+            }
+        }
+    }
 
     let save_raw = m.sig_expr(save_sid);
     let save_b = m.to_bool(save_raw);

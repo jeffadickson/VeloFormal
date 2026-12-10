@@ -56,6 +56,15 @@ impl AccessPolicy {
 }
 
 #[derive(Debug, Clone)]
+pub struct RegFieldSpec {
+    pub name: String,
+    pub bit_offset: u32,
+    pub width: u32,
+    pub reset: u64,
+    pub access: AccessPolicy,
+}
+
+#[derive(Debug, Clone)]
 pub struct RegSpec {
     pub name: String,
     pub addr: u64,
@@ -64,6 +73,8 @@ pub struct RegSpec {
     pub access: AccessPolicy,
     /// Implemented writable/active bitmask (bits outside mask are reserved).
     pub mask: u64,
+    /// Optional per-field sub-register policies (for mixed-access CSRs like RW + RO + W1C).
+    pub fields: Vec<RegFieldSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -163,22 +174,35 @@ pub fn parse_ipxact_str(text: &str) -> Result<Vec<RegSpec>> {
             .map(|s| parse_sv_or_c_num(&s))
             .transpose()?
             .unwrap_or(32) as u32;
-        let reg_reset = extract_xml_text(reg_body, "resetValue")
-            .or_else(|| extract_xml_text(reg_body, "value"))
+        // Strip `<field>` / `<ipxact:field>` / `<spirit:field>` subtrees before checking
+        // register-level `<resetValue>` so field reset values are never misapplied at bit 0!
+        let field_start = reg_body
+            .find("<field")
+            .or_else(|| reg_body.find(":field>").map(|p| reg_body[..p].rfind('<').unwrap_or(p)))
+            .or_else(|| reg_body.find(":field ").map(|p| reg_body[..p].rfind('<').unwrap_or(p)));
+        let reg_head = match field_start {
+            Some(pos) => &reg_body[..pos],
+            None => reg_body,
+        };
+        let reg_reset = extract_xml_text(reg_head, "resetValue")
+            .or_else(|| extract_xml_text(reg_head, "value"))
             .map(|s| parse_sv_or_c_num(&s))
             .transpose()?
             .unwrap_or(0);
-        let reg_access_str = extract_xml_text(reg_body, "access").unwrap_or_default();
+        let reg_access_str = extract_xml_text(reg_head, "access").unwrap_or_default();
 
-        // Parse <field> children if present to build exact bitmask, reset, and access policy.
+        // Parse <field> children if present to build exact bitmask, reset, and per-field policies.
         let mut mask: u64 = 0;
         let mut field_reset: u64 = 0;
         let mut saw_field = false;
         let mut access = map_ipxact_access(&reg_access_str, "");
+        let mut fields = Vec::new();
         let mut f_rest = reg_body;
         while let Some((f_body, f_after)) = extract_xml_tag(f_rest, "field") {
             f_rest = f_after;
             saw_field = true;
+            let fname = extract_xml_text(f_body, "name")
+                .unwrap_or_else(|| format!("field_{}", fields.len()));
             let bit_off = extract_xml_text(f_body, "bitOffset")
                 .map(|s| parse_sv_or_c_num(&s))
                 .transpose()?
@@ -187,21 +211,38 @@ pub fn parse_ipxact_str(text: &str) -> Result<Vec<RegSpec>> {
                 .map(|s| parse_sv_or_c_num(&s))
                 .transpose()?
                 .unwrap_or(1) as u32;
-            let f_mask = if bit_w >= 64 {
-                u64::MAX
+            let f_mask = if bit_off >= 64 {
+                0
+            } else if bit_w >= 64 || bit_off + bit_w >= 64 {
+                u64::MAX << bit_off
             } else {
                 ((1u64 << bit_w) - 1) << bit_off
             };
             mask |= f_mask;
-            if let Some(rv) = extract_xml_text(f_body, "resetValue")
+            let f_rv = if let Some(rv) = extract_xml_text(f_body, "resetValue")
                 .or_else(|| extract_xml_text(f_body, "value"))
             {
                 let v = parse_sv_or_c_num(&rv)?;
-                field_reset |= (v << bit_off) & f_mask;
-            }
+                if bit_off < 64 {
+                    field_reset |= (v << bit_off) & f_mask;
+                }
+                v
+            } else {
+                0
+            };
             let fa = extract_xml_text(f_body, "access").unwrap_or_else(|| reg_access_str.clone());
             let mwv = extract_xml_text(f_body, "modifiedWriteValue").unwrap_or_default();
-            access = map_ipxact_access(&fa, &mwv);
+            let f_access = map_ipxact_access(&fa, &mwv);
+            if fields.is_empty() {
+                access = f_access;
+            }
+            fields.push(RegFieldSpec {
+                name: fname,
+                bit_offset: bit_off,
+                width: bit_w,
+                reset: f_rv,
+                access: f_access,
+            });
         }
 
         let full_mask = if width >= 64 {
@@ -220,6 +261,7 @@ pub fn parse_ipxact_str(text: &str) -> Result<Vec<RegSpec>> {
             reset: reset & full_mask,
             access,
             mask: mask & full_mask,
+            fields,
         });
     }
     if specs.is_empty() {
@@ -431,6 +473,7 @@ fn parse_rdl_reg_body(name: &str, addr: u64, body: &str) -> Result<RegSpec> {
         reset: reset & full_mask,
         access,
         mask: mask & full_mask,
+        fields: Vec::new(),
     })
 }
 
@@ -556,6 +599,7 @@ pub fn parse_regmap_str(text: &str) -> Result<Vec<RegSpec>> {
             reset,
             access,
             mask,
+            fields: Vec::new(),
         });
     }
     Ok(specs)
@@ -781,13 +825,51 @@ pub fn run_regcheck(
             });
         }
 
-        // 2. Access policy + reserved bit mask check.
-        let status = check_access_policy(base, &bus, spec, depth, solver, cfg.use_pdr)?;
-        findings.push(RegCheckFinding {
-            register: spec.name.clone(),
-            check: format!("access_{}", spec.access.as_str()),
-            status,
-        });
+        // 2. Access policy + reserved bit mask check (or per-field checks for mixed-access CSRs!).
+        let has_mixed_fields = spec.fields.len() > 1
+            && spec.fields.iter().any(|f| f.access != spec.fields[0].access);
+        if has_mixed_fields {
+            for field in &spec.fields {
+                let f_mask = if field.bit_offset >= 64 {
+                    0
+                } else if field.width >= 64 || field.bit_offset + field.width >= 64 {
+                    u64::MAX << field.bit_offset
+                } else {
+                    ((1u64 << field.width) - 1) << field.bit_offset
+                };
+                let f_spec = RegSpec {
+                    name: format!("{}.{}", spec.name, field.name),
+                    addr: spec.addr,
+                    width: spec.width,
+                    reset: spec.reset,
+                    access: field.access,
+                    mask: f_mask,
+                    fields: Vec::new(),
+                };
+                let status = check_field_access_policy(
+                    base,
+                    &bus,
+                    &f_spec,
+                    field.bit_offset,
+                    field.width,
+                    depth,
+                    solver,
+                    cfg.use_pdr,
+                )?;
+                findings.push(RegCheckFinding {
+                    register: format!("{}.{}", spec.name, field.name),
+                    check: format!("access_{}", field.access.as_str()),
+                    status,
+                });
+            }
+        } else {
+            let status = check_access_policy(base, &bus, spec, depth, solver, cfg.use_pdr)?;
+            findings.push(RegCheckFinding {
+                register: spec.name.clone(),
+                check: format!("access_{}", spec.access.as_str()),
+                status,
+            });
+        }
 
         // 3. Non-aliasing check (writing to any other address does not corrupt this register).
         if spec.access != AccessPolicy::Wo && specs.len() > 1 {
@@ -1329,6 +1411,158 @@ fn check_no_aliasing(
         kind: PropertyKind::Assert,
         cond,
         en: en_aligned,
+        source: None,
+    });
+    vf_ir::passes::coi_prune(&mut m);
+    prove_reg_prop(&m, depth, solver, use_pdr)
+}
+
+/// Verify a single sub-register bit-field (`[bit_offset + field_width - 1 : bit_offset]`) against
+/// its own `AccessPolicy` so mixed-access CSRs (e.g. `RW` + `RO` + `W1C` fields in one register)
+/// are checked accurately per field without clobbering one another!
+#[allow(clippy::too_many_arguments)]
+fn check_field_access_policy(
+    base: &Module,
+    bus: &ResolvedBus,
+    spec: &RegSpec,
+    bit_offset: u32,
+    field_width: u32,
+    depth: usize,
+    solver: &str,
+    use_pdr: bool,
+) -> Result<RegCheckStatus> {
+    if field_width == 0 || bit_offset + field_width > spec.width {
+        return Ok(RegCheckStatus::Pass);
+    }
+    let mut m = base.clone();
+    m.properties.retain(|p| p.kind == PropertyKind::Assume);
+    add_protocol_assumptions(&mut m, bus);
+
+    let rst = rst_active_expr(&mut m, bus);
+    let not_rst = m.logic_not(rst);
+    let wr_b = wr_active_expr(&mut m, bus);
+    let not_wr = m.logic_not(wr_b);
+    let rd = rd_active_expr(&mut m, bus);
+    let addr_e = m.sig_expr(bus.addr);
+    let addr_w = m.width(addr_e);
+    let target_addr = m.c_u64(addr_w, spec.addr);
+    let addr_hit = m.eq(addr_e, target_addr, false);
+
+    let hi = bit_offset + field_width - 1;
+    let lo = bit_offset;
+    let wdata_raw = m.sig_expr(bus.wdata);
+    let rdata_raw = m.sig_expr(bus.rdata);
+    let wdata_full = m.resize(wdata_raw, spec.width, false);
+    let rdata_full = m.resize(rdata_raw, spec.width, false);
+    let wdata_f = m.slice(wdata_full, hi, lo);
+    let rdata_f = m.slice(rdata_full, hi, lo);
+
+    let wr_hit_1 = m.logic_and(not_rst, wr_b);
+    let wr_hit = m.logic_and(wr_hit_1, addr_hit);
+    let rd_hit_1 = m.logic_and(not_rst, rd);
+    let rd_hit = m.logic_and(rd_hit_1, addr_hit);
+
+    let had_rst = m.add_signal("$rf_had_rst", 1, false, SignalKind::Reg);
+    m.signal_mut(had_rst).init = Some(ConstBits::zero(1));
+    let had_rst_e = m.sig_expr(had_rst);
+    let next_had_rst = m.logic_or(had_rst_e, rst);
+    m.ffs.push(Ff {
+        signal: had_rst,
+        next: next_had_rst,
+        init: Some(ConstBits::zero(1)),
+        clock: None,
+        async_reset: None,
+    });
+
+    if spec.access == AccessPolicy::Wo {
+        let zero_f = m.c_u64(field_width, 0);
+        let en = m.logic_and(rd_hit, had_rst_e);
+        let (en_a, exp_a) = align_read_check(&mut m, bus, not_rst, en, zero_f, "fwo");
+        let cond = m.eq(rdata_f, exp_a, false);
+        m.properties.push(Property {
+            name: format!("reg_field_wo_{}", spec.name),
+            kind: PropertyKind::Assert,
+            cond,
+            en: en_a,
+            source: None,
+        });
+        vf_ir::passes::coi_prune(&mut m);
+        return prove_reg_prop(&m, depth, solver, use_pdr);
+    }
+
+    if spec.access == AccessPolicy::Rw {
+        let prev_wr = add_delay_reg(&mut m, "$rf_wr", wr_hit, true);
+        let prev_wd = add_delay_reg(&mut m, "$rf_wd", wdata_f, false);
+        let e1 = m.logic_and(prev_wr, rd_hit);
+        let en = m.logic_and(e1, had_rst_e);
+        let (en_a, exp_a) = align_read_check(&mut m, bus, not_rst, en, prev_wd, "frw");
+        let cond = m.eq(rdata_f, exp_a, false);
+        m.properties.push(Property {
+            name: format!("reg_field_rw_{}", spec.name),
+            kind: PropertyKind::Assert,
+            cond,
+            en: en_a,
+            source: None,
+        });
+        vf_ir::passes::coi_prune(&mut m);
+        return prove_reg_prop(&m, depth, solver, use_pdr);
+    }
+
+    if matches!(spec.access, AccessPolicy::Rc | AccessPolicy::Rs) {
+        let exp = if spec.access == AccessPolicy::Rc {
+            m.c_u64(field_width, 0)
+        } else {
+            m.c_bits(ConstBits::new(field_width, "1".repeat(field_width as usize)))
+        };
+        let r1 = add_delay_reg(&mut m, "$rf_rc1", rd_hit, true);
+        let q1 = m.logic_and(r1, not_rst);
+        let q1 = m.logic_and(q1, not_wr);
+        let e1 = m.logic_and(q1, rd_hit);
+        let en = m.logic_and(e1, had_rst_e);
+        let (en_a, exp_a) = align_read_check(&mut m, bus, not_rst, en, exp, "frc");
+        let cond = m.eq(rdata_f, exp_a, false);
+        m.properties.push(Property {
+            name: format!("reg_field_rc_{}", spec.name),
+            kind: PropertyKind::Assert,
+            cond,
+            en: en_a,
+            source: None,
+        });
+        vf_ir::passes::coi_prune(&mut m);
+        return prove_reg_prop(&m, depth, solver, use_pdr);
+    }
+
+    // RO / W1C / W1S / W0C / W0S / W1T on field slice via `Read -> Write -> Read`.
+    let r1 = add_delay_reg(&mut m, "$rf_r1", rd_hit, true);
+    let snap_r1 = add_delay_reg(&mut m, "$rf_s1", rdata_f, false);
+    let w_step = m.logic_and(r1, wr_hit);
+    let w1 = add_delay_reg(&mut m, "$rf_w1", w_step, true);
+    let pre = add_delay_reg(&mut m, "$rf_pre", snap_r1, false);
+    let wd = add_delay_reg(&mut m, "$rf_wd", wdata_f, false);
+    let e1 = m.logic_and(w1, rd_hit);
+    let en = m.logic_and(e1, had_rst_e);
+    let expected = match spec.access {
+        AccessPolicy::Ro => pre,
+        AccessPolicy::W1c => {
+            let inv = m.not(wd);
+            m.intern(field_width, ExprKind::And(pre, inv))
+        }
+        AccessPolicy::W1s => m.intern(field_width, ExprKind::Or(pre, wd)),
+        AccessPolicy::W0c => m.intern(field_width, ExprKind::And(pre, wd)),
+        AccessPolicy::W0s => {
+            let inv = m.not(wd);
+            m.intern(field_width, ExprKind::Or(pre, inv))
+        }
+        AccessPolicy::W1t => m.intern(field_width, ExprKind::Xor(pre, wd)),
+        _ => unreachable!(),
+    };
+    let (en_a, exp_a) = align_read_check(&mut m, bus, not_rst, en, expected, "facc");
+    let cond = m.eq(rdata_f, exp_a, false);
+    m.properties.push(Property {
+        name: format!("reg_field_acc_{}", spec.name),
+        kind: PropertyKind::Assert,
+        cond,
+        en: en_a,
         source: None,
     });
     vf_ir::passes::coi_prune(&mut m);
