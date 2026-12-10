@@ -117,30 +117,59 @@ fn run_kinduction_inner(
     ind.send(&smt2::header(m))?;
 
     let init_sig = m.find_signal("$initstate");
+    let mut base_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.max_k);
+    let mut ind_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.max_k);
 
     for k in 0..cfg.max_k {
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
         }
         // --- 1. Base case at step k ---
-        base.send(&smt2::encode_step(m, k, k == 0, k.checked_sub(1)))?;
-        base.send(&smt2::encode_assumes(m, k))?;
+        let mut bc = smt2::StepCache::new(k);
+        let base_step_smt = if k == 0 {
+            smt2::encode_step_cached(m, k, true, None, &mut bc, None)
+        } else {
+            let prev_c = &mut base_caches[k - 1];
+            smt2::encode_step_cached(m, k, false, Some(k - 1), &mut bc, Some(prev_c))
+        };
+        base.send(&base_step_smt)?;
+        base.send(&smt2::encode_assumes_cached(m, k, &mut bc))?;
 
+        // Bind each assertion failure to a named Bool literal inside the pushed frame so we can
+        // identify the exact failing assertion in the SAT model via a single `(get-value ...)`.
         base.push()?;
         let mut base_fails = Vec::with_capacity(assert_indices.len());
-        for &idx in &assert_indices {
-            let (defs, fail) = smt2::encode_assert_failure(m, idx, k);
+        let mut base_fail_syms = Vec::with_capacity(assert_indices.len());
+        let mut base_q_cache = bc.clone();
+        for (ai, &idx) in assert_indices.iter().enumerate() {
+            let (defs, fail) = smt2::encode_assert_failure_cached(m, idx, k, &mut base_q_cache);
             base.send(&defs)?;
+            let sym = format!("bfail_{k}_{ai}");
+            base.send(&format!("(declare-fun {sym} () Bool)\n(assert (= {sym} {fail}))\n"))?;
+            base_fail_syms.push(sym);
             base_fails.push(fail);
         }
-        let base_disj = disjunction(&base_fails);
+        let base_disj = disjunction(&base_fail_syms);
         base.send(&format!("(assert {base_disj})\n"))?;
 
         match base.check_sat()? {
             SatResult::Sat => {
+                let failed = if assert_indices.len() == 1 {
+                    m.properties[assert_indices[0]].name.clone()
+                } else {
+                    let vals = base.get_raw_values(&base_fail_syms)?;
+                    assert_indices
+                        .iter()
+                        .zip(base_fail_syms.iter())
+                        .find_map(|(&idx, sym)| {
+                            vals.iter()
+                                .find(|(k_name, v)| k_name == sym && v.trim() == "true")
+                                .map(|_| m.properties[idx].name.clone())
+                        })
+                        .unwrap_or_else(|| m.properties[assert_indices[0]].name.clone())
+                };
                 let trace = base.extract_trace(m, k + 1)?;
                 base.pop()?;
-                let failed = find_failing_assertion(&mut base, m, &assert_indices, k)?;
                 return Ok((
                     ProveOutcome::Fail {
                         property: failed,
@@ -160,9 +189,10 @@ fn run_kinduction_inner(
                     return Ok((ProveOutcome::AssumptionsUnsat { step: 0 }, Vec::new()));
                 }
                 // Assertions hold at step k in base case; we can assume them to speed up later steps.
-                base.send(&smt2::encode_asserts_hold(m, k))?;
+                base.send(&smt2::encode_asserts_hold_cached(m, k, &mut bc))?;
             }
         }
+        base_caches.push(bc);
 
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
@@ -170,31 +200,47 @@ fn run_kinduction_inner(
 
         // --- 2. Inductive step at step k ---
         // Unconstrained starting state at step 0 (no `apply_init`), except if `$initstate == 1`
-        // at step 0, then actual initial-state FF constraints apply.
-        ind.send(&smt2::encode_step(m, k, false, k.checked_sub(1)))?;
+        // at step 0, then actual initial-state FF and memory constraints apply.
+        let mut ic = smt2::StepCache::new(k);
+        let ind_step_smt = if k == 0 {
+            smt2::encode_step_cached(m, k, false, None, &mut ic, None)
+        } else {
+            let prev_c = &mut ind_caches[k - 1];
+            smt2::encode_step_cached(m, k, false, Some(k - 1), &mut ic, Some(prev_c))
+        };
+        ind.send(&ind_step_smt)?;
         if k == 0 {
             if let Some(isig) = init_sig {
                 let isig_name = smt2::sig_name(isig, 0);
+                let guard = format!("(= {isig_name} #b1)");
                 for ff in &m.ffs {
                     if ff.signal != isig {
                         if let Some(init) = &ff.init {
+                            let w = m.signal(ff.signal).width;
+                            let init_w = if init.width == w {
+                                init.clone()
+                            } else {
+                                init.resize_zext(w)
+                            };
                             ind.send(&format!(
-                                "(assert (=> (= {isig_name} #b1) (= {} {})))\n",
+                                "(assert (=> {guard} (= {} {})))\n",
                                 smt2::sig_name(ff.signal, 0),
-                                smt2::smt_const(init)
+                                smt2::smt_const(&init_w)
                             ))?;
                         }
                     }
                 }
+                ind.send(&smt2::encode_mem_init_guarded(m, 0, &guard))?;
             }
         }
-        ind.send(&smt2::encode_assumes(m, k))?;
+        ind.send(&smt2::encode_assumes_cached(m, k, &mut ic))?;
 
         // Check if any assertion can fail at step k given that assertions held at 0..k.
         ind.push()?;
         let mut ind_fails = Vec::with_capacity(assert_indices.len());
+        let mut ind_q_cache = ic.clone();
         for &idx in &assert_indices {
-            let (defs, fail) = smt2::encode_assert_failure(m, idx, k);
+            let (defs, fail) = smt2::encode_assert_failure_cached(m, idx, k, &mut ind_q_cache);
             ind.send(&defs)?;
             ind_fails.push(fail);
         }
@@ -206,6 +252,14 @@ fn run_kinduction_inner(
         match ind_res {
             SatResult::Unsat => {
                 ind.pop()?;
+                // Final soundness check: if assumptions exist and k > 0, verify the base trace up to k
+                // is still satisfiable (by monotonicity, SAT at k proves SAT for all 0..=k in O(1) check!).
+                if k > 0
+                    && m.properties.iter().any(|p| p.kind == PropertyKind::Assume)
+                    && base.check_sat()? == SatResult::Unsat
+                {
+                    return Ok((ProveOutcome::AssumptionsUnsat { step: k }, Vec::new()));
+                }
                 // Both base case (0..=k) and inductive step (k) succeeded -> UNBOUNDED PROOF!
                 return Ok((ProveOutcome::Proved { k }, Vec::new()));
             }
@@ -233,13 +287,14 @@ fn run_kinduction_inner(
                 }
                 ind.pop()?;
                 // Inductive hypothesis: assert that all assertions hold at step k before moving to k+1.
-                ind.send(&smt2::encode_asserts_hold(m, k))?;
+                ind.send(&smt2::encode_asserts_hold_cached(m, k, &mut ic))?;
             }
             SatResult::Unknown => {
                 ind.pop()?;
                 return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
             }
         }
+        ind_caches.push(ic);
     }
 
     Ok((ProveOutcome::Unknown { max_k: cfg.max_k }, Vec::new()))
@@ -251,24 +306,4 @@ fn disjunction(clauses: &[String]) -> String {
     } else {
         format!("(or {})", clauses.join(" "))
     }
-}
-
-fn find_failing_assertion(
-    solver: &mut SmtSolver,
-    m: &Module,
-    indices: &[usize],
-    step: usize,
-) -> Result<String> {
-    for &idx in indices {
-        solver.push()?;
-        let (defs, fail) = smt2::encode_assert_failure(m, idx, step);
-        solver.send(&defs)?;
-        solver.send(&format!("(assert {fail})\n"))?;
-        let sat = solver.check_sat()?;
-        solver.pop()?;
-        if sat == SatResult::Sat {
-            return Ok(m.properties[idx].name.clone());
-        }
-    }
-    Ok(m.properties[indices[0]].name.clone())
 }

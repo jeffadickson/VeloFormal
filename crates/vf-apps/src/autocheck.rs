@@ -520,7 +520,7 @@ fn find_unread_signals(m: &Module, driven: &HashSet<SignalId>) -> Vec<String> {
             worklist.push(s.id);
         }
     }
-    for mw in &m.mem_writes {
+    for mw in m.mem_writes.iter().chain(m.comb_mem_writes.iter()) {
         enqueue_expr(mw.addr, &mut live, &mut worklist);
         enqueue_expr(mw.data, &mut live, &mut worklist);
         enqueue_expr(mw.enable, &mut live, &mut worklist);
@@ -566,63 +566,79 @@ fn check_unresettable_regs(m: &Module, cfg: &AutoCheckConfig) -> Result<Vec<Auto
     use vf_smt::smt2;
     use vf_smt::solver::{SatResult, SmtSolver};
 
-    let rst_info: Option<(SignalId, String, bool)> =
-        ["rst", "rst_n", "reset", "reset_n", "presetn"]
-            .iter()
-            .find_map(|name| {
-                m.find_signal(name).and_then(|sid| {
-                    if m.signal(sid).kind == SignalKind::Input && m.signal(sid).width == 1 {
-                        let low = name.ends_with("_n") || name.ends_with("resetn");
-                        Some((sid, (*name).to_string(), low))
-                    } else {
-                        None
-                    }
-                })
-            });
+    let rst_info: Option<(SignalId, String, bool)> = [
+        "rst", "rst_n", "rst_i", "rst_ni", "reset", "reset_n", "resetn", "aresetn", "presetn",
+        "hresetn", "srst", "arst_n", "i_rst", "i_reset",
+    ]
+    .iter()
+    .find_map(|name| {
+        m.find_signal(name).and_then(|sid| {
+            if m.signal(sid).kind == SignalKind::Input && m.signal(sid).width == 1 {
+                let low = name.ends_with("_n")
+                    || name.ends_with("_ni")
+                    || name.ends_with("resetn");
+                Some((sid, (*name).to_string(), low))
+            } else {
+                None
+            }
+        })
+    });
 
     let Some((rst_sig, rst_name, active_low)) = rst_info else {
         return Ok(Vec::new());
     };
     let active_val = if active_low { "#b0" } else { "#b1" };
 
+    // Collect candidate uninitialized FFs first; reuse a SINGLE incremental SMT solver via push/pop.
+    let candidates: Vec<&vf_ir::Ff> = m
+        .ffs
+        .iter()
+        .filter(|ff| {
+            let s = m.signal(ff.signal);
+            !s.name.starts_with('$')
+                && !s.is_clock
+                && ff.init.is_none()
+                && ff.async_reset.is_none()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut solver = SmtSolver::spawn(&cfg.solver)?;
+    solver.send(&smt2::header(m))?;
+    solver.send(&smt2::encode_step(m, 0, false, None))?;
+    solver.send(&smt2::encode_assumes(m, 0))?;
+    solver.send(&smt2::encode_step(m, 1, false, Some(0)))?;
+    solver.send(&format!(
+        "(assert (= {} {active_val}))\n",
+        smt2::sig_name(rst_sig, 0)
+    ))?;
+
     let mut out = Vec::new();
-    for ff in &m.ffs {
+    for ff in candidates {
         let s = m.signal(ff.signal);
-        if s.name.starts_with('$') || s.is_clock || ff.init.is_some() || ff.async_reset.is_some() {
-            continue;
-        }
-        // Check if both (cur == 0 && next == 0) and (cur == 1 && next == 1) are SAT under reset active.
-        // Any FF reset to a constant C will make at least one of these UNSAT!
-        let mut holds_zero = false;
-        let mut holds_one = false;
-        let w = s.width;
-        let c0 = ConstBits::zero(w);
-        let c1 = ConstBits::one(w);
-
-        for (target_c, slot) in [(&c0, &mut holds_zero), (&c1, &mut holds_one)] {
-            let mut solver = SmtSolver::spawn(&cfg.solver)?;
-            solver.send(&smt2::header(m))?;
-            solver.send(&smt2::encode_step(m, 0, false, None))?;
-            solver.send(&smt2::encode_assumes(m, 0))?;
-            solver.send(&smt2::encode_step(m, 1, false, Some(0)))?;
-            solver.send(&format!(
-                "(assert (= {} {active_val}))\n",
-                smt2::sig_name(rst_sig, 0)
-            ))?;
-            let tc = smt2::smt_const(target_c);
-            solver.send(&format!(
-                "(assert (= {} {tc}))\n(assert (= {} {tc}))\n",
-                smt2::sig_name(ff.signal, 0),
-                smt2::sig_name(ff.signal, 1)
-            ))?;
-            if solver.check_sat()? == SatResult::Sat {
-                *slot = true;
+        let next_name = smt2::sig_name(ff.signal, 1);
+        // A register is properly reset iff `next(ff)` is forced to a SINGLE constant value
+        // whenever reset is active. Query one SAT value `v1`, then test if `next(ff) != v1` is SAT!
+        // This catches both holding registers AND toggling/incrementing unresettable registers (`r <= ~r`).
+        solver.push()?;
+        let is_unresettable = if solver.check_sat()? == SatResult::Sat {
+            let vals = solver.get_raw_values(&[next_name.clone()])?;
+            if let Some((_, v1)) = vals.into_iter().next() {
+                solver.send(&format!("(assert (distinct {next_name} {v1}))\n"))?;
+                solver.check_sat()? == SatResult::Sat
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
+        solver.pop()?;
 
-        if holds_zero && holds_one {
+        if is_unresettable {
             let msg = format!(
-                "uninitialized register '{}' is not cleared when reset '{rst_name}' is active",
+                "uninitialized register '{}' is not cleared to a constant when reset '{rst_name}' is active",
                 s.name
             );
             out.push(AutoCheckFinding {
@@ -1024,7 +1040,9 @@ fn verify_single_assert(m: &Module, cfg: &AutoCheckConfig) -> Result<CheckStatus
     match k {
         ProveOutcome::Proved { .. } => Ok(CheckStatus::Safe),
         ProveOutcome::Fail { step, trace, .. } => Ok(CheckStatus::Bug { step, trace }),
-        ProveOutcome::AssumptionsUnsat { .. } => Ok(CheckStatus::Safe),
+        ProveOutcome::AssumptionsUnsat { step } => Ok(CheckStatus::Warning(format!(
+            "assumptions became unsatisfiable at cycle {step} (vacuous check)"
+        ))),
         ProveOutcome::Unknown { .. } => {
             if cfg.use_pdr {
                 if let Ok(p) = run_pdr(
@@ -1079,7 +1097,7 @@ fn check_fsm_deadlock(
         });
 
     let mut solver = SmtSolver::spawn(&cfg.solver)?;
-    solver.send("(set-logic ALL)\n(set-option :produce-models true)\n")?;
+    solver.send("(set-option :produce-models true)\n(set-logic ALL)\n")?;
 
     let mut dm = m.clone();
     let cur_e = dm.sig_expr(sig);
@@ -1090,6 +1108,23 @@ fn check_fsm_deadlock(
         value: stuck_e,
     });
     let _ = dm.topo_sort_comb();
+
+    // Reuse a SINGLE persistent incremental escape solver unrolled for multi-step escape (up to 4 cycles)
+    // so timer/counter-wait FSMs can finish counting down instead of being falsely flagged as deadlocked!
+    let escape_horizon = cfg.depth.clamp(1, 4);
+    let mut escape = SmtSolver::spawn(&cfg.solver)?;
+    escape.send(&smt2::header(&dm))?;
+    for es in 0..=escape_horizon {
+        escape.send(&smt2::encode_step(&dm, es, false, es.checked_sub(1)))?;
+        escape.send(&smt2::encode_assumes(&dm, es))?;
+        if let Some((rsid, active_low)) = rst_info {
+            let inactive = if active_low { "#b1" } else { "#b0" };
+            escape.send(&format!(
+                "(assert (= {} {inactive}))\n",
+                smt2::sig_name(rsid, es)
+            ))?;
+        }
+    }
 
     for t in 0..cfg.depth {
         solver.send(&smt2::encode_step(&dm, t, t == 0, t.checked_sub(1)))?;
@@ -1105,17 +1140,16 @@ fn check_fsm_deadlock(
             match solver.check_sat()? {
                 SatResult::Sat => {
                     let trace = solver.extract_trace(&dm, t + 1)?;
-                    let cur_val = trace[t]
+                    let Some(cur_val) = trace[t]
                         .values
                         .iter()
                         .find(|(n, _)| n == &m.signal(sig).name)
                         .map(|(_, v)| v.clone())
-                        .unwrap();
+                    else {
+                        break;
+                    };
 
-                    let mut escape = SmtSolver::spawn(&cfg.solver)?;
-                    escape.send(&smt2::header(&dm))?;
-                    escape.send(&smt2::encode_step(&dm, 0, false, None))?;
-                    escape.send(&smt2::encode_assumes(&dm, 0))?;
+                    escape.push()?;
                     for ff in &m.ffs {
                         let fname = &m.signal(ff.signal).name;
                         if let Some((_, v)) = trace[t].values.iter().find(|(n, _)| n == fname) {
@@ -1126,18 +1160,23 @@ fn check_fsm_deadlock(
                             ))?;
                         }
                     }
-                    if let Some((rsid, active_low)) = rst_info {
-                        let inactive = if active_low { "#b1" } else { "#b0" };
-                        escape.send(&format!(
-                            "(assert (= {} {inactive}))\n",
-                            smt2::sig_name(rsid, 0)
-                        ))?;
+                    let mut disj = Vec::with_capacity(escape_horizon);
+                    for es in 1..=escape_horizon {
+                        disj.push(format!(
+                            "(distinct {} {})",
+                            smt2::sig_name(sig, es),
+                            smt2::smt_const(&cur_val)
+                        ));
                     }
-                    escape.send(&format!(
-                        "(assert (= {} #b0))\n",
-                        smt2::sig_name(stuck_sig, 0)
-                    ))?;
+                    let esc_cond = if disj.len() == 1 {
+                        disj.pop().unwrap()
+                    } else {
+                        format!("(or {})", disj.join(" "))
+                    };
+                    escape.send(&format!("(assert {esc_cond})\n"))?;
                     let can_escape = escape.check_sat()?;
+                    escape.pop()?;
+
                     if can_escape == SatResult::Unsat {
                         solver.pop()?;
                         return Ok(CheckStatus::Bug { step: t, trace });

@@ -29,6 +29,13 @@ pub fn dump_module(m: &Module) -> String {
             "  memory width {} size {} addr_width {} \\{}",
             mem.data_width, mem.depth, mem.addr_width, mem.name
         );
+        for (addr, val) in &mem.init {
+            let _ = writeln!(
+                out,
+                "  meminit \\{}[{addr}] = {}'b{}",
+                mem.name, val.width, val.bits
+            );
+        }
     }
 
     for c in &m.comb {
@@ -62,14 +69,25 @@ pub fn dump_module(m: &Module) -> String {
         );
     }
 
-    for mw in &m.mem_writes {
+    for (wi, mw) in m.mem_writes.iter().enumerate() {
         let clk = match &mw.clock {
             Some(c) => format!(" @({:?} \\{})", c.edge, m.signal(c.signal).name),
             None => String::new(),
         };
         let _ = writeln!(
             out,
-            "  memwr{clk} \\{}[{}] <= {} if {}",
+            "  memwr#{wi}{clk} \\{}[{}] <= {} if {}",
+            m.memory(mw.mem).name,
+            fmt_expr(m, mw.addr),
+            fmt_expr(m, mw.data),
+            fmt_expr(m, mw.enable)
+        );
+    }
+
+    for (wi, mw) in m.comb_mem_writes.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  comb_memwr#{wi} \\{}[{}] = {} if {}",
             m.memory(mw.mem).name,
             fmt_expr(m, mw.addr),
             fmt_expr(m, mw.data),
@@ -85,9 +103,13 @@ pub fn dump_module(m: &Module) -> String {
             PropertyKind::Live => "live",
             PropertyKind::Fair => "fair",
         };
+        let pclk = match m.prop_clocks.get(&p.name) {
+            Some(c) => format!(" @({:?} \\{})", c.edge, m.signal(c.signal).name),
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "  {kw} \"{}\" ({}) en ({})",
+            "  {kw}{pclk} \"{}\" ({}) en ({})",
             p.name,
             fmt_expr(m, p.cond),
             fmt_expr(m, p.en)
@@ -238,7 +260,7 @@ fn fmt_sv_expr(m: &Module, id: ExprId) -> String {
         ExprKind::Slice { expr, hi, lo } => {
             let inner = fmt_sv_expr(m, *expr);
             if *hi == *lo {
-                format!("(({inner}) >> {lo}) & 1'b1")
+                format!("((({inner}) >> {lo}) & 1'b1)")
             } else {
                 let sw = hi - lo + 1;
                 let mask = if sw >= 64 {
@@ -385,7 +407,15 @@ pub fn emit_verilog(m: &Module) -> String {
         };
         let sig = sv_ident(&m.signal(ff.signal).name);
         if let Some(arst) = &ff.async_reset {
-            let _ = writeln!(out, "    always_ff @({clk_edge}) begin");
+            let arst_edge = match &m.expr(arst.cond).kind {
+                ExprKind::Signal(s) => format!(" or posedge {}", sv_ident(&m.signal(*s).name)),
+                ExprKind::Not(inner) => match &m.expr(*inner).kind {
+                    ExprKind::Signal(s) => format!(" or negedge {}", sv_ident(&m.signal(*s).name)),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "    always_ff @({clk_edge}{arst_edge}) begin");
             let _ = writeln!(out, "        if ({}) begin", fmt_sv_expr(m, arst.cond));
             let _ = writeln!(out, "            {sig} <= {};", fmt_sv_expr(m, arst.reset_val));
             let _ = writeln!(out, "        end else begin");

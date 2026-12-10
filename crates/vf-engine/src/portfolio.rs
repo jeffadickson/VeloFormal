@@ -550,6 +550,12 @@ pub fn run_case_split(
         );
     }
 
+    // Soundness check: `G (sig == val)` is only sound as a global `Assume` if `sig` is temporally
+    // constant (`AnyConst` or proved `G(sig == $past(sig))`). For time-varying signals (like primary
+    // inputs), split the proof obligation soundly by gating every Assert's enable with `sig == val`:
+    //   G(en => cond)  <=>  forall v in V: G((en && sig == v) => cond)  (given exhaustiveness G(sig in V)).
+    let is_constant_sig = base.signal(sid).kind == vf_ir::SignalKind::AnyConst;
+
     // Launch all split sub-proofs in parallel threads!
     let handles: Vec<_> = spec
         .values
@@ -559,14 +565,23 @@ pub fn run_case_split(
             let s_e = sub.sig_expr(sid);
             let vc = sub.c_u64(w, val);
             let eq = sub.eq(s_e, vc, false);
-            let one_s = sub.c_bool(true);
-            sub.properties.push(Property {
-                name: format!("case_split_{}_{val}", spec.signal),
-                kind: PropertyKind::Assume,
-                cond: eq,
-                en: one_s,
-                source: None,
-            });
+            if is_constant_sig {
+                let one_s = sub.c_bool(true);
+                sub.properties.push(Property {
+                    name: format!("case_split_{}_{val}", spec.signal),
+                    kind: PropertyKind::Assume,
+                    cond: eq,
+                    en: one_s,
+                    source: None,
+                });
+            } else {
+                for pi in 0..sub.properties.len() {
+                    if sub.properties[pi].kind == PropertyKind::Assert {
+                        let old_en = sub.properties[pi].en;
+                        sub.properties[pi].en = sub.logic_and(old_en, eq);
+                    }
+                }
+            }
             let c = cfg.clone();
             thread::spawn(move || (val, run_portfolio(&sub, &c)))
         })

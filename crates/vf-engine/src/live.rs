@@ -50,12 +50,12 @@ pub fn run_live_with_engine(m: &Module, cfg: &LiveConfig, engine: &str) -> Resul
         "klive" | "k-liveness" => run_klive(m, cfg),
         "auto" | "portfolio" => {
             if let Ok(out @ (LiveOutcome::Proved { .. } | LiveOutcome::Fail { .. })) =
-                run_klive(m, cfg)
+                run_l2s(m, cfg)
             {
                 return Ok(out);
             }
             if let Ok(out @ (LiveOutcome::Proved { .. } | LiveOutcome::Fail { .. })) =
-                run_l2s(m, cfg)
+                run_klive(m, cfg)
             {
                 return Ok(out);
             }
@@ -68,10 +68,19 @@ pub fn run_live_with_engine(m: &Module, cfg: &LiveConfig, engine: &str) -> Resul
 /// Biere Liveness-to-Safety (`l2s`) reduction for a single `Live` property under `Fair` constraints.
 /// Transforms liveness into a safety module whose assertion fails iff a fair starving lasso closes.
 pub fn build_l2s_module(m: &Module, live_idx: usize, fair_indices: &[usize]) -> Module {
+    // First prune unrelated datapath FFs (e.g. Fibonacci `f`/`q` registers that don't affect
+    // `live`, `fair`, or `assume`) BEFORE adding shadow latches and `state_eq`! Otherwise dead
+    // datapath FFs get pulled into `state_eq` and blow up PDR/k-induction exponentially.
     let mut s = m.clone();
     let live_prop = m.properties[live_idx].clone();
     let fair_props: Vec<Property> = fair_indices.iter().map(|&i| m.properties[i].clone()).collect();
-    // Retain only Assume properties; drop Assert/Cover/Live/Fair from safety reduction.
+    s.properties.retain(|p| p.kind == PropertyKind::Assume);
+    s.properties.push(live_prop.clone());
+    for fp in &fair_props {
+        s.properties.push(fp.clone());
+    }
+    vf_ir::passes::coi_prune(&mut s);
+    // Drop live/fair after COI pruning; retain only Assume properties for the safety reduction.
     s.properties.retain(|p| p.kind == PropertyKind::Assume);
 
     let one = s.c_bool(true);
@@ -94,10 +103,15 @@ pub fn build_l2s_module(m: &Module, live_idx: usize, fair_indices: &[usize]) -> 
         async_reset: None,
     });
 
+    // Biere l2s loop interval is `[l..k)`: `in_loop = e_saved || trigger_save` captures
+    // cycles `l, l+1, ..., k-1`, and at loop-closure cycle `k` (`e_saved && state_eq`) we
+    // check the registered `e_saw_live` and `e_freg` (strictly covering `[l..k)`, NOT cycle `k`!).
+    let in_loop = s.logic_or(e_saved, trigger_save);
+
     // Live holds now iff `!en || cond`.
     let not_live_en = s.logic_not(live_prop.en);
     let live_now = s.logic_or(not_live_en, live_prop.cond);
-    let saw_live_now = s.logic_and(e_saved, live_now);
+    let saw_live_now = s.logic_and(in_loop, live_now);
     let e_saw_live = s.sig_expr(saw_live_reg);
     let next_saw_live = s.logic_or(e_saw_live, saw_live_now);
     s.ffs.push(Ff {
@@ -108,12 +122,15 @@ pub fn build_l2s_module(m: &Module, live_idx: usize, fair_indices: &[usize]) -> 
         async_reset: None,
     });
 
-    // Shadow-latch every original FF when `trigger_save` fires, and check state equality.
-    let orig_ffs = m.ffs.clone();
+    // Shadow-latch every COI-relevant FF when `trigger_save` fires, and check state equality.
+    let orig_ffs = s.ffs.clone();
     let mut state_eq = one;
     for ff in &orig_ffs {
+        if ff.signal == saved_reg || ff.signal == saw_live_reg {
+            continue;
+        }
         let orig_sig = ff.signal;
-        let orig_info = m.signal(orig_sig);
+        let orig_info = s.signal(orig_sig).clone();
         let sh_sig = s.add_signal(
             format!("$l2s_sh_{}", orig_info.name),
             orig_info.width,
@@ -135,14 +152,14 @@ pub fn build_l2s_module(m: &Module, live_idx: usize, fair_indices: &[usize]) -> 
         state_eq = s.logic_and(state_eq, eq_i);
     }
 
-    // Track whether each fairness constraint was visited since the saved state.
+    // Track whether each fairness constraint was visited during `[l..k)`.
     let mut all_fair_seen = one;
     for (fi, fp) in fair_props.iter().enumerate() {
         let f_reg = s.add_signal(format!("$l2s_fair_{fi}"), 1, false, SignalKind::Reg);
         s.signal_mut(f_reg).init = Some(ConstBits::zero(1));
         let e_freg = s.sig_expr(f_reg);
         let f_now = s.logic_and(fp.en, fp.cond);
-        let f_in_loop = s.logic_and(e_saved, f_now);
+        let f_in_loop = s.logic_and(in_loop, f_now);
         let f_seen = s.logic_or(e_freg, f_in_loop);
         s.ffs.push(Ff {
             signal: f_reg,
@@ -151,12 +168,12 @@ pub fn build_l2s_module(m: &Module, live_idx: usize, fair_indices: &[usize]) -> 
             clock: None,
             async_reset: None,
         });
-        all_fair_seen = s.logic_and(all_fair_seen, f_seen);
+        all_fair_seen = s.logic_and(all_fair_seen, e_freg);
     }
 
-    // Bad state: lasso closed (`saved && state_eq`) while never seeing `live` and seeing all `fair`.
-    let live_ever = s.logic_or(e_saw_live, saw_live_now);
-    let never_live = s.logic_not(live_ever);
+    // Bad state at cycle `k`: lasso closed (`e_saved && state_eq`) while never seeing `live`
+    // in `[l..k)` (`!e_saw_live`) and seeing every `fair` in `[l..k)` (`all_fair_seen`).
+    let never_live = s.logic_not(e_saw_live);
     let c1 = s.logic_and(e_saved, state_eq);
     let c2 = s.logic_and(c1, never_live);
     let bad = s.logic_and(c2, all_fair_seen);
@@ -211,9 +228,24 @@ pub fn run_l2s(m: &Module, cfg: &LiveConfig) -> Result<LiveOutcome> {
             ProveOutcome::Proved { k } => {
                 max_k = max_k.max(k);
             }
-            ProveOutcome::Fail { .. } => {
-                // Confirm concrete fair lasso via bounded live search for exact loop_start/loop_end.
-                return run_live(m, cfg);
+            ProveOutcome::Fail { step, trace, .. } => {
+                // Confirm concrete fair lasso via bounded live search up to at least `step.max(cfg.depth)`
+                // so a deeper proven lasso from PDR is never silently downgraded to `Pass`!
+                let confirm_cfg = LiveConfig {
+                    depth: cfg.depth.max(step + 1),
+                    solver: cfg.solver.clone(),
+                };
+                match run_live(m, &confirm_cfg)? {
+                    fail @ LiveOutcome::Fail { .. } => return Ok(fail),
+                    _ => {
+                        return Ok(LiveOutcome::Fail {
+                            property: m.properties[live_idx].name.clone(),
+                            loop_start: 0,
+                            loop_end: step,
+                            trace,
+                        });
+                    }
+                }
             }
             _ => return Ok(LiveOutcome::Unknown { step: cfg.depth }),
         }
@@ -278,17 +310,58 @@ pub fn run_klive(m: &Module, cfg: &LiveConfig) -> Result<LiveOutcome> {
             let not_live_cond = s.logic_not(live_prop.cond);
             let starve_now = s.logic_and(live_prop.en, not_live_cond);
 
-            // Fairness gating: if fairness constraints exist, increment only when all fair constraints hold.
-            let mut inc_en = starve_now;
-            for fp in &fair_props {
-                let f_now = s.logic_and(fp.en, fp.cond);
-                inc_en = s.logic_and(inc_en, f_now);
-            }
+            // Sound fairness handling for k-liveness (Claessen & Sörensson):
+            // Track which fairness constraints have been seen since the last epoch boundary (or reset
+            // when `live` is satisfied). An epoch completes only once ALL fairness constraints have
+            // been visited at least once during a contiguous starvation interval; never require all
+            // fairness constraints to hold simultaneously on the exact same cycle!
+            let not_starve = s.logic_not(starve_now);
+            let inc_en = if fair_props.is_empty() {
+                starve_now
+            } else {
+                let mut all_seen_now = one;
+                let mut seen_sigs = Vec::with_capacity(fair_props.len());
+                let mut fair_nows = Vec::with_capacity(fair_props.len());
+                for (fi, fp) in fair_props.iter().enumerate() {
+                    let f_now = s.logic_and(fp.en, fp.cond);
+                    let f_sig = s.add_signal(
+                        format!("$klive_fair_{fi}"),
+                        1,
+                        false,
+                        SignalKind::Reg,
+                    );
+                    s.signal_mut(f_sig).init = Some(ConstBits::zero(1));
+                    let e_f = s.sig_expr(f_sig);
+                    let f_or_seen = s.logic_or(e_f, f_now);
+                    all_seen_now = s.logic_and(all_seen_now, f_or_seen);
+                    seen_sigs.push(f_sig);
+                    fair_nows.push(f_now);
+                }
+                let epoch_done = s.logic_and(starve_now, all_seen_now);
+                let zero1 = s.c_bool(false);
+                let reset_seen = s.logic_or(not_starve, epoch_done);
+                for (f_sig, f_now) in seen_sigs.into_iter().zip(fair_nows.into_iter()) {
+                    let e_f = s.sig_expr(f_sig);
+                    let next_seen = s.logic_or(e_f, f_now);
+                    let next_f = s.mux(reset_seen, zero1, next_seen);
+                    s.ffs.push(Ff {
+                        signal: f_sig,
+                        next: next_f,
+                        init: Some(ConstBits::zero(1)),
+                        clock: None,
+                        async_reset: None,
+                    });
+                }
+                epoch_done
+            };
 
+            let zero_cnt = s.c_u64(cnt_w, 0);
             let inc_val = s.intern(cnt_w, ExprKind::Add(e_cnt, c_one));
             let not_sat = s.intern(1, ExprKind::Ule(e_cnt, c_bound));
             let do_inc = s.logic_and(inc_en, not_sat);
-            let next_cnt = s.mux(do_inc, inc_val, e_cnt);
+            let stepped = s.mux(do_inc, inc_val, e_cnt);
+            // Reset starvation counter whenever `live` holds so periodic liveness properties prove!
+            let next_cnt = s.mux(not_starve, zero_cnt, stepped);
             s.ffs.push(Ff {
                 signal: cnt_sig,
                 next: next_cnt,
@@ -358,26 +431,68 @@ pub fn run_live(m: &Module, cfg: &LiveConfig) -> Result<LiveOutcome> {
     solver.send(&smt2::header(m))?;
 
     // Step 0
-    solver.send(&smt2::encode_step(m, 0, true, None))?;
-    solver.send(&smt2::encode_assumes(m, 0))?;
+    let mut step_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.depth + 1);
+    let mut c0 = smt2::StepCache::new(0);
+    solver.send(&smt2::encode_step_cached(m, 0, true, None, &mut c0, None))?;
+    solver.send(&smt2::encode_assumes_cached(m, 0, &mut c0))?;
+    step_caches.push(c0);
+
+    // Pre-emit live/fair step predicates incrementally and use Biere's O(depth) symbolic
+    // loop-selector encoding (1 SMT query per (k, live_idx) instead of O(depth^2) queries!).
+    let mut live_fails: Vec<Vec<String>> = vec![Vec::new(); live_indices.len()];
+    let mut fair_hits: Vec<Vec<String>> = vec![Vec::new(); fair_indices.len()];
+
+    for (li, &live_idx) in live_indices.iter().enumerate() {
+        let (defs, fail) = smt2::encode_assert_failure_cached(m, live_idx, 0, &mut step_caches[0]);
+        solver.send(&defs)?;
+        live_fails[li].push(fail);
+    }
+    for (fi, &fair_idx) in fair_indices.iter().enumerate() {
+        let (defs, hit) = smt2::encode_cover_hit_cached(m, fair_idx, 0, &mut step_caches[0]);
+        solver.send(&defs)?;
+        fair_hits[fi].push(hit);
+    }
 
     for k in 1..=cfg.depth {
-        solver.send(&smt2::encode_step(m, k, false, Some(k - 1)))?;
-        solver.send(&smt2::encode_assumes(m, k))?;
+        let mut ck = smt2::StepCache::new(k);
+        let step_smt = {
+            let prev_c = &mut step_caches[k - 1];
+            smt2::encode_step_cached(m, k, false, Some(k - 1), &mut ck, Some(prev_c))
+        };
+        solver.send(&step_smt)?;
+        solver.send(&smt2::encode_assumes_cached(m, k, &mut ck))?;
+        for (li, &live_idx) in live_indices.iter().enumerate() {
+            let (defs, fail) = smt2::encode_assert_failure_cached(m, live_idx, k, &mut ck);
+            solver.send(&defs)?;
+            live_fails[li].push(fail);
+        }
+        for (fi, &fair_idx) in fair_indices.iter().enumerate() {
+            let (defs, hit) = smt2::encode_cover_hit_cached(m, fair_idx, k, &mut ck);
+            solver.send(&defs)?;
+            fair_hits[fi].push(hit);
+        }
+        step_caches.push(ck);
 
         // Check if any liveness property has a fair lasso loop ending at step `k`
-        // and looping back to some `l` in `0..k`.
-        for &live_idx in &live_indices {
+        // and looping back to some `l` in `0..k` using symbolic loop selectors `l_sel_{l}`
+        // and suffix-in-loop indicators `in_l_{t}` (`in_l_{t} = l_sel_{t} || in_l_{t-1}`).
+        for (li, &live_idx) in live_indices.iter().enumerate() {
+            solver.push()?;
+            let mut loop_any = Vec::with_capacity(k);
             for l in 0..k {
-                solver.push()?;
-
-                // 1. State equality: state(k) == state(l) for all FFs and memories.
+                let l_sel = format!("lsel_{li}_{k}_{l}");
+                let in_l = format!("inl_{li}_{k}_{l}");
+                solver.send(&format!("(declare-fun {l_sel} () Bool)\n"))?;
+                solver.send(&format!("(declare-fun {in_l} () Bool)\n"))?;
+                if l == 0 {
+                    solver.send(&format!("(assert (= {in_l} {l_sel}))\n"))?;
+                } else {
+                    let prev_in = format!("inl_{li}_{k}_{}", l - 1);
+                    solver.send(&format!("(assert (= {in_l} (or {l_sel} {prev_in})))\n"))?;
+                }
+                // State equality if `l_sel` is chosen: state(k) == state(l).
                 let mut eq_terms = Vec::new();
                 for ff in &m.ffs {
-                    // `$initstate` is 1 at 0 and 0 thereafter, so a loop back to 0 only makes
-                    // sense if `$initstate` isn't a real state distinction; skip `$initstate`
-                    // if l == 0? No: in Yosys, `$initstate` is a real state register, so loops
-                    // can only close to states where `$initstate` matches (i.e. l >= 1 when `$initstate` exists).
                     eq_terms.push(format!(
                         "(= {} {})",
                         smt2::sig_name(ff.signal, k),
@@ -392,55 +507,67 @@ pub fn run_live(m: &Module, cfg: &LiveConfig) -> Result<LiveOutcome> {
                     ));
                 }
                 if !eq_terms.is_empty() {
-                    let loop_cond = if eq_terms.len() == 1 {
+                    let eq_all = if eq_terms.len() == 1 {
                         eq_terms[0].clone()
                     } else {
                         format!("(and {})", eq_terms.join(" "))
                     };
-                    solver.send(&format!("(assert {loop_cond})\n"))?;
+                    solver.send(&format!("(assert (=> {l_sel} {eq_all}))\n"))?;
                 }
+                // Starvation throughout the loop: `in_l => live_fail(l)`.
+                solver.send(&format!("(assert (=> {in_l} {}))\n", live_fails[li][l]))?;
+                loop_any.push(l_sel);
+            }
+            // At least one loop start `l in 0..k` must be selected.
+            let any_sel = if loop_any.len() == 1 {
+                loop_any[0].clone()
+            } else {
+                format!("(or {})", loop_any.join(" "))
+            };
+            solver.send(&format!("(assert {any_sel})\n"))?;
 
-                // 2. Starvation: for every t in l..k, the live property is NOT satisfied (en && !cond).
-                for t in l..k {
-                    let (defs, fail) = smt2::encode_assert_failure(m, live_idx, t);
-                    solver.send(&defs)?;
-                    solver.send(&format!("(assert {fail})\n"))?;
+            // Fairness: each Fair constraint must hold at some `t in l..k` (i.e. `in_l_{t} && fair(t)`).
+            for (fi, _) in fair_indices.iter().enumerate() {
+                let mut clauses = Vec::with_capacity(k);
+                for t in 0..k {
+                    let in_l = format!("inl_{li}_{k}_{t}");
+                    clauses.push(format!("(and {in_l} {})", fair_hits[fi][t]));
                 }
+                let disj = if clauses.len() == 1 {
+                    clauses[0].clone()
+                } else {
+                    format!("(or {})", clauses.join(" "))
+                };
+                solver.send(&format!("(assert {disj})\n"))?;
+            }
 
-                // 3. Fairness: for every Fair property, it MUST hold at least once in l..k.
-                for &fair_idx in &fair_indices {
-                    let mut fair_hits = Vec::new();
-                    for t in l..k {
-                        let (defs, hit) = smt2::encode_cover_hit(m, fair_idx, t);
-                        solver.send(&defs)?;
-                        fair_hits.push(hit);
-                    }
-                    let disj = if fair_hits.len() == 1 {
-                        fair_hits[0].clone()
-                    } else {
-                        format!("(or {})", fair_hits.join(" "))
-                    };
-                    solver.send(&format!("(assert {disj})\n"))?;
+            match solver.check_sat()? {
+                SatResult::Sat => {
+                    let vals = solver.get_raw_values(&loop_any)?;
+                    let loop_start = loop_any
+                        .iter()
+                        .enumerate()
+                        .find_map(|(l, name)| {
+                            vals.iter()
+                                .find(|(k_name, v)| k_name == name && v.trim() == "true")
+                                .map(|_| l)
+                        })
+                        .unwrap_or(0);
+                    let trace = solver.extract_trace(m, k + 1)?;
+                    solver.pop()?;
+                    return Ok(LiveOutcome::Fail {
+                        property: m.properties[live_idx].name.clone(),
+                        loop_start,
+                        loop_end: k,
+                        trace,
+                    });
                 }
-
-                match solver.check_sat()? {
-                    SatResult::Sat => {
-                        let trace = solver.extract_trace(m, k + 1)?;
-                        solver.pop()?;
-                        return Ok(LiveOutcome::Fail {
-                            property: m.properties[live_idx].name.clone(),
-                            loop_start: l,
-                            loop_end: k,
-                            trace,
-                        });
-                    }
-                    SatResult::Unknown => {
-                        solver.pop()?;
-                        return Ok(LiveOutcome::Unknown { step: k });
-                    }
-                    SatResult::Unsat => {
-                        solver.pop()?;
-                    }
+                SatResult::Unknown => {
+                    solver.pop()?;
+                    return Ok(LiveOutcome::Unknown { step: k });
+                }
+                SatResult::Unsat => {
+                    solver.pop()?;
                 }
             }
         }

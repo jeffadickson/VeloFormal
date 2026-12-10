@@ -81,10 +81,12 @@ pub fn parse_sdc_str(text: &str) -> SdcConstraints {
                 }
             }
         } else if line.starts_with("set_false_path") {
-            let from = extract_flag_clock(line, "-from");
-            let to = extract_flag_clock(line, "-to");
-            if let (Some(f), Some(t)) = (from, to) {
-                sdc.false_paths.push((f, t));
+            let froms = extract_flag_clocks(line, "-from");
+            let tos = extract_flag_clocks(line, "-to");
+            for f in &froms {
+                for t in &tos {
+                    sdc.false_paths.push((f.clone(), t.clone()));
+                }
             }
         }
     }
@@ -105,17 +107,38 @@ fn extract_bracket_arg(line: &str, cmd: &str) -> Option<String> {
     Some(rest[..end].trim().trim_matches(&['{', '}'][..]).to_string())
 }
 
-fn extract_flag_clock(line: &str, flag: &str) -> Option<String> {
-    let pos = line.find(flag)?;
+fn extract_flag_clocks(line: &str, flag: &str) -> Vec<String> {
+    let Some(pos) = line.find(flag) else {
+        return Vec::new();
+    };
     let rest = line[pos + flag.len()..].trim_start();
     if let Some(after) = rest.strip_prefix('[') {
-        let end = after.find(']')?;
+        let Some(end) = after.find(']') else {
+            return Vec::new();
+        };
         let inner = &after[..end];
-        let tok = inner.split_whitespace().last()?;
-        Some(tok.trim_matches(&['{', '}'][..]).to_string())
+        // Skip command name (`get_clocks`, `get_ports`, etc.) and collect all clock tokens.
+        inner
+            .split_whitespace()
+            .skip(1)
+            .filter(|t| !t.starts_with('-'))
+            .map(|t| t.trim_matches(&['{', '}'][..]).to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    } else if let Some(after) = rest.strip_prefix('{') {
+        let Some(end) = after.find('}') else {
+            return Vec::new();
+        };
+        after[..end]
+            .split_whitespace()
+            .map(|t| t.to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
     } else {
-        let tok = rest.split_whitespace().next()?;
-        Some(tok.trim_matches(&['{', '}'][..]).to_string())
+        rest.split_whitespace()
+            .next()
+            .map(|t| vec![t.trim_matches(&['{', '}'][..]).to_string()])
+            .unwrap_or_default()
     }
 }
 
@@ -315,21 +338,29 @@ pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
             if let Some(src_ff) = ff_by_sig.get(&src_sig) {
                 if src_ff.clock != ff.clock && raw.signal(src_sig).width == 1 {
                     // Check consumers of `ff.signal`: all FF consumers must be in `dst_clk` with no comb logic,
-                    // and at least one such stage-2 FF must exist.
-                    if let Some(consumers) = direct_ff_consumers.get(&ff.signal) {
-                        let valid_stage2 = !consumers.is_empty()
-                            && consumers.iter().all(|&(c_sig, c_comb)| {
-                                !c_comb
-                                    && ff_by_sig
-                                        .get(&c_sig)
-                                        .map(|cf| cf.clock == Some(dst_clk))
-                                        .unwrap_or(false)
-                            });
-                        if valid_stage2 {
-                            is_sync_stage1.insert(ff.signal);
-                            if let Some(sc) = src_ff.clock {
-                                for &(c_sig, _) in consumers {
-                                    sync_stage2_origin.insert(c_sig, sc);
+                    // at least one such stage-2 FF must exist, AND `ff.signal` must NOT leak directly to a
+                    // primary output or non-FF combinational output!
+                    let leaks_to_output = raw.signal(ff.signal).kind == vf_ir::SignalKind::Output
+                        || raw.comb.iter().any(|ca| {
+                            raw.signal(ca.signal).kind == vf_ir::SignalKind::Output
+                                && expr_uses_signal(raw, ca.value, ff.signal)
+                        });
+                    if !leaks_to_output {
+                        if let Some(consumers) = direct_ff_consumers.get(&ff.signal) {
+                            let valid_stage2 = !consumers.is_empty()
+                                && consumers.iter().all(|&(c_sig, c_comb)| {
+                                    !c_comb
+                                        && ff_by_sig
+                                            .get(&c_sig)
+                                            .map(|cf| cf.clock == Some(dst_clk))
+                                            .unwrap_or(false)
+                                });
+                            if valid_stage2 {
+                                is_sync_stage1.insert(ff.signal);
+                                if let Some(sc) = src_ff.clock {
+                                    for &(c_sig, _) in consumers {
+                                        sync_stage2_origin.insert(c_sig, sc);
+                                    }
                                 }
                             }
                         }
@@ -371,8 +402,23 @@ pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
 
             // CDC check: different clocks.
             if src_ff.clock.is_some() && dst_ff.clock.is_some() && src_ff.clock != dst_ff.clock {
-                let src_clk_name = &raw.signal(src_ff.clock.unwrap().signal).name;
-                let dst_clk_name = &raw.signal(dst_ff.clock.unwrap().signal).name;
+                let sc = src_ff.clock.unwrap();
+                let dc = dst_ff.clock.unwrap();
+                if sc.signal == dc.signal && sc.edge != dc.edge {
+                    // Same clock signal on opposite edges (half-cycle synchronous path, not async CDC).
+                    findings.push(CdcFinding {
+                        severity: CdcSeverity::Warning,
+                        kind: "same_clock_opposite_edge".into(),
+                        src_signal: src_name.clone(),
+                        src_domain: src_dom.clone(),
+                        dst_signal: dst_name.clone(),
+                        dst_domain: dst_dom.clone(),
+                        detail: "half-cycle path between posedge and negedge of the same clock".into(),
+                    });
+                    continue;
+                }
+                let src_clk_name = &raw.signal(sc.signal).name;
+                let dst_clk_name = &raw.signal(dc.signal).name;
                 let sdc_waived = cfg
                     .sdc
                     .as_ref()
@@ -389,7 +435,7 @@ pub fn run_cdc_analysis(raw_in: &Module, cfg: &CdcConfig) -> Result<CdcReport> {
                         dst_domain: dst_dom.clone(),
                         detail: "1-bit crossing protected by 2-FF synchronizer".into(),
                     });
-                } else if w > 1 && gray_set.contains(src_name.as_str()) {
+                } else if w > 1 && gray_set.contains(src_name.as_str()) && !has_comb {
                     findings.push(CdcFinding {
                         severity: CdcSeverity::Safe,
                         kind: "gray_coded_cdc".into(),
@@ -576,12 +622,22 @@ fn collect_source_ffs(
                 then_val,
                 else_val,
             } => {
-                // Ignore simple synchronous-reset or clock-enable mux where one branch is constant
-                // or self-hold? Keep accurate: a mux on a crossing path IS combinational logic
-                // unless it's the FF's own reset/hold mux!
-                stack.push((*cond, true));
-                stack.push((*then_val, true));
-                stack.push((*else_val, true));
+                // Allow standard synchronous-reset mux (`if (rst) sync1 <= 0; else sync1 <= src;`)
+                // on a 2-FF synchronizer without falsely flagging `comb_logic_cdc`.
+                let is_const_reset_mux = matches!(m.expr(*then_val).kind, ExprKind::Const(_))
+                    || matches!(m.expr(*else_val).kind, ExprKind::Const(_));
+                if is_const_reset_mux {
+                    if !matches!(m.expr(*then_val).kind, ExprKind::Const(_)) {
+                        stack.push((*then_val, has_comb));
+                    }
+                    if !matches!(m.expr(*else_val).kind, ExprKind::Const(_)) {
+                        stack.push((*else_val, has_comb));
+                    }
+                } else {
+                    stack.push((*cond, true));
+                    stack.push((*then_val, true));
+                    stack.push((*else_val, true));
+                }
             }
             ExprKind::MemRead { addr, .. } => stack.push((*addr, true)),
             ExprKind::Add(a, b)
@@ -614,6 +670,62 @@ fn collect_source_ffs(
     v
 }
 
+fn expr_uses_signal(m: &Module, root: ExprId, target: SignalId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        match &m.expr(eid).kind {
+            ExprKind::Signal(s) if *s == target => return true,
+            ExprKind::Signal(_) | ExprKind::Const(_) => {}
+            ExprKind::Not(a)
+            | ExprKind::Neg(a)
+            | ExprKind::RedAnd(a)
+            | ExprKind::RedOr(a)
+            | ExprKind::RedXor(a)
+            | ExprKind::Slice { expr: a, .. }
+            | ExprKind::Zext { expr: a, .. }
+            | ExprKind::Sext { expr: a, .. }
+            | ExprKind::MemRead { addr: a, .. } => stack.push(*a),
+            ExprKind::Add(a, b)
+            | ExprKind::Sub(a, b)
+            | ExprKind::Mul(a, b)
+            | ExprKind::UDiv(a, b)
+            | ExprKind::SDiv(a, b)
+            | ExprKind::UMod(a, b)
+            | ExprKind::SMod(a, b)
+            | ExprKind::And(a, b)
+            | ExprKind::Or(a, b)
+            | ExprKind::Xor(a, b)
+            | ExprKind::Shl(a, b)
+            | ExprKind::Lshr(a, b)
+            | ExprKind::Ashr(a, b)
+            | ExprKind::Eq(a, b)
+            | ExprKind::Ne(a, b)
+            | ExprKind::Ult(a, b)
+            | ExprKind::Ule(a, b)
+            | ExprKind::Slt(a, b)
+            | ExprKind::Sle(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                stack.push(*cond);
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+            ExprKind::Concat(parts) => stack.extend(parts.iter().copied()),
+        }
+    }
+    false
+}
+
 /// Formally verify that `sig_name` changes by at most 1 bit per cycle: `(diff & (diff - 1)) == 0`.
 fn verify_gray_code(base: &Module, sig_name: &str, cfg: &CdcConfig) -> Result<GrayStatus> {
     let mut m = base.clone();
@@ -638,14 +750,30 @@ fn verify_gray_code(base: &Module, sig_name: &str, cfg: &CdcConfig) -> Result<Gr
     let valid_sig = m.add_signal("$gray_valid", 1, false, SignalKind::Reg);
     m.signal_mut(valid_sig).init = Some(ConstBits::zero(1));
     let one_b = m.c_bool(true);
+    // Mask hardware reset cycles so resetting a multi-bit Gray pointer to 0 isn't falsely flagged!
+    let mut not_rst = one_b;
+    for cand in [
+        "rst", "rst_n", "rst_i", "rst_ni", "reset", "reset_n", "resetn", "wr_rst", "wr_rst_n",
+        "rd_rst", "rd_rst_n", "aresetn", "presetn",
+    ] {
+        if let Some(rsid) = m.find_signal(cand) {
+            if m.signal(rsid).kind == SignalKind::Input && m.signal(rsid).width == 1 {
+                let low = cand.ends_with("_n") || cand.ends_with("_ni") || cand.ends_with("resetn");
+                let re = m.sig_expr(rsid);
+                let ok = if low { re } else { m.logic_not(re) };
+                not_rst = m.logic_and(not_rst, ok);
+            }
+        }
+    }
     m.ffs.push(Ff {
         signal: valid_sig,
-        next: one_b,
+        next: not_rst,
         init: Some(ConstBits::zero(1)),
         clock: None,
         async_reset: None,
     });
-    let en = m.sig_expr(valid_sig);
+    let valid_e = m.sig_expr(valid_sig);
+    let en = m.logic_and(valid_e, not_rst);
 
     // At most 1 bit changed iff `diff & (diff - 1) == 0` where `diff = cur ^ prev`!
     let diff = m.intern(w, ExprKind::Xor(cur, prev));

@@ -180,10 +180,10 @@ fn vf_mcp_stdio_jsonrpc_full_protocol_and_tools() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "veloformal-mcp");
 
-    // 2. tools/list: verify all 13 typed formal tools are registered (including run_mutate).
+    // 2. tools/list: verify all 15 typed formal tools are registered (including run_mutate, lean_emit, lean_check).
     let tools = call(2, "tools/list", json!({}));
     let tool_arr = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_arr.len(), 13, "expected 13 MCP formal tools");
+    assert_eq!(tool_arr.len(), 15, "expected 15 MCP formal tools");
     assert!(
         tool_arr.iter().any(|t| t["name"] == "run_mutate"),
         "expected run_mutate tool to be registered"

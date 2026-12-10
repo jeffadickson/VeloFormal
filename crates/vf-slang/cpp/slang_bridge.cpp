@@ -347,6 +347,14 @@ public:
                     portOutputAssigns.emplace_back(extExpr, it->second);
                 }
             }
+            else if (ps->direction == ArgumentDirection::InOut || ps->direction == ArgumentDirection::Ref) {
+                if (auto* ae = extExpr->as_if<AssignmentExpression>()) {
+                    portInputAssigns.emplace_back(it->second, &ae->right());
+                    portOutputAssigns.emplace_back(&ae->left(), it->second);
+                } else {
+                    portInputAssigns.emplace_back(it->second, extExpr);
+                }
+            }
         }
         collectBehavior(sub);
     }

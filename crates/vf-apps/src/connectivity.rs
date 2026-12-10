@@ -180,29 +180,71 @@ pub fn run_connectivity(
     Ok(out)
 }
 
-/// Parse lightweight condition expressions like `sel == 2`, `en && !rst`, `mode != 0`, `!stall`.
-pub fn parse_simple_cond(m: &mut Module, expr: &str) -> Result<ExprId> {
-    let s = expr.trim();
-    if let Some((a, b)) = s.split_once("&&") {
-        let la = parse_simple_cond(m, a)?;
-        let lb = parse_simple_cond(m, b)?;
-        return Ok(m.logic_and(la, lb));
+fn split_top_level_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let op_b = op.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + op_b.len() <= bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + op_b.len()] == op_b {
+            return Some((&s[..i], &s[i + op_b.len()..]));
+        }
+        i += 1;
     }
-    if let Some((a, b)) = s.split_once("||") {
+    None
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (idx, b) in t.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 && idx + 1 < t.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+            if wraps_all && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+/// Parse lightweight condition expressions like `sel == 2`, `(a || b) && !rst`, `mode != 2'b01`, `!stall`.
+pub fn parse_simple_cond(m: &mut Module, expr: &str) -> Result<ExprId> {
+    let s = strip_outer_parens(expr);
+    // Standard boolean precedence: `||` binds looser than `&&`, which binds looser than `==`/`!=` and `!`.
+    if let Some((a, b)) = split_top_level_op(s, "||") {
         let la = parse_simple_cond(m, a)?;
         let lb = parse_simple_cond(m, b)?;
         return Ok(m.logic_or(la, lb));
     }
-    if let Some((lhs, rhs)) = s.split_once("==") {
-        let l = parse_atom(m, lhs.trim())?;
-        let w = m.width(l);
-        let r = parse_atom_with_width(m, rhs.trim(), w)?;
+    if let Some((a, b)) = split_top_level_op(s, "&&") {
+        let la = parse_simple_cond(m, a)?;
+        let lb = parse_simple_cond(m, b)?;
+        return Ok(m.logic_and(la, lb));
+    }
+    if let Some((lhs, rhs)) = split_top_level_op(s, "==") {
+        let (l, r) = parse_eq_pair(m, lhs.trim(), rhs.trim())?;
         return Ok(m.eq(l, r, false));
     }
-    if let Some((lhs, rhs)) = s.split_once("!=") {
-        let l = parse_atom(m, lhs.trim())?;
-        let w = m.width(l);
-        let r = parse_atom_with_width(m, rhs.trim(), w)?;
+    if let Some((lhs, rhs)) = split_top_level_op(s, "!=") {
+        let (l, r) = parse_eq_pair(m, lhs.trim(), rhs.trim())?;
         let eq = m.eq(l, r, false);
         return Ok(m.not(eq));
     }
@@ -214,12 +256,35 @@ pub fn parse_simple_cond(m: &mut Module, expr: &str) -> Result<ExprId> {
     Ok(m.to_bool(atom))
 }
 
+fn parse_eq_pair(m: &mut Module, lhs: &str, rhs: &str) -> Result<(ExprId, ExprId)> {
+    if m.find_signal(lhs).is_some() || lhs.starts_with('!') || lhs.starts_with('(') {
+        let l = if lhs.starts_with('!') || lhs.starts_with('(') {
+            parse_simple_cond(m, lhs)?
+        } else {
+            parse_atom(m, lhs)?
+        };
+        let w = m.width(l);
+        let r = parse_atom_with_width(m, rhs, w)?;
+        Ok((l, r))
+    } else if m.find_signal(rhs).is_some() {
+        let r = parse_atom(m, rhs)?;
+        let w = m.width(r);
+        let l = parse_atom_with_width(m, lhs, w)?;
+        Ok((l, r))
+    } else {
+        let l = parse_atom(m, lhs)?;
+        let w = m.width(l);
+        let r = parse_atom_with_width(m, rhs, w)?;
+        Ok((l, r))
+    }
+}
+
 fn parse_atom(m: &mut Module, tok: &str) -> Result<ExprId> {
     if let Some(sig) = m.find_signal(tok) {
         return Ok(m.sig_expr(sig));
     }
-    if let Some(v) = parse_int(tok) {
-        return Ok(m.c_u64(32, v));
+    if let Some((w, v)) = parse_sv_or_int(tok) {
+        return Ok(m.c_u64(w.unwrap_or(32), v));
     }
     bail!("unknown signal or literal '{tok}' in condition")
 }
@@ -228,20 +293,43 @@ fn parse_atom_with_width(m: &mut Module, tok: &str, width: u32) -> Result<ExprId
     if let Some(sig) = m.find_signal(tok) {
         return Ok(m.sig_expr(sig));
     }
-    if let Some(v) = parse_int(tok) {
+    if let Some((_, v)) = parse_sv_or_int(tok) {
         return Ok(m.c_u64(width, v));
     }
     bail!("unknown signal or literal '{tok}' in condition")
 }
 
-fn parse_int(tok: &str) -> Option<u64> {
-    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else if let Some(bin) = tok.strip_prefix("0b").or_else(|| tok.strip_prefix("0B")) {
-        u64::from_str_radix(bin, 2).ok()
-    } else {
-        tok.parse::<u64>().ok()
+fn parse_sv_or_int(tok: &str) -> Option<(Option<u32>, u64)> {
+    let clean: String = tok.chars().filter(|&c| c != '_').collect();
+    // SystemVerilog sized literal like `4'hA`, `2'b01`, `8'd15`
+    if let Some((w_s, rest)) = clean.split_once('\'') {
+        let w = if w_s.is_empty() {
+            None
+        } else {
+            Some(w_s.parse::<u32>().ok()?)
+        };
+        let rest_l = rest.to_ascii_lowercase();
+        let val = if let Some(b) = rest_l.strip_prefix('b').or_else(|| rest_l.strip_prefix("sb")) {
+            u64::from_str_radix(b, 2).ok()?
+        } else if let Some(h) = rest_l.strip_prefix('h').or_else(|| rest_l.strip_prefix("sh")) {
+            u64::from_str_radix(h, 16).ok()?
+        } else if let Some(d) = rest_l.strip_prefix('d').or_else(|| rest_l.strip_prefix("sd")) {
+            d.parse::<u64>().ok()?
+        } else if let Some(o) = rest_l.strip_prefix('o').or_else(|| rest_l.strip_prefix("so")) {
+            u64::from_str_radix(o, 8).ok()?
+        } else {
+            return None;
+        };
+        return Some((w, val));
     }
+    let v = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).ok()?
+    } else {
+        clean.parse::<u64>().ok()?
+    };
+    Some((None, v))
 }
 
 #[allow(dead_code)]

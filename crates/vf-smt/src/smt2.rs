@@ -21,13 +21,57 @@ pub fn smt_const(c: &ConstBits) -> String {
     format!("#b{}", c.bits)
 }
 
+fn has_live_memories(m: &Module) -> bool {
+    if m.memories.is_empty() {
+        return false;
+    }
+    !m.mem_writes.is_empty()
+        || !m.comb_mem_writes.is_empty()
+        || m.exprs
+            .iter()
+            .any(|e| matches!(e.kind, ExprKind::MemRead { .. }))
+}
+
+fn live_mem_set(m: &Module) -> std::collections::HashSet<MemId> {
+    let mut live = std::collections::HashSet::new();
+    for mw in m.mem_writes.iter().chain(m.comb_mem_writes.iter()) {
+        live.insert(mw.mem);
+    }
+    for e in &m.exprs {
+        if let ExprKind::MemRead { mem, .. } = e.kind {
+            live.insert(mem);
+        }
+    }
+    live
+}
+
 pub fn header(m: &Module) -> String {
-    let logic = if m.memories.is_empty() {
+    let logic = if !has_live_memories(m) {
         "QF_BV"
     } else {
         "QF_ABV"
     };
-    format!("(set-logic {logic})\n(set-option :produce-models true)\n")
+    format!("(set-option :produce-models true)\n(set-logic {logic})\n")
+}
+
+/// Per-step Tseitin DAG cache shared across `encode_step_cached`, `encode_assumes_cached`,
+/// `encode_asserts_hold_cached`, `encode_assert_failure_cached`, and `encode_cover_hit_cached`
+/// to eliminate O(P * N) redundant subexpression emission within the same cycle.
+#[derive(Debug, Clone)]
+pub struct StepCache {
+    pub step: usize,
+    pub tag: String,
+    pub names: HashMap<ExprId, String>,
+}
+
+impl StepCache {
+    pub fn new(step: usize) -> Self {
+        Self {
+            step,
+            tag: format!("s{step}_{}", next_query_tag()),
+            names: HashMap::new(),
+        }
+    }
 }
 
 /// Emit SMT-LIB2 declarations and constraints for a single unrolled time step `step`.
@@ -39,7 +83,23 @@ pub fn encode_step(
     apply_init: bool,
     trans_from: Option<usize>,
 ) -> String {
+    let mut cache = StepCache::new(step);
+    encode_step_cached(m, step, apply_init, trans_from, &mut cache, None)
+}
+
+/// Cached variant of [`encode_step`] that populates `cur_cache` (for `step`) and optionally
+/// reuses `prev_cache` (for `trans_from`), avoiding duplicate Tseitin definitions across
+/// combinational logic, transitions, assumptions, and assertions.
+pub fn encode_step_cached(
+    m: &Module,
+    step: usize,
+    apply_init: bool,
+    trans_from: Option<usize>,
+    cur_cache: &mut StepCache,
+    prev_cache_opt: Option<&mut StepCache>,
+) -> String {
     let mut out = String::new();
+    let live_mems = live_mem_set(m);
 
     // 1. Declare all signal variables for this step.
     for s in &m.signals {
@@ -51,8 +111,11 @@ pub fn encode_step(
         );
     }
 
-    // 2. Declare all memory arrays for this step.
+    // 2. Declare live memory arrays for this step.
     for mem in &m.memories {
+        if !live_mems.contains(&mem.id) {
+            continue;
+        }
         let _ = writeln!(
             out,
             "(declare-fun {} () (Array (_ BitVec {}) (_ BitVec {})))",
@@ -63,19 +126,29 @@ pub fn encode_step(
     }
 
     // 3. Emit DAG-shared subexpressions for combinational assignments at `step`.
-    let mut expr_names: HashMap<ExprId, String> = HashMap::new();
-    let comb_tag = format!("c{step}");
     for ca in &m.comb {
-        let rhs = emit_expr_dag(m, ca.value, step, &comb_tag, &mut expr_names, &mut out);
+        let rhs = emit_expr_dag(
+            m,
+            ca.value,
+            step,
+            &cur_cache.tag,
+            &mut cur_cache.names,
+            &mut out,
+        );
         let _ = writeln!(out, "(assert (= {} {rhs}))", sig_name(ca.signal, step));
     }
+    let mut has_cwrites: std::collections::HashSet<MemId> = std::collections::HashSet::new();
     for mem in &m.memories {
+        if !live_mems.contains(&mem.id) {
+            continue;
+        }
         let cwrites: Vec<&vf_ir::MemWrite> = m
             .comb_mem_writes
             .iter()
             .filter(|w| w.mem == mem.id)
             .collect();
         if !cwrites.is_empty() {
+            has_cwrites.insert(mem.id);
             let base = format!("m{}_cbase_t{step}", mem.id.0);
             let _ = writeln!(
                 out,
@@ -84,9 +157,30 @@ pub fn encode_step(
             );
             let mut cur = base;
             for (wi, mw) in cwrites.iter().enumerate() {
-                let addr = emit_expr_dag(m, mw.addr, step, &comb_tag, &mut expr_names, &mut out);
-                let data = emit_expr_dag(m, mw.data, step, &comb_tag, &mut expr_names, &mut out);
-                let en = emit_expr_dag(m, mw.enable, step, &comb_tag, &mut expr_names, &mut out);
+                let addr = emit_expr_dag(
+                    m,
+                    mw.addr,
+                    step,
+                    &cur_cache.tag,
+                    &mut cur_cache.names,
+                    &mut out,
+                );
+                let data = emit_expr_dag(
+                    m,
+                    mw.data,
+                    step,
+                    &cur_cache.tag,
+                    &mut cur_cache.names,
+                    &mut out,
+                );
+                let en = emit_expr_dag(
+                    m,
+                    mw.enable,
+                    step,
+                    &cur_cache.tag,
+                    &mut cur_cache.names,
+                    &mut out,
+                );
                 let next_arr = format!("m{}_cw{wi}_t{step}", mem.id.0);
                 let _ = writeln!(
                     out,
@@ -107,23 +201,43 @@ pub fn encode_step(
     if apply_init {
         for ff in &m.ffs {
             if let Some(init) = &ff.init {
+                let w = m.signal(ff.signal).width;
+                let init_w = if init.width == w {
+                    init.clone()
+                } else {
+                    init.resize_zext(w)
+                };
                 let _ = writeln!(
                     out,
                     "(assert (= {} {}))",
                     sig_name(ff.signal, step),
-                    smt_const(init)
+                    smt_const(&init_w)
                 );
             }
         }
         for mem in &m.memories {
+            if !live_mems.contains(&mem.id) {
+                continue;
+            }
+            // If combinational writes also exist on this memory, apply `mem.init` to the pre-write
+            // base array so step-0 combinational writes override rather than contradict `mem.init`.
+            let init_target = if has_cwrites.contains(&mem.id) {
+                format!("m{}_cbase_t{step}", mem.id.0)
+            } else {
+                mem_name(mem.id, step)
+            };
             for (addr, val) in &mem.init {
                 let addr_bits = ConstBits::from_u64(mem.addr_width, *addr as u64);
+                let val_w = if val.width == mem.data_width {
+                    val.clone()
+                } else {
+                    val.resize_zext(mem.data_width)
+                };
                 let _ = writeln!(
                     out,
-                    "(assert (= (select {} {}) {}))",
-                    mem_name(mem.id, step),
+                    "(assert (= (select {init_target} {}) {}))",
                     smt_const(&addr_bits),
-                    smt_const(val)
+                    smt_const(&val_w)
                 );
             }
         }
@@ -144,11 +258,27 @@ pub fn encode_step(
         }
 
         // Flip-flop transitions (evaluated in `prev` frame with DAG sharing!).
-        let mut prev_cache: HashMap<ExprId, String> = HashMap::new();
-        let next_tag = format!("n{step}");
+        let mut owned_prev;
+        let prev_cache = match prev_cache_opt {
+            Some(c) => c,
+            None => {
+                owned_prev = StepCache {
+                    step: prev,
+                    tag: format!("n{step}_{}", next_query_tag()),
+                    names: HashMap::new(),
+                };
+                &mut owned_prev
+            }
+        };
         for ff in &m.ffs {
-            let next_expr =
-                emit_expr_dag(m, ff.next, prev, &next_tag, &mut prev_cache, &mut out);
+            let next_expr = emit_expr_dag(
+                m,
+                ff.next,
+                prev,
+                &prev_cache.tag,
+                &mut prev_cache.names,
+                &mut out,
+            );
             let _ = writeln!(
                 out,
                 "(assert (= {} {next_expr}))",
@@ -160,7 +290,13 @@ pub fn encode_step(
         // Bind each write step to a named `define-fun` to avoid O(2^N) exponential
         // term blowup when a memory has many conditional writes in one cycle (e.g. SHA-256 W-mem).
         for mem in &m.memories {
-            if m.comb_mem_writes.iter().any(|w| w.mem == mem.id) {
+            if !live_mems.contains(&mem.id) {
+                continue;
+            }
+            let seq_writes: Vec<&vf_ir::MemWrite> =
+                m.mem_writes.iter().filter(|w| w.mem == mem.id).collect();
+            let is_comb_mem = has_cwrites.contains(&mem.id);
+            if is_comb_mem && seq_writes.is_empty() {
                 continue;
             }
             let sort = format!(
@@ -168,10 +304,31 @@ pub fn encode_step(
                 mem.addr_width, mem.data_width
             );
             let mut cur = mem_name(mem.id, prev);
-            for (wi, mw) in m.mem_writes.iter().filter(|w| w.mem == mem.id).enumerate() {
-                let addr = emit_expr_dag(m, mw.addr, prev, &next_tag, &mut prev_cache, &mut out);
-                let data = emit_expr_dag(m, mw.data, prev, &next_tag, &mut prev_cache, &mut out);
-                let en = emit_expr_dag(m, mw.enable, prev, &next_tag, &mut prev_cache, &mut out);
+            for (wi, mw) in seq_writes.iter().enumerate() {
+                let addr = emit_expr_dag(
+                    m,
+                    mw.addr,
+                    prev,
+                    &prev_cache.tag,
+                    &mut prev_cache.names,
+                    &mut out,
+                );
+                let data = emit_expr_dag(
+                    m,
+                    mw.data,
+                    prev,
+                    &prev_cache.tag,
+                    &mut prev_cache.names,
+                    &mut out,
+                );
+                let en = emit_expr_dag(
+                    m,
+                    mw.enable,
+                    prev,
+                    &prev_cache.tag,
+                    &mut prev_cache.names,
+                    &mut out,
+                );
                 let next_m = format!("m{}_w{}_s{}", mem.id.0, wi, step);
                 let _ = writeln!(
                     out,
@@ -179,21 +336,65 @@ pub fn encode_step(
                 );
                 cur = next_m;
             }
-            let _ = writeln!(out, "(assert (= {} {cur}))", mem_name(mem.id, step));
+            let target = if is_comb_mem {
+                format!("m{}_cbase_t{step}", mem.id.0)
+            } else {
+                mem_name(mem.id, step)
+            };
+            let _ = writeln!(out, "(assert (= {target} {cur}))");
         }
     }
 
     out
 }
 
-pub fn encode_assumes(m: &Module, step: usize) -> String {
+/// Emit guarded initial-state constraints for memories (used in k-induction when `$initstate == 1`).
+pub fn encode_mem_init_guarded(m: &Module, step: usize, guard_smt: &str) -> String {
     let mut out = String::new();
-    let mut cache = HashMap::new();
-    let tag = format!("a{}", next_query_tag());
+    let live_mems = live_mem_set(m);
+    for mem in &m.memories {
+        if !live_mems.contains(&mem.id) || mem.init.is_empty() {
+            continue;
+        }
+        let has_cw = m.comb_mem_writes.iter().any(|w| w.mem == mem.id);
+        let init_target = if has_cw {
+            format!("m{}_cbase_t{step}", mem.id.0)
+        } else {
+            mem_name(mem.id, step)
+        };
+        for (addr, val) in &mem.init {
+            let addr_bits = ConstBits::from_u64(mem.addr_width, *addr as u64);
+            let val_w = if val.width == mem.data_width {
+                val.clone()
+            } else {
+                val.resize_zext(mem.data_width)
+            };
+            let _ = writeln!(
+                out,
+                "(assert (=> {guard_smt} (= (select {init_target} {}) {})))",
+                smt_const(&addr_bits),
+                smt_const(&val_w)
+            );
+        }
+    }
+    out
+}
+
+pub fn encode_assumes(m: &Module, step: usize) -> String {
+    let mut cache = StepCache {
+        step,
+        tag: format!("a{}", next_query_tag()),
+        names: HashMap::new(),
+    };
+    encode_assumes_cached(m, step, &mut cache)
+}
+
+pub fn encode_assumes_cached(m: &Module, step: usize, cache: &mut StepCache) -> String {
+    let mut out = String::new();
     for p in &m.properties {
         if p.kind == PropertyKind::Assume {
-            let en = emit_expr_dag(m, p.en, step, &tag, &mut cache, &mut out);
-            let cond = emit_expr_dag(m, p.cond, step, &tag, &mut cache, &mut out);
+            let en = emit_expr_dag(m, p.en, step, &cache.tag, &mut cache.names, &mut out);
+            let cond = emit_expr_dag(m, p.cond, step, &cache.tag, &mut cache.names, &mut out);
             let _ = writeln!(out, "(assert (=> (= {en} #b1) (= {cond} #b1)))");
         }
     }
@@ -201,13 +402,20 @@ pub fn encode_assumes(m: &Module, step: usize) -> String {
 }
 
 pub fn encode_asserts_hold(m: &Module, step: usize) -> String {
+    let mut cache = StepCache {
+        step,
+        tag: format!("h{}", next_query_tag()),
+        names: HashMap::new(),
+    };
+    encode_asserts_hold_cached(m, step, &mut cache)
+}
+
+pub fn encode_asserts_hold_cached(m: &Module, step: usize, cache: &mut StepCache) -> String {
     let mut out = String::new();
-    let mut cache = HashMap::new();
-    let tag = format!("h{}", next_query_tag());
     for p in &m.properties {
         if p.kind == PropertyKind::Assert {
-            let en = emit_expr_dag(m, p.en, step, &tag, &mut cache, &mut out);
-            let cond = emit_expr_dag(m, p.cond, step, &tag, &mut cache, &mut out);
+            let en = emit_expr_dag(m, p.en, step, &cache.tag, &mut cache.names, &mut out);
+            let cond = emit_expr_dag(m, p.cond, step, &cache.tag, &mut cache.names, &mut out);
             let _ = writeln!(out, "(assert (=> (= {en} #b1) (= {cond} #b1)))");
         }
     }
@@ -216,24 +424,48 @@ pub fn encode_asserts_hold(m: &Module, step: usize) -> String {
 
 /// Emit a single assertion-failure formula `(and (= en #b1) (= cond #b0))` with DAG-shared `defs`.
 pub fn encode_assert_failure(m: &Module, prop_idx: usize, step: usize) -> (String, String) {
+    let mut cache = StepCache {
+        step,
+        tag: format!("f{}", next_query_tag()),
+        names: HashMap::new(),
+    };
+    encode_assert_failure_cached(m, prop_idx, step, &mut cache)
+}
+
+pub fn encode_assert_failure_cached(
+    m: &Module,
+    prop_idx: usize,
+    step: usize,
+    cache: &mut StepCache,
+) -> (String, String) {
     let mut defs = String::new();
-    let mut cache = HashMap::new();
-    let tag = format!("f{}", next_query_tag());
     let p = &m.properties[prop_idx];
-    let en = emit_expr_dag(m, p.en, step, &tag, &mut cache, &mut defs);
-    let cond = emit_expr_dag(m, p.cond, step, &tag, &mut cache, &mut defs);
+    let en = emit_expr_dag(m, p.en, step, &cache.tag, &mut cache.names, &mut defs);
+    let cond = emit_expr_dag(m, p.cond, step, &cache.tag, &mut cache.names, &mut defs);
     let formula = format!("(and (= {en} #b1) (= {cond} #b0))");
     (defs, formula)
 }
 
 /// Emit a single cover-hit formula `(and (= en #b1) (= cond #b1))` with DAG-shared `defs`.
 pub fn encode_cover_hit(m: &Module, prop_idx: usize, step: usize) -> (String, String) {
+    let mut cache = StepCache {
+        step,
+        tag: format!("v{}", next_query_tag()),
+        names: HashMap::new(),
+    };
+    encode_cover_hit_cached(m, prop_idx, step, &mut cache)
+}
+
+pub fn encode_cover_hit_cached(
+    m: &Module,
+    prop_idx: usize,
+    step: usize,
+    cache: &mut StepCache,
+) -> (String, String) {
     let mut defs = String::new();
-    let mut cache = HashMap::new();
-    let tag = format!("v{}", next_query_tag());
     let p = &m.properties[prop_idx];
-    let en = emit_expr_dag(m, p.en, step, &tag, &mut cache, &mut defs);
-    let cond = emit_expr_dag(m, p.cond, step, &tag, &mut cache, &mut defs);
+    let en = emit_expr_dag(m, p.en, step, &cache.tag, &mut cache.names, &mut defs);
+    let cond = emit_expr_dag(m, p.cond, step, &cache.tag, &mut cache.names, &mut defs);
     let formula = format!("(and (= {en} #b1) (= {cond} #b1))");
     (defs, formula)
 }
@@ -295,11 +527,23 @@ fn emit_expr_dag(
             if w == 1 {
                 a
             } else {
-                let mut acc = format!("((_ extract 0 0) {a})");
-                for i in 1..w {
-                    acc = format!("(bvxor {acc} ((_ extract {i} {i}) {a}))");
+                // Balanced binary XOR tree (O(log w) depth instead of O(w)).
+                let mut level: Vec<String> = (0..w)
+                    .map(|i| format!("((_ extract {i} {i}) {a})"))
+                    .collect();
+                while level.len() > 1 {
+                    let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                    let mut it = level.into_iter();
+                    while let Some(lhs) = it.next() {
+                        if let Some(rhs) = it.next() {
+                            next.push(format!("(bvxor {lhs} {rhs})"));
+                        } else {
+                            next.push(lhs);
+                        }
+                    }
+                    level = next;
                 }
-                acc
+                level.pop().unwrap()
             }
         }
         ExprKind::Add(a, b) => bin("bvadd", m, *a, *b, step, tag, cache, defs),
@@ -348,14 +592,26 @@ fn emit_expr_dag(
             format!("((_ extract {hi} {lo}) {e})")
         }
         ExprKind::Zext { expr, width } => {
-            let extra = *width - m.width(*expr);
+            let ew = m.width(*expr);
             let e = emit_expr_dag(m, *expr, step, tag, cache, defs);
-            format!("((_ zero_extend {extra}) {e})")
+            if *width > ew {
+                format!("((_ zero_extend {}) {e})", *width - ew)
+            } else if *width == ew {
+                e
+            } else {
+                format!("((_ extract {} 0) {e})", width.saturating_sub(1))
+            }
         }
         ExprKind::Sext { expr, width } => {
-            let extra = *width - m.width(*expr);
+            let ew = m.width(*expr);
             let e = emit_expr_dag(m, *expr, step, tag, cache, defs);
-            format!("((_ sign_extend {extra}) {e})")
+            if *width > ew {
+                format!("((_ sign_extend {}) {e})", *width - ew)
+            } else if *width == ew {
+                e
+            } else {
+                format!("((_ extract {} 0) {e})", width.saturating_sub(1))
+            }
         }
         ExprKind::MemRead { mem, addr } => {
             let a = emit_expr_dag(m, *addr, step, tag, cache, defs);

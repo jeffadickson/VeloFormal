@@ -237,6 +237,29 @@ impl ProofCertificate {
         let aig = CanonicalAig::from_binary_aig(&bytes)?;
         verify_aiger_inductive_invariant(&aig, clauses)
     }
+
+    /// Strict witness verification bound to a concrete `vf_ir::Module`: verifies both that the
+    /// certificate's RTL hash and embedded AIGER match `m`, AND that the inductive invariant holds.
+    pub fn verify_witness_for_module(&self, m: &Module) -> Result<bool> {
+        let expected_rtl = module_fingerprint(m, "cert-rtl");
+        if self.rtl_hash != expected_rtl {
+            bail!(
+                "certificate RTL hash '{}' does not match module hash '{}'",
+                self.rtl_hash,
+                expected_rtl
+            );
+        }
+        let (Some(aig_hex), Some(clauses)) = (&self.aiger_hex, &self.invariant_clauses) else {
+            bail!("certificate does not embed an AIGER inductive-invariant witness");
+        };
+        let bytes = decode_hex(aig_hex)?;
+        let expected_aig = vf_smt::aiger::bitblast_to_aig(m)?.to_binary_aig();
+        if bytes != expected_aig {
+            bail!("certificate embedded AIGER does not match the current module");
+        }
+        let aig = CanonicalAig::from_binary_aig(&bytes)?;
+        verify_aiger_inductive_invariant(&aig, clauses)
+    }
 }
 
 #[cfg(test)]

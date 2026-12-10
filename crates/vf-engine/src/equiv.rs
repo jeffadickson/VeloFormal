@@ -61,13 +61,40 @@ pub fn build_miter_filtered(
                 }
             } else {
                 let id = miter.add_signal(&s.name, s.width, s.signed, SignalKind::Input);
+                miter.signal_mut(id).is_clock = s.is_clock;
                 shared_inputs.insert(s.name.clone(), id);
             }
         }
     }
 
-    let gold_map = embed_module(&mut miter, gold, "gold", &shared_inputs);
-    let gate_map = embed_module(&mut miter, gate, "gate", &shared_inputs);
+    // Only import `gold` assumptions by default; importing `gate` assumptions allows a buggy
+    // over-constraint added to `gate` to mask real non-equivalence!
+    let gold_map = embed_module(&mut miter, gold, "gold", &shared_inputs, true);
+    let gate_map = embed_module(&mut miter, gate, "gate", &shared_inputs, false);
+
+    // Verify no output port was silently dropped in `gate` (unless excluded by ignore/only filters).
+    let gate_outputs: std::collections::HashSet<&str> = gate
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Output)
+        .map(|s| s.name.as_str())
+        .collect();
+    for s in &gold.signals {
+        if s.kind == SignalKind::Output {
+            if ignore_outputs.iter().any(|ig| ig == &s.name) {
+                continue;
+            }
+            if !only_outputs.is_empty() && !only_outputs.iter().any(|o| o == &s.name) {
+                continue;
+            }
+            if !gate_outputs.contains(s.name.as_str()) {
+                bail!(
+                    "output port '{}' exists in gold but is missing in gate (use --ignore-output if intentional)",
+                    s.name
+                );
+            }
+        }
+    }
 
     let one = miter.c_bool(true);
     let mut compared = 0usize;
@@ -120,6 +147,7 @@ fn embed_module(
     src: &Module,
     prefix: &str,
     shared_inputs: &HashMap<String, SignalId>,
+    import_assumes: bool,
 ) -> HashMap<SignalId, SignalId> {
     let mut sig_map: HashMap<SignalId, SignalId> = HashMap::new();
     for s in &src.signals {
@@ -250,16 +278,37 @@ fn embed_module(
             }),
         });
     }
-    // Preserve assumptions from gold/gate inside the miter.
-    for p in &src.properties {
-        if p.kind == PropertyKind::Assume {
-            dst.properties.push(Property {
-                name: format!("{prefix}.{}", p.name),
-                kind: PropertyKind::Assume,
-                cond: expr_map[p.cond.0],
-                en: expr_map[p.en.0],
-                source: p.source.clone(),
-            });
+    for mw in &src.comb_mem_writes {
+        dst.comb_mem_writes.push(MemWrite {
+            mem: mem_map[&mw.mem],
+            addr: expr_map[mw.addr.0],
+            data: expr_map[mw.data.0],
+            enable: expr_map[mw.enable.0],
+            clock: None,
+        });
+    }
+    // Preserve assumptions from gold inside the miter (plus property clock domains).
+    if import_assumes {
+        for p in &src.properties {
+            if p.kind == PropertyKind::Assume {
+                let pname = format!("{prefix}.{}", p.name);
+                if let Some(clk) = src.prop_clocks.get(&p.name) {
+                    dst.prop_clocks.insert(
+                        pname.clone(),
+                        vf_ir::ClockSpec {
+                            signal: sig_map[&clk.signal],
+                            edge: clk.edge,
+                        },
+                    );
+                }
+                dst.properties.push(Property {
+                    name: pname,
+                    kind: PropertyKind::Assume,
+                    cond: expr_map[p.cond.0],
+                    en: expr_map[p.en.0],
+                    source: p.source.clone(),
+                });
+            }
         }
     }
 
@@ -394,8 +443,28 @@ pub fn build_slec_miter(gold: &Module, gate: &Module, cfg: &SlecConfig) -> Resul
     }
 
     // 3. Optional Low-Power Clock Gating / observability qualifier (`--valid-cond`).
+    // If `latency_gold > 0` and the qualifier references un-prefixed or `gold.` signals, delay it
+    // by `latency_gold` cycles so it stays aligned with the delayed `gold` outputs!
     if let Some(cond_str) = &cfg.valid_cond {
-        let qual = parse_slec_cond(&mut miter, cond_str)?;
+        let mut qual = parse_slec_cond(&mut miter, cond_str)?;
+        if cfg.latency_gold > 0 && !cond_str.contains("gate.") {
+            for ld in 0..cfg.latency_gold {
+                let dsig = miter.add_signal(
+                    format!("$slec_valid_d_{ld}"),
+                    1,
+                    false,
+                    SignalKind::Reg,
+                );
+                miter.ffs.push(Ff {
+                    signal: dsig,
+                    next: qual,
+                    init: Some(vf_ir::ConstBits::zero(1)),
+                    clock: None,
+                    async_reset: None,
+                });
+                qual = miter.sig_expr(dsig);
+            }
+        }
         valid_en = miter.logic_and(valid_en, qual);
     }
 
@@ -455,25 +524,71 @@ pub fn build_slec_miter(gold: &Module, gate: &Module, cfg: &SlecConfig) -> Resul
     Ok(miter)
 }
 
-fn parse_slec_cond(m: &mut Module, expr: &str) -> Result<ExprId> {
-    let s = expr.trim();
-    if let Some((a, b)) = s.split_once("&&") {
-        let la = parse_slec_cond(m, a)?;
-        let lb = parse_slec_cond(m, b)?;
-        return Ok(m.logic_and(la, lb));
+fn split_top_level_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let op_b = op.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + op_b.len() <= bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + op_b.len()] == op_b {
+            return Some((&s[..i], &s[i + op_b.len()..]));
+        }
+        i += 1;
     }
-    if let Some((a, b)) = s.split_once("||") {
+    None
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (idx, b) in t.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 && idx + 1 < t.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+            if wraps_all && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+fn parse_slec_cond(m: &mut Module, expr: &str) -> Result<ExprId> {
+    let s = strip_outer_parens(expr);
+    // Standard boolean precedence: `||` binds looser than `&&`, which binds looser than `==`/`!=` and `!`.
+    if let Some((a, b)) = split_top_level_op(s, "||") {
         let la = parse_slec_cond(m, a)?;
         let lb = parse_slec_cond(m, b)?;
         return Ok(m.logic_or(la, lb));
     }
-    if let Some((lhs, rhs)) = s.split_once("==") {
+    if let Some((a, b)) = split_top_level_op(s, "&&") {
+        let la = parse_slec_cond(m, a)?;
+        let lb = parse_slec_cond(m, b)?;
+        return Ok(m.logic_and(la, lb));
+    }
+    if let Some((lhs, rhs)) = split_top_level_op(s, "==") {
         let l = resolve_slec_atom(m, lhs.trim(), None)?;
         let w = m.width(l);
         let r = resolve_slec_atom(m, rhs.trim(), Some(w))?;
         return Ok(m.eq(l, r, false));
     }
-    if let Some((lhs, rhs)) = s.split_once("!=") {
+    if let Some((lhs, rhs)) = split_top_level_op(s, "!=") {
         let l = resolve_slec_atom(m, lhs.trim(), None)?;
         let w = m.width(l);
         let r = resolve_slec_atom(m, rhs.trim(), Some(w))?;
@@ -509,9 +624,30 @@ fn resolve_slec_atom(m: &mut Module, tok: &str, width_hint: Option<u32>) -> Resu
     bail!("unknown signal or literal '{tok}' in SLEC --valid-cond")
 }
 
+fn prepare_equiv_miter(miter: &mut Module) {
+    if vf_ir::passes::has_multiple_clocks(miter) {
+        vf_ir::passes::clk2fflogic(miter);
+    }
+    if miter.ffs.iter().any(|f| f.async_reset.is_some()) {
+        vf_ir::passes::async2sync(miter);
+    }
+    vf_ir::opt::sweep_sequential(miter);
+}
+
 pub fn check_slec(gold: &Module, gate: &Module, cfg: &SlecConfig) -> Result<(Module, ProveOutcome)> {
     let mut miter = build_slec_miter(gold, gate, cfg)?;
-    vf_ir::opt::sweep_sequential(&mut miter);
+    prepare_equiv_miter(&mut miter);
+    // Combinational equivalence (CEC) fast path: when there are no FFs or memories, k=1 is exact!
+    if miter.ffs.is_empty() && miter.memories.is_empty() && cfg.engine != "pdr" {
+        let outcome = run_kinduction(
+            &miter,
+            &ProveConfig {
+                max_k: 1,
+                solver: cfg.solver.clone(),
+            },
+        )?;
+        return Ok((miter, outcome));
+    }
     let outcome = match cfg.engine.as_str() {
         "pdr" => crate::pdr::run_pdr(
             &miter,
@@ -553,7 +689,15 @@ pub fn check_slec(gold: &Module, gate: &Module, cfg: &SlecConfig) -> Result<(Mod
 
 pub fn check_equiv(gold: &Module, gate: &Module, cfg: &ProveConfig) -> Result<(Module, ProveOutcome)> {
     let mut miter = build_miter(gold, gate)?;
-    vf_ir::opt::sweep_sequential(&mut miter);
-    let outcome = run_kinduction(&miter, cfg)?;
+    prepare_equiv_miter(&mut miter);
+    let eff_cfg = if miter.ffs.is_empty() && miter.memories.is_empty() {
+        ProveConfig {
+            max_k: 1,
+            solver: cfg.solver.clone(),
+        }
+    } else {
+        cfg.clone()
+    };
+    let outcome = run_kinduction(&miter, &eff_cfg)?;
     Ok((miter, outcome))
 }

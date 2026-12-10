@@ -7,7 +7,7 @@ use std::thread;
 use vf_engine::bmc::{run_bmc, BmcConfig, BmcOutcome};
 use vf_engine::cover::{run_cover, CoverConfig};
 use vf_engine::kind::{run_kinduction, ProveConfig, ProveOutcome};
-use vf_engine::live::{run_live, LiveConfig, LiveOutcome};
+use vf_engine::live::{LiveConfig, LiveOutcome};
 use vf_engine::pdr::{run_pdr, PdrConfig};
 use vf_ir::passes::{
     async2sync, chformal, clk2fflogic, has_multiple_clocks, sync_single_clock_props, ChformalAction,
@@ -125,6 +125,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
         let mut passes: Vec<ScriptPass> = Vec::new();
         let mut top: Option<String> = None;
         let mut files: Vec<PathBuf> = Vec::new();
+        let mut include_dirs: Vec<PathBuf> = vec![base_dir.to_path_buf()];
         let mut defines: Vec<String> = Vec::new();
         let mut params: Vec<String> = Vec::new();
         let mut inline_files: HashMap<String, String> = HashMap::new();
@@ -277,11 +278,17 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                         } else {
                             base_dir.join(candidate)
                         };
-                        // Header files (.vh/.svh) are included via `include; add their dir to include_dirs only.
+                        // Header files (.vh/.svh/.h) are included via `include; add their dir to include_dirs only.
                         if matches!(
                             resolved.extension().and_then(|e| e.to_str()),
                             Some("vh" | "svh" | "h")
                         ) {
+                            if let Some(parent) = resolved.parent() {
+                                let p = parent.to_path_buf();
+                                if !include_dirs.contains(&p) {
+                                    include_dirs.push(p);
+                                }
+                            }
                             continue;
                         }
                         files.push(resolved);
@@ -311,7 +318,7 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
                 files,
                 top,
                 defines,
-                include_dirs: vec![base_dir.to_path_buf()],
+                include_dirs,
                 params,
                 formal_mode: true,
                 frontend: vf_slang::Frontend::Auto,
@@ -346,8 +353,13 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
         };
         compile.include_dirs.push(dir.clone());
         let mut inline_srcs = Vec::new();
-        for (fname, content) in &cfg.inline_files {
+        let mut sorted_inline: Vec<(&String, &String)> = cfg.inline_files.iter().collect();
+        sorted_inline.sort_by_key(|(k, _)| *k);
+        for (fname, content) in sorted_inline {
             let fp = dir.join(fname);
+            if let Some(parent) = fp.parent() {
+                fs::create_dir_all(parent)?;
+            }
             fs::write(&fp, content)?;
             if fname.ends_with(".v") || fname.ends_with(".sv") {
                 inline_srcs.push(fp);
@@ -490,12 +502,13 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
             }
             SbyMode::Live => {
                 let solver = first_smt_solver(&cfg.engines);
-                match run_live(
+                match vf_engine::live::run_live_with_engine(
                     &module,
                     &LiveConfig {
                         depth: cfg.depth,
                         solver,
                     },
+                    "auto",
                 )? {
                     LiveOutcome::Proved { engine, k } => (
                         "PASS".into(),
@@ -503,8 +516,8 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
                         vec![],
                     ),
                     LiveOutcome::Pass { depth } => (
-                        "PASS".into(),
-                        format!("no fair starving lasso up to depth {depth}"),
+                        "UNKNOWN".into(),
+                        format!("no fair starving lasso up to bounded depth {depth} (unbounded proof inconclusive)"),
                         vec![],
                     ),
                     LiveOutcome::Fail {
@@ -567,6 +580,7 @@ fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutc
         };
     }
 
+    let cancel = vf_smt::solver::CancelToken::new();
     let (tx, rx) = mpsc::channel::<Result<ProveOutcome>>();
     let mut handles = Vec::new();
     for eng in &cfg.engines {
@@ -574,12 +588,19 @@ fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutc
         let eng_clone = eng.clone();
         let depth = cfg.depth;
         let tx_clone = tx.clone();
+        let cancel_clone = std::sync::Arc::clone(&cancel);
         handles.push(thread::spawn(move || {
             let res = match eng_clone {
-                SbyEngine::SmtBmc { solver } => {
-                    run_kinduction(&m_clone, &ProveConfig { max_k: depth, solver })
-                }
-                SbyEngine::AbcPdr => run_pdr(&m_clone, &PdrConfig::default()),
+                SbyEngine::SmtBmc { solver } => vf_engine::kind::run_kinduction_cancellable(
+                    &m_clone,
+                    &ProveConfig { max_k: depth, solver },
+                    Some(cancel_clone),
+                ),
+                SbyEngine::AbcPdr => vf_engine::pdr::run_pdr_cancellable(
+                    &m_clone,
+                    &PdrConfig::default(),
+                    Some(cancel_clone),
+                ),
             };
             let _ = tx_clone.send(res);
         }));
@@ -590,6 +611,10 @@ fn run_prove_portfolio(module: &Module, cfg: &SbyTaskConfig) -> Result<ProveOutc
     for res in rx {
         match res {
             Ok(out @ (ProveOutcome::Proved { .. } | ProveOutcome::Fail { .. })) => {
+                cancel.cancel();
+                for h in handles {
+                    let _ = h.join();
+                }
                 return Ok(out);
             }
             Ok(other) => {
@@ -653,7 +678,14 @@ fn filter_section_lines<'a>(lines: &'a [String], tags: &HashSet<String>) -> Vec<
         if let Some((prefix, rest)) = line.split_once(':') {
             let p = prefix.trim();
             let r = rest.trim();
-            if is_valid_tag_prefix(p) && (!tags.is_empty() || p.starts_with('~')) {
+            // Do NOT misparse Windows drive letters (`C:\path\file.sv` or `C:/path/file.sv`) as SBY task tags!
+            let is_win_drive = p.len() == 1
+                && p.as_bytes()[0].is_ascii_alphabetic()
+                && (rest.starts_with('\\') || rest.starts_with('/'));
+            if !is_win_drive
+                && is_valid_tag_prefix(p)
+                && (!tags.is_empty() || p.starts_with('~'))
+            {
                 let matched = tags_match_prefix(p, tags);
                 if r.is_empty() {
                     // Start of multi-line tag block (`tag:` ... `--`)

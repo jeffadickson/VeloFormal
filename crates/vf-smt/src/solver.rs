@@ -34,6 +34,8 @@ impl CancelToken {
         }
         let slot = Arc::new(Mutex::new(Some(child)));
         if let Ok(mut list) = self.children.lock() {
+            // Reclaim completed/dropped slots so long-lived tokens don't leak memory.
+            list.retain(|s| s.lock().map(|g| g.is_some()).unwrap_or(false));
             if self.is_cancelled() {
                 if let Ok(mut guard) = slot.lock() {
                     if let Some(mut c) = guard.take() {
@@ -51,13 +53,16 @@ impl CancelToken {
     /// Signal cancellation and immediately terminate + reap all registered child processes.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(mut list) = self.children.lock() {
-            for slot in list.drain(..) {
-                if let Ok(mut guard) = slot.lock() {
-                    if let Some(mut c) = guard.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
+        let drained = if let Ok(mut list) = self.children.lock() {
+            std::mem::take(&mut *list)
+        } else {
+            Vec::new()
+        };
+        for slot in drained {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
                 }
             }
         }
@@ -83,10 +88,19 @@ pub fn resolve_solver_bin(solver_bin: &str) -> String {
     if p.components().count() > 1 {
         return solver_bin.to_string();
     }
-    let with_exe: Option<String> = if cfg!(windows) && !solver_bin.ends_with(".exe") {
-        Some(format!("{solver_bin}.exe"))
+    let lower = solver_bin.to_ascii_lowercase();
+    let win_exts: Vec<String> = if cfg!(windows)
+        && !lower.ends_with(".exe")
+        && !lower.ends_with(".cmd")
+        && !lower.ends_with(".bat")
+    {
+        vec![
+            format!("{solver_bin}.exe"),
+            format!("{solver_bin}.cmd"),
+            format!("{solver_bin}.bat"),
+        ]
     } else {
-        None
+        Vec::new()
     };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -94,37 +108,39 @@ pub fn resolve_solver_bin(solver_bin: &str) -> String {
             if cand.is_file() {
                 return cand.to_string_lossy().into_owned();
             }
-            if let Some(ref exe) = with_exe {
-                let cand_exe = dir.join(exe);
-                if cand_exe.is_file() {
-                    return cand_exe.to_string_lossy().into_owned();
+            for ext in &win_exts {
+                let cand_ext = dir.join(ext);
+                if cand_ext.is_file() {
+                    return cand_ext.to_string_lossy().into_owned();
                 }
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let local = std::path::PathBuf::from(&home)
-            .join(".local/bin")
-            .join(solver_bin);
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    if let Ok(home) = home {
+        let local_dir = std::path::PathBuf::from(&home).join(".local/bin");
+        let local = local_dir.join(solver_bin);
         if local.is_file() {
             return local.to_string_lossy().into_owned();
         }
-        if let Some(ref exe) = with_exe {
-            let local_exe = std::path::PathBuf::from(&home)
-                .join(".local/bin")
-                .join(exe);
-            if local_exe.is_file() {
-                return local_exe.to_string_lossy().into_owned();
+        for ext in &win_exts {
+            let local_ext = local_dir.join(ext);
+            if local_ext.is_file() {
+                return local_ext.to_string_lossy().into_owned();
             }
         }
     }
     solver_bin.to_string()
 }
 
-/// Returns true if `solver_bin` exists on `PATH` or in `$HOME/.local/bin`.
+/// Returns true if `solver_bin` exists on `PATH`, in `$HOME/.local/bin`, or at an explicit path.
 pub fn is_solver_available(solver_bin: &str) -> bool {
     let resolved = resolve_solver_bin(solver_bin);
-    std::path::Path::new(&resolved).is_file()
+    let rp = std::path::Path::new(&resolved);
+    if std::path::Path::new(solver_bin).components().count() <= 1 && rp.components().count() <= 1 {
+        return false;
+    }
+    rp.is_file()
 }
 
 pub struct SmtSolver {
@@ -133,6 +149,7 @@ pub struct SmtSolver {
     stdout: BufReader<ChildStdout>,
     cancel: Option<Arc<CancelToken>>,
     is_z3: bool,
+    is_quantified: bool,
     bytes_sent: usize,
 }
 
@@ -147,14 +164,18 @@ impl SmtSolver {
         }
         let resolved_bin = resolve_solver_bin(solver_bin);
         let mut cmd = Command::new(&resolved_bin);
-        let is_z3 = if solver_bin.contains("bitwuzla") {
+        let lower_bin = solver_bin.to_ascii_lowercase();
+        let is_z3 = if lower_bin.contains("bitwuzla") {
             cmd.args(["--lang", "smt2", "--produce-models"]);
             false
-        } else if solver_bin.contains("cvc5") {
-            cmd.args(["--incremental", "--lang", "smt2"]);
+        } else if lower_bin.contains("cvc5") {
+            cmd.args(["--incremental", "--lang", "smt2", "--produce-models"]);
             false
-        } else if solver_bin.contains("boolector") {
+        } else if lower_bin.contains("boolector") {
             cmd.args(["--smt2", "--incremental", "--model-gen"]);
+            false
+        } else if lower_bin.contains("yices") {
+            cmd.args(["--incremental"]);
             false
         } else {
             // Z3 default
@@ -185,6 +206,7 @@ impl SmtSolver {
             stdout,
             cancel,
             is_z3,
+            is_quantified: false,
             bytes_sent: 0,
         })
     }
@@ -194,6 +216,11 @@ impl SmtSolver {
     }
 
     pub fn send(&mut self, smt: &str) -> Result<()> {
+        if smt.contains("(set-logic ALL)") {
+            self.is_quantified = true;
+        } else if smt.contains("(set-logic ") {
+            self.is_quantified = false;
+        }
         self.bytes_sent += smt.len();
         self.stdin.write_all(smt.as_bytes())?;
         self.stdin.flush()?;
@@ -209,11 +236,16 @@ impl SmtSolver {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        self.bytes_sent = 0;
+        self.is_quantified = false;
         self.send("(reset)\n")
     }
 
     pub fn check_sat(&mut self) -> Result<SatResult> {
-        if self.is_z3 && self.bytes_sent >= 65_536 {
+        // On large quantifier-free BV/ABV formulas (>= 64 KB), Z3's `or-else qfbv smt` tactic
+        // enables full preprocessing (`solve-eqs` + `qfbv`), avoiding multi-minute stalls on deep
+        // FIFO/UART unrollings, while keeping quantified `ALL` formulas on plain `(check-sat)`.
+        if self.is_z3 && !self.is_quantified && self.bytes_sent >= 65_536 {
             self.send("(check-sat-using (or-else qfbv smt))\n")?;
         } else {
             self.send("(check-sat)\n")?;
@@ -225,6 +257,40 @@ impl SmtSolver {
             "unknown" => Ok(SatResult::Unknown),
             other => bail!("unexpected solver response to (check-sat): {other}"),
         }
+    }
+
+    /// Incremental assumption-based satisfiability check (preserves learned clauses across queries).
+    pub fn check_sat_assuming(&mut self, assumptions: &[&str]) -> Result<SatResult> {
+        let mut cmd = String::from("(check-sat-assuming (");
+        for a in assumptions {
+            cmd.push(' ');
+            cmd.push_str(a);
+        }
+        cmd.push_str("))\n");
+        self.send(&cmd)?;
+        let line = self.read_nonempty_line()?;
+        match line.trim() {
+            "sat" => Ok(SatResult::Sat),
+            "unsat" => Ok(SatResult::Unsat),
+            "unknown" => Ok(SatResult::Unknown),
+            other => bail!("unexpected solver response to (check-sat-assuming): {other}"),
+        }
+    }
+
+    /// Query raw string values for a list of SMT terms from the current SAT model.
+    pub fn get_raw_values(&mut self, terms: &[String]) -> Result<Vec<(String, String)>> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = String::from("(get-value (");
+        for t in terms {
+            query.push(' ');
+            query.push_str(t);
+        }
+        query.push_str("))\n");
+        self.send(&query)?;
+        let resp = self.read_balanced_sexp()?;
+        parse_get_value(&resp)
     }
 
     pub fn extract_trace(&mut self, m: &Module, steps: usize) -> Result<Vec<TraceFrame>> {
@@ -243,15 +309,14 @@ impl SmtSolver {
             query.push_str("))\n");
             self.send(&query)?;
             let resp = self.read_balanced_sexp()?;
-            let parsed = parse_get_value(&resp)?;
+            let parsed_map: std::collections::HashMap<String, String> =
+                parse_get_value(&resp)?.into_iter().collect();
             for s in &m.signals {
                 let key = sig_name(s.id, t);
-                let bits = parsed
-                    .iter()
-                    .find(|(k, _)| k == &key)
-                    .map(|(_, v)| parse_smt_bv(v, s.width))
-                    .transpose()?
-                    .unwrap_or_else(|| ConstBits::zero(s.width));
+                let bits = match parsed_map.get(&key) {
+                    Some(v) => parse_smt_bv(v, s.width)?,
+                    None => ConstBits::zero(s.width),
+                };
                 values.push((s.name.clone(), bits));
             }
             frames.push(TraceFrame { step: t, values });
@@ -278,22 +343,48 @@ impl SmtSolver {
         let mut buf = String::new();
         let mut depth: i32 = 0;
         let mut started = false;
+        let mut in_string = false;
+        let mut in_quoted_sym = false;
         loop {
             let mut line = String::new();
             let n = self.stdout.read_line(&mut line)?;
             if n == 0 {
                 bail!("SMT solver closed stdout while reading S-expression");
             }
-            for ch in line.chars() {
-                if ch == '(' {
-                    depth += 1;
-                    started = true;
-                } else if ch == ')' {
-                    depth -= 1;
+            let mut chars = line.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if in_string {
+                    if ch == '"' {
+                        if chars.peek() == Some(&'"') {
+                            let _ = chars.next();
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                if in_quoted_sym {
+                    if ch == '|' {
+                        in_quoted_sym = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    ';' => break, // SMT-LIB2 comment to end of line
+                    '"' => in_string = true,
+                    '|' => in_quoted_sym = true,
+                    '(' => {
+                        depth += 1;
+                        started = true;
+                    }
+                    ')' => {
+                        depth -= 1;
+                    }
+                    _ => {}
                 }
             }
             buf.push_str(&line);
-            if started && depth <= 0 {
+            if started && !in_string && !in_quoted_sym && depth <= 0 {
                 return Ok(buf);
             }
         }
@@ -314,27 +405,122 @@ impl Drop for SmtSolver {
 }
 
 fn parse_get_value(sexp: &str) -> Result<Vec<(String, String)>> {
-    // Parse `((s0_t0 #b0000) (s1_t0 #x0f) ...)`
+    // Parse `((s0_t0 #b0000) (s1_t0 #x0f) (s2_t0 (_ bv5 8)) ...)`
+    let trimmed = sexp.trim();
+    if trimmed.starts_with("(error") {
+        bail!("SMT solver error in (get-value): {trimmed}");
+    }
     let mut out = Vec::new();
-    let tokens: Vec<String> = tokenize_sexp(sexp);
-    let mut i = 0;
+    let tokens: Vec<String> = tokenize_sexp(trimmed);
+    if tokens.len() < 2 || tokens[0] != "(" {
+        return Ok(out);
+    }
+    let mut i = 1; // skip outer '('
     while i < tokens.len() {
-        if tokens[i] == "(" && i + 3 < tokens.len() && tokens[i + 1] != "(" && tokens[i + 3] == ")"
-        {
-            out.push((tokens[i + 1].clone(), tokens[i + 2].clone()));
-            i += 4;
-        } else {
+        if tokens[i] == ")" {
+            break;
+        }
+        if tokens[i] != "(" {
+            i += 1;
+            continue;
+        }
+        i += 1; // skip entry '('
+        let Some((key, next_i)) = consume_sexp_atom_or_list(&tokens, i) else {
+            break;
+        };
+        let Some((val, after_val)) = consume_sexp_atom_or_list(&tokens, next_i) else {
+            break;
+        };
+        out.push((key, val));
+        i = after_val;
+        if i < tokens.len() && tokens[i] == ")" {
             i += 1;
         }
     }
     Ok(out)
 }
 
+fn consume_sexp_atom_or_list(tokens: &[String], start: usize) -> Option<(String, usize)> {
+    if start >= tokens.len() {
+        return None;
+    }
+    if tokens[start] != "(" {
+        return Some((tokens[start].clone(), start + 1));
+    }
+    let mut depth = 0usize;
+    let mut out = String::new();
+    let mut i = start;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t == "(" {
+            if !out.is_empty() && !out.ends_with('(') {
+                out.push(' ');
+            }
+            out.push('(');
+            depth += 1;
+        } else if t == ")" {
+            out.push(')');
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some((out, i + 1));
+            }
+        } else {
+            if !out.is_empty() && !out.ends_with('(') {
+                out.push(' ');
+            }
+            out.push_str(t);
+        }
+        i += 1;
+    }
+    Some((out, i))
+}
+
 fn tokenize_sexp(s: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    for ch in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            ';' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut lit = String::from("\"");
+                while let Some(c) = chars.next() {
+                    lit.push(c);
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            lit.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                tokens.push(lit);
+            }
+            '|' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut sym = String::from("|");
+                for c in chars.by_ref() {
+                    sym.push(c);
+                    if c == '|' {
+                        break;
+                    }
+                }
+                tokens.push(sym);
+            }
             '(' | ')' => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
@@ -356,11 +542,18 @@ fn tokenize_sexp(s: &str) -> Vec<String> {
 }
 
 fn parse_smt_bv(lit: &str, width: u32) -> Result<ConstBits> {
-    if let Some(bin) = lit.strip_prefix("#b") {
+    let trimmed = lit.trim();
+    if let Some(bin) = trimmed.strip_prefix("#b") {
+        if bin.is_empty() || !bin.bytes().all(|b| b == b'0' || b == b'1') {
+            bail!("invalid binary SMT-LIB2 bitvector literal: {lit}");
+        }
         let c = ConstBits::new(bin.len() as u32, bin);
         return Ok(c.resize_zext(width));
     }
-    if let Some(hex) = lit.strip_prefix("#x") {
+    if let Some(hex) = trimmed.strip_prefix("#x") {
+        if hex.is_empty() {
+            bail!("empty hex SMT-LIB2 bitvector literal: {lit}");
+        }
         let mut bits = String::with_capacity(hex.len() * 4);
         for ch in hex.chars() {
             let v = ch
@@ -371,7 +564,47 @@ fn parse_smt_bv(lit: &str, width: u32) -> Result<ConstBits> {
         let c = ConstBits::new(bits.len() as u32, bits);
         return Ok(c.resize_zext(width));
     }
+    if let Some(inner) = trimmed.strip_prefix("(_ bv").and_then(|s| s.strip_suffix(')')) {
+        let mut parts = inner.split_whitespace();
+        let dec_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing decimal value in SMT bv literal: {lit}"))?;
+        let lit_w: u32 = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing width in SMT bv literal: {lit}"))?
+            .parse()
+            .with_context(|| format!("invalid width in SMT bv literal: {lit}"))?;
+        let bits = decimal_str_to_bits(dec_str, lit_w)?;
+        let c = ConstBits::new(lit_w, bits);
+        return Ok(c.resize_zext(width));
+    }
+    if trimmed == "true" {
+        return Ok(ConstBits::from_u64(width, 1));
+    }
+    if trimmed == "false" {
+        return Ok(ConstBits::zero(width));
+    }
     bail!("unsupported SMT-LIB2 bitvector literal: {lit}")
+}
+
+/// Convert an arbitrary-precision non-negative decimal string to an MSB-first binary string of `width` bits.
+fn decimal_str_to_bits(dec: &str, width: u32) -> Result<String> {
+    if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid decimal integer in SMT bitvector: {dec}");
+    }
+    let mut digits: Vec<u8> = dec.bytes().map(|b| b - b'0').collect();
+    let mut rev_bits = Vec::with_capacity(width as usize);
+    for _ in 0..width {
+        let mut rem = 0u8;
+        for d in &mut digits {
+            let cur = rem * 10 + *d;
+            *d = cur / 2;
+            rem = cur % 2;
+        }
+        rev_bits.push(if rem == 1 { b'1' } else { b'0' });
+    }
+    rev_bits.reverse();
+    Ok(String::from_utf8(rev_bits).unwrap())
 }
 
 /// Persistent incremental SMT worker pool keeping warm `z3`/`bitwuzla`/`cvc5` processes
@@ -393,10 +626,8 @@ impl SmtSolverPool {
 
     pub fn checkout(&self) -> Result<SmtSolver> {
         if let Ok(mut guard) = self.idle.lock() {
-            while let Some(mut s) = guard.pop() {
-                if s.reset().is_ok() {
-                    return Ok(s);
-                }
+            if let Some(s) = guard.pop() {
+                return Ok(s);
             }
         }
         SmtSolver::spawn(&self.solver_bin)
@@ -404,6 +635,10 @@ impl SmtSolverPool {
 
     pub fn checkin(&self, mut solver: SmtSolver) {
         if solver.is_cancelled() {
+            return;
+        }
+        // Only pool solvers known to support `(reset)`.
+        if self.solver_bin.to_ascii_lowercase().contains("boolector") {
             return;
         }
         if solver.reset().is_err() {

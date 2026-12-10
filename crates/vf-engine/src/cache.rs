@@ -22,11 +22,10 @@ pub fn content_hash_hex(data: &[u8]) -> String {
 pub fn module_fingerprint(m: &Module, tag: &str) -> String {
     let mut pruned = m.clone();
     vf_ir::passes::coi_prune(&mut pruned);
+    // Preserve declaration & write-priority ordering in `dump_module` (now includes meminit,
+    // indexed memwr#/comb_memwr#, and prop_clocks).
     let dump = vf_ir::fmt::dump_module(&pruned);
-    let mut lines: Vec<&str> = dump.lines().collect();
-    lines.sort_unstable();
-    let canonical = lines.join("\n");
-    let payload = format!("vf-v{}|{tag}|{canonical}", env!("CARGO_PKG_VERSION"));
+    let payload = format!("vf-v{}|{tag}|{dump}", env!("CARGO_PKG_VERSION"));
     content_hash_hex(payload.as_bytes())
 }
 
@@ -47,8 +46,12 @@ pub struct ProofCache {
     data: CacheFile,
 }
 
+static CACHE_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl ProofCache {
     pub fn open(dir: &Path) -> Self {
+        let _guard = CACHE_IO_LOCK.lock().ok();
         let path = dir.join("proofs.json");
         let data = fs::read_to_string(&path)
             .ok()
@@ -62,11 +65,28 @@ impl ProofCache {
     }
 
     pub fn insert(&mut self, key: String, verdict: CachedVerdict) -> Result<()> {
+        let _guard = CACHE_IO_LOCK.lock().ok();
+        // Reload latest on-disk entries before merging so concurrent workers never clobber entries.
+        if let Ok(existing_str) = fs::read_to_string(&self.path) {
+            if let Ok(existing) = serde_json::from_str::<CacheFile>(&existing_str) {
+                for (k, v) in existing.entries {
+                    self.data.entries.entry(k).or_insert(v);
+                }
+            }
+        }
         self.data.entries.insert(key, verdict);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.path, serde_json::to_string_pretty(&self.data)?)?;
+        let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        fs::write(&tmp_path, serde_json::to_string_pretty(&self.data)?)?;
+        if fs::rename(&tmp_path, &self.path).is_err() {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::rename(&tmp_path, &self.path);
+        }
         Ok(())
     }
 }

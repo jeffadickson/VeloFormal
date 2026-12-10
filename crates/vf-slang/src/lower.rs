@@ -950,6 +950,18 @@ impl Lowerer {
         None
     }
 
+    fn looks_like_reset_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let leaf = lower.rsplit('.').next().unwrap_or(&lower);
+        leaf.contains("rst") || leaf.contains("reset") || leaf.contains("clr") || leaf == "arst"
+    }
+
+    fn looks_like_clock_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let leaf = lower.rsplit('.').next().unwrap_or(&lower);
+        leaf.contains("clk") || leaf.contains("clock")
+    }
+
     fn extract_clock_and_async_reset(
         &mut self,
         events: &[TimingJson],
@@ -964,6 +976,18 @@ impl Lowerer {
                     && matches!((x0, x1), (Expr::Ref { name: n0, .. }, Expr::Ref { name: n1, .. }) if n0 == n1)
                 {
                     return (self.extract_clock_spec("edge", x0), None);
+                }
+                // Detect reversed order `@(negedge rst_n or posedge clk)` where event 0 is reset
+                // and event 1 is clock!
+                if let (Expr::Ref { name: n0, .. }, Expr::Ref { name: n1, .. }) = (x0, x1) {
+                    if Self::looks_like_reset_name(n0) && Self::looks_like_clock_name(n1) {
+                        let clk = self.extract_clock_spec(e1, x1);
+                        let async_rst = self
+                            .module
+                            .find_signal(n0)
+                            .map(|sig| (sig, e0 == "negedge"));
+                        return (clk, async_rst);
+                    }
                 }
             }
         }
@@ -1045,7 +1069,8 @@ impl Lowerer {
 
         // If the clocked block declared an async reset sensitivity (e.g. `posedge clk or negedge rst_n`),
         // extract the reset condition + reset value from the top-level `if` when present so `async2sync`
-        // can model immediate asynchronous reset accurately.
+        // can model immediate asynchronous reset accurately (supporting both `if (!rst_n) rst else norm`
+        // and inverted `if (rst_n) norm else rst`, without duplicating assertions/covers/aux_ffs).
         let mut arst_vals: HashMap<SignalId, AsyncReset> = HashMap::new();
         if let Some((rst_sig, active_low)) = async_rst {
             let rst_e = self.module.sig_expr(rst_sig);
@@ -1054,27 +1079,56 @@ impl Lowerer {
             } else {
                 self.module.to_bool(rst_e)
             };
-            if let Some(Stmt::If { then, .. }) = unwrap_single_stmt(stmt) {
-                let mut rst_env = HashMap::new();
-                let mut rst_nba = HashMap::new();
-                let mut dummy_mw = Vec::new();
-                let _ = self.lower_stmt(
-                    then,
-                    rst_cond,
-                    &mut rst_env,
-                    &mut rst_nba,
-                    &mut dummy_mw,
-                    true,
-                    clock,
+            if let Some(Stmt::If {
+                cond,
+                then,
+                else_branch,
+                ..
+            }) = unwrap_single_stmt(stmt)
+            {
+                // Detect inverted branch polarity: `if (rst_n) normal else reset` when `active_low`,
+                // or `if (!rst) normal else reset` when `!active_low`.
+                let rst_name = self.module.signal(rst_sig).name.as_str();
+                let cond_is_bare_rst = matches!(cond, Expr::Ref { name, .. } if name == rst_name);
+                let cond_is_not_rst = matches!(
+                    cond,
+                    Expr::Unary { op, operand, .. }
+                        if matches!(op.as_str(), "LogicalNot" | "BitwiseNot")
+                            && matches!(operand.as_ref(), Expr::Ref { name, .. } if name == rst_name)
                 );
-                for (sig, val) in rst_nba.into_iter().chain(rst_env) {
-                    arst_vals.insert(
-                        sig,
-                        AsyncReset {
-                            cond: rst_cond,
-                            reset_val: val,
-                        },
+                let use_else = (active_low && cond_is_bare_rst) || (!active_low && cond_is_not_rst);
+                let reset_stmt_opt: Option<&Stmt> = if use_else {
+                    else_branch.as_deref()
+                } else {
+                    Some(then.as_ref())
+                };
+                if let Some(reset_stmt) = reset_stmt_opt {
+                    let saved_props_len = self.module.properties.len();
+                    let saved_aux_len = self.aux_ffs.len();
+                    let mut rst_env = HashMap::new();
+                    let mut rst_nba = HashMap::new();
+                    let mut dummy_mw = Vec::new();
+                    let _ = self.lower_stmt(
+                        reset_stmt,
+                        rst_cond,
+                        &mut rst_env,
+                        &mut rst_nba,
+                        &mut dummy_mw,
+                        true,
+                        clock,
                     );
+                    // Discard any duplicate properties or aux FFs created during reset-value extraction.
+                    self.module.properties.truncate(saved_props_len);
+                    self.aux_ffs.truncate(saved_aux_len);
+                    for (sig, val) in rst_nba.into_iter().chain(rst_env) {
+                        arst_vals.insert(
+                            sig,
+                            AsyncReset {
+                                cond: rst_cond,
+                                reset_val: val,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1082,17 +1136,14 @@ impl Lowerer {
         let mut driven_in_this_block: HashSet<SignalId> = HashSet::new();
         for (sig, val) in nba_writes {
             let arst = arst_vals.remove(&sig);
-            let combined = if let Some(blk_val) = blocking_env.remove(&sig) {
-                let mut cache = HashMap::new();
-                replace_sig_in_expr(&mut self.module, val, sig, blk_val, &mut cache)
-            } else {
-                val
-            };
+            // `Stmt::Nba` already lowered its RHS against `blocking_env`, so do NOT substitute
+            // `blocking_env` a second time (which would double-apply `a = a + 1; a <= a + 2;`).
+            let _ = blocking_env.remove(&sig);
             if self.inst.multi_driver_checks && self.seq_drivers.contains_key(&sig) {
                 self.record_multi_driven(sig, "driven by multiple clocked always blocks");
             }
             driven_in_this_block.insert(sig);
-            self.seq_drivers.insert(sig, (combined, clock, arst));
+            self.seq_drivers.insert(sig, (val, clock, arst));
         }
         for (sig, val) in blocking_env {
             let arst = arst_vals.remove(&sig);
@@ -1143,7 +1194,7 @@ impl Lowerer {
                     }
                 }
                 let val = self.lower_expr(rhs, env)?;
-                let res = self.apply_write(lhs, val, guard, env, mem_writes, false, clock);
+                let res = self.apply_write(lhs, val, guard, env, None, mem_writes, false, clock);
                 self.module.restore_current_source(prev_src);
                 res
             }
@@ -1155,7 +1206,7 @@ impl Lowerer {
                     }
                 }
                 let val = self.lower_expr(rhs, env)?;
-                let res = self.apply_write(lhs, val, guard, nba, mem_writes, true, clock);
+                let res = self.apply_write(lhs, val, guard, nba, Some(env), mem_writes, true, clock);
                 self.module.restore_current_source(prev_src);
                 res
             }
@@ -1244,7 +1295,7 @@ impl Lowerer {
                 self.cur_guard = saved_g;
 
                 self.merge_maps(cond_b, env, &then_env, &else_env, false);
-                self.merge_maps(cond_b, nba, &then_nba, &else_nba, true);
+                self.merge_nba_maps(cond_b, nba, &then_nba, &else_nba, &then_env, &else_env);
                 if !then_locals.is_empty() || !else_locals.is_empty() {
                     let mut merged_locals = std::mem::take(&mut self.local_exprs);
                     self.merge_local_maps(cond_b, &mut merged_locals, &then_locals, &else_locals);
@@ -1379,7 +1430,7 @@ impl Lowerer {
                     let prev_env = cur_env.clone();
                     let prev_nba = cur_nba.clone();
                     self.merge_maps(cond, &mut cur_env, &b_env, &prev_env, false);
-                    self.merge_maps(cond, &mut cur_nba, &b_nba, &prev_nba, true);
+                    self.merge_nba_maps(cond, &mut cur_nba, &b_nba, &prev_nba, &b_env, &prev_env);
                     if !b_locals.is_empty() || !cur_locals.is_empty() {
                         let prev_locals = cur_locals.clone();
                         self.merge_local_maps(cond, &mut cur_locals, &b_locals, &prev_locals);
@@ -1638,7 +1689,36 @@ impl Lowerer {
                         _ => "live",
                     };
                     let en = self.apply_disable(guard);
-                    self.add_property(mapped_kind, c, en, loc);
+                    let is_unconditional = matches!(
+                        &self.module.expr(en).kind,
+                        ExprKind::Const(cb) if cb.is_all_ones()
+                    );
+                    if is_unconditional || assert_kind == "cover" {
+                        self.add_property(mapped_kind, c, en, loc);
+                    } else {
+                        // Guarded `req |-> s_eventually ack`: latch a sticky pending bit so a
+                        // single pulse of `req` followed by `ack == 0` forever is NOT vacuously proved!
+                        let pend_name = format!("$sva_ev_pend_{}", self.past_counter);
+                        self.past_counter += 1;
+                        let pend_sig =
+                            self.module.add_signal(pend_name, 1, false, SignalKind::Reg);
+                        self.module.signal_mut(pend_sig).init = Some(ConstBits::zero(1));
+                        let pend_e = self.module.sig_expr(pend_sig);
+                        let active = self.module.logic_or(pend_e, en);
+                        let not_c = self.module.logic_not(c);
+                        let still_pend_raw = self.module.logic_and(active, not_c);
+                        let still_pend = self.apply_disable(still_pend_raw);
+                        self.aux_ffs.push(Ff {
+                            signal: pend_sig,
+                            next: still_pend,
+                            init: Some(ConstBits::zero(1)),
+                            clock: self.cur_clock,
+                            async_reset: None,
+                        });
+                        let done_or_idle = self.module.logic_not(still_pend);
+                        let one = self.module.c_bool(true);
+                        self.add_property(mapped_kind, done_or_idle, one, loc);
+                    }
                     Ok(())
                 }
                 "Nexttime" | "SNexttime" | "NextTime" | "SNextTime" => {
@@ -1699,14 +1779,67 @@ impl Lowerer {
                     Ok(())
                 }
                 "Throughout" => {
-                    // `cond throughout seq`: `cond` holds on every cycle while `seq` evaluates.
+                    // `cond throughout seq`: `cond` holds on EVERY cycle while `seq` evaluates.
+                    let c = self.lower_assertion_bool(left, env)?;
+                    if let AssertionExpr::SeqConcat { elements } = right.as_ref() {
+                        // Assert `cond` at every cycle across the bounded sequence span, then lower `right`.
+                        let mut cur_en = self.apply_disable(guard);
+                        self.add_property(assert_kind, c, cur_en, loc);
+                        for el in elements {
+                            let span = el.delay_max.unwrap_or(el.delay_min) as usize;
+                            for _ in 0..span {
+                                cur_en = self.make_sva_delay_reg(cur_en);
+                                let step_en = self.apply_disable(cur_en);
+                                self.add_property(assert_kind, c, step_en, loc);
+                            }
+                        }
+                        self.lower_concurrent_assert(assert_kind, right, guard, env, loc)
+                    } else {
+                        let right_b = self.lower_assertion_bool(right, env)?;
+                        let en = self.apply_disable(guard);
+                        let both = self.module.logic_and(c, right_b);
+                        self.add_property(assert_kind, both, en, loc);
+                        Ok(())
+                    }
+                }
+                "AcceptOn" | "SyncAcceptOn" => {
+                    // `accept_on(cond) prop`: if `cond` holds, property vacuously succeeds (acts like disable iff).
+                    let c = self.lower_assertion_bool(left, env)?;
+                    let prev_dis = self.cur_disable;
+                    self.cur_disable = Some(match prev_dis {
+                        Some(d) => self.module.logic_or(d, c),
+                        None => c,
+                    });
+                    let res = self.lower_concurrent_assert(assert_kind, right, guard, env, loc);
+                    self.cur_disable = prev_dis;
+                    res
+                }
+                "RejectOn" | "SyncRejectOn" => {
+                    // `reject_on(cond) prop`: if `cond` holds while active, property immediately fails!
                     let c = self.lower_assertion_bool(left, env)?;
                     let not_c = self.module.logic_not(c);
-                    // For `cond throughout (##[M:N] target)` or simple seq, lower right AND assert `cond` until seq finishes.
-                    let right_b = self.lower_assertion_bool(right, env)?;
                     let en = self.apply_disable(guard);
-                    let both = self.module.logic_and(c, right_b);
-                    let _ = not_c;
+                    self.add_property(assert_kind, not_c, en, loc);
+                    self.lower_concurrent_assert(assert_kind, right, guard, env, loc)
+                }
+                "OverlappedFollowedBy" => {
+                    // `seq #-# prop`: match `seq` and then evaluate `prop` on the same cycle (dual of |->).
+                    let a = self.lower_assertion_bool(left, env)?;
+                    let new_guard = self.module.logic_and(guard, a);
+                    self.lower_concurrent_assert(assert_kind, right, new_guard, env, loc)
+                }
+                "NonOverlappedFollowedBy" => {
+                    // `seq #=# prop`: match `seq` and evaluate `prop` on the next cycle.
+                    let a = self.lower_assertion_bool(left, env)?;
+                    let trig = self.module.logic_and(guard, a);
+                    let next_trig = self.make_sva_delay_reg(trig);
+                    self.lower_concurrent_assert(assert_kind, right, next_trig, env, loc)
+                }
+                "Intersect" | "Within" => {
+                    let a = self.lower_assertion_bool(left, env)?;
+                    let b = self.lower_assertion_bool(right, env)?;
+                    let both = self.module.logic_and(a, b);
+                    let en = self.apply_disable(guard);
                     self.add_property(assert_kind, both, en, loc);
                     Ok(())
                 }
@@ -1753,7 +1886,7 @@ impl Lowerer {
                                     signal: arm_sig,
                                     next: next_arm,
                                     init: Some(ConstBits::zero(1)),
-                                    clock: None,
+                                    clock: self.cur_clock,
                                     async_reset: None,
                                 });
                                 let en = self.apply_disable(armed_now);
@@ -1774,7 +1907,7 @@ impl Lowerer {
                                     signal: pend_sig,
                                     next: still_pend,
                                     init: Some(ConstBits::zero(1)),
-                                    clock: None,
+                                    clock: self.cur_clock,
                                     async_reset: None,
                                 });
                                 let done_or_idle = self.module.logic_not(still_pend);
@@ -1798,7 +1931,7 @@ impl Lowerer {
                                     signal: arm_sig,
                                     next: next_arm,
                                     init: Some(ConstBits::zero(1)),
-                                    clock: None,
+                                    clock: self.cur_clock,
                                     async_reset: None,
                                 });
                                 cur_trig = self.module.logic_and(armed_now, target);
@@ -1861,6 +1994,13 @@ impl Lowerer {
                             self.lower_concurrent_assert(assert_kind, inner_expr, cur_trig, env, loc)?;
                         } else {
                             let cond = self.lower_assertion_bool(inner_expr, env)?;
+                            // In a consequent sequence `req |-> ##1 mid ##1 ack`, intermediate steps
+                            // for assert/assume are ALSO proof obligations (not merely extra guards
+                            // that make failures of `mid` vacuously pass!).
+                            if assert_kind != "cover" && d_min == d_max {
+                                let step_en = self.apply_disable(cur_trig);
+                                self.add_property(assert_kind, cond, step_en, loc);
+                            }
                             cur_trig = self.module.logic_and(cur_trig, cond);
                         }
                     }
@@ -1934,7 +2074,7 @@ impl Lowerer {
                     signal: pend_sig,
                     next: next_pend,
                     init: Some(ConstBits::zero(1)),
-                    clock: None,
+                    clock: self.cur_clock,
                     async_reset: None,
                 });
                 self.aux_ffs.push(Ff {
@@ -2078,11 +2218,29 @@ impl Lowerer {
                 res
             }
             AssertionExpr::SeqConcat { elements } => {
-                // Sequence match indicator for antecedent `a ##1 b |-> c` and leading `##1 a |-> b`
+                // Sequence match indicator for antecedent `a ##1 b |-> c`, `a ##[1:3] b |-> c`, and `##1 a |-> b`
                 let mut matched = self.module.c_bool(true);
                 for el in elements.iter() {
-                    for _ in 0..el.delay_min {
-                        matched = self.make_sva_delay_reg(matched);
+                    let d_min = el.delay_min as usize;
+                    let d_max = el.delay_max.unwrap_or(el.delay_min) as usize;
+                    if d_min == d_max {
+                        for _ in 0..d_min {
+                            matched = self.make_sva_delay_reg(matched);
+                        }
+                    } else if d_max > d_min {
+                        let mut shifted = matched;
+                        let mut any = if d_min == 0 {
+                            matched
+                        } else {
+                            self.module.c_bool(false)
+                        };
+                        for step in 1..=d_max {
+                            shifted = self.make_sva_delay_reg(shifted);
+                            if step >= d_min {
+                                any = self.module.logic_or(any, shifted);
+                            }
+                        }
+                        matched = any;
                     }
                     let c = self.lower_assertion_bool(&el.expr, env)?;
                     matched = self.module.logic_and(matched, c);
@@ -2237,6 +2395,40 @@ impl Lowerer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn merge_nba_maps(
+        &mut self,
+        cond: ExprId,
+        target: &mut HashMap<SignalId, ExprId>,
+        then_nba: &HashMap<SignalId, ExprId>,
+        else_nba: &HashMap<SignalId, ExprId>,
+        then_env: &HashMap<SignalId, ExprId>,
+        else_env: &HashMap<SignalId, ExprId>,
+    ) {
+        let mut keys: Vec<SignalId> = then_nba.keys().chain(else_nba.keys()).copied().collect();
+        keys.sort_by_key(|k| k.0);
+        keys.dedup();
+
+        for sig in keys {
+            let t = then_nba
+                .get(&sig)
+                .copied()
+                .or_else(|| target.get(&sig).copied())
+                .or_else(|| then_env.get(&sig).copied())
+                .or_else(|| self.seq_drivers.get(&sig).map(|(e, _, _)| *e))
+                .unwrap_or_else(|| self.module.sig_expr(sig));
+            let e = else_nba
+                .get(&sig)
+                .copied()
+                .or_else(|| target.get(&sig).copied())
+                .or_else(|| else_env.get(&sig).copied())
+                .or_else(|| self.seq_drivers.get(&sig).map(|(e, _, _)| *e))
+                .unwrap_or_else(|| self.module.sig_expr(sig));
+            let merged = self.module.mux(cond, t, e);
+            target.insert(sig, merged);
+        }
+    }
+
     fn merge_local_maps(
         &mut self,
         cond: ExprId,
@@ -2315,6 +2507,7 @@ impl Lowerer {
         rhs: ExprId,
         guard: ExprId,
         target: &mut HashMap<SignalId, ExprId>,
+        read_env: Option<&HashMap<SignalId, ExprId>>,
         mem_writes: &mut Vec<MemWrite>,
         is_nba: bool,
         clock: Option<ClockSpec>,
@@ -2353,7 +2546,7 @@ impl Lowerer {
                     }
                     offset -= w;
                     let slice = self.module.slice(rhs, offset + w - 1, offset);
-                    self.apply_write(op, slice, guard, target, mem_writes, is_nba, clock)?;
+                    self.apply_write(op, slice, guard, target, read_env, mem_writes, is_nba, clock)?;
                 }
                 Ok(())
             }
@@ -2367,7 +2560,7 @@ impl Lowerer {
                 let lo = *bit_offset as u32;
                 let hi = lo + *width - 1;
                 let updated = self.module.update_slice(base, hi, lo, rhs);
-                self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock)
+                self.apply_write(value, updated, guard, target, read_env, mem_writes, is_nba, clock)
             }
             Expr::BitSelect {
                 width,
@@ -2395,7 +2588,8 @@ impl Lowerer {
                     }
                 } else {
                     let num_elems = (w / elem_w).max(1);
-                    let sel_e = self.lower_expr(selector, target)?;
+                    let sel_env = read_env.unwrap_or(target);
+                    let sel_e = self.lower_expr(selector, sel_env)?;
                     if let ExprKind::Const(c) = &self.module.expr(sel_e).kind {
                         if let Some(idx) = c.to_u64() {
                             let elem_idx =
@@ -2408,7 +2602,7 @@ impl Lowerer {
                                 base
                             };
                             return self.apply_write(
-                                value, updated, guard, target, mem_writes, is_nba, clock,
+                                value, updated, guard, target, read_env, mem_writes, is_nba, clock,
                             );
                         }
                     }
@@ -2441,7 +2635,7 @@ impl Lowerer {
                     let shifted = self.module.intern(w, ExprKind::Shl(rhs_zext, bit_shift));
                     self.module.intern(w, ExprKind::Or(cleared, shifted))
                 };
-                self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock)
+                self.apply_write(value, updated, guard, target, read_env, mem_writes, is_nba, clock)
             }
             Expr::RangeSelect {
                 width,
@@ -2497,7 +2691,7 @@ impl Lowerer {
                             let dw = mem.data_width;
                             let depth = mem.depth;
                             let mem_name = mem.name.clone();
-                            let addr_raw = self.lower_expr(selector, target)?;
+                            let addr_raw = self.lower_expr(selector, read_env.unwrap_or(target))?;
                             let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
                             if self.inst.oob_memory_checks {
                                 let rw = self.module.width(addr_norm).max(aw + 1);
@@ -2562,7 +2756,7 @@ impl Lowerer {
                     }
                     ("indexed_up" | "indexed_down", None, _) => {
                         if let Some(base_expr) = left.as_ref() {
-                            let shift_raw = self.lower_expr(base_expr, target)?;
+                            let shift_raw = self.lower_expr(base_expr, read_env.unwrap_or(target))?;
                             let shift_w = self.module.resize(shift_raw, w, false);
                             let idx_norm = if let Some(r0) = range_right.filter(|&v| v != 0) {
                                 let rc = self.module.c_u64(w, r0 as u64);
@@ -2595,7 +2789,7 @@ impl Lowerer {
                     _ => None,
                 };
                 if let Some(updated) = updated_opt {
-                    return self.apply_write(value, updated, guard, target, mem_writes, is_nba, clock);
+                    return self.apply_write(value, updated, guard, target, read_env, mem_writes, is_nba, clock);
                 }
                 bail!("unsupported range-select assignment LHS")
             }
@@ -2613,7 +2807,7 @@ impl Lowerer {
                         let dw = mem.data_width;
                         let depth = mem.depth;
                         let mem_name = mem.name.clone();
-                        let addr_raw = self.lower_expr(selector, target)?;
+                        let addr_raw = self.lower_expr(selector, read_env.unwrap_or(target))?;
                         let addr_norm = self.normalize_mem_addr(mem_id, addr_raw, aw);
                         if self.inst.oob_memory_checks {
                             let rw = self.module.width(addr_norm).max(aw + 1);
@@ -2655,7 +2849,7 @@ impl Lowerer {
                             return Ok(());
                         }
                         let prefix = format!("{name}$elem$");
-                        let sel_e = self.lower_expr(selector, target)?;
+                        let sel_e = self.lower_expr(selector, read_env.unwrap_or(target))?;
                         let sel_w = self.module.width(sel_e);
                         let keys: Vec<(String, i64, ExprId)> = self
                             .local_exprs
@@ -3065,20 +3259,37 @@ impl Lowerer {
                             }
                         }
                         let l = self.module.resize(l, *width, l_signed);
-                        let r = self.module.resize(r, *width, false);
+                        let orig_rw = self.module.width(r);
+                        let is_ashr = op.as_str() == "ArithmeticShiftRight" && (*signed || l_signed);
+                        let r_resized = self.module.resize(r, *width, false);
                         let kind = match op.as_str() {
-                            "LogicalShiftLeft" | "ArithmeticShiftLeft" => ExprKind::Shl(l, r),
-                            "LogicalShiftRight" => ExprKind::Lshr(l, r),
+                            "LogicalShiftLeft" | "ArithmeticShiftLeft" => ExprKind::Shl(l, r_resized),
+                            "LogicalShiftRight" => ExprKind::Lshr(l, r_resized),
                             "ArithmeticShiftRight" => {
-                                if *signed || l_signed {
-                                    ExprKind::Ashr(l, r)
+                                if is_ashr {
+                                    ExprKind::Ashr(l, r_resized)
                                 } else {
-                                    ExprKind::Lshr(l, r)
+                                    ExprKind::Lshr(l, r_resized)
                                 }
                             }
                             _ => unreachable!(),
                         };
-                        Ok(self.module.intern(*width, kind))
+                        let shifted = self.module.intern(*width, kind);
+                        // Guard against truncating a wider shift amount (`width(r) > width(lhs)`):
+                        // e.g. `4'b1010 << 8'd16` must evaluate to 0 (or sign-fill for Ashr), not `<< 0`!
+                        if orig_rw > *width {
+                            let max_sh = self.module.c_u64(orig_rw, *width as u64);
+                            let in_range = self.module.intern(1, ExprKind::Ult(r, max_sh));
+                            let fill = if is_ashr {
+                                let msb = self.module.slice(l, width.saturating_sub(1), width.saturating_sub(1));
+                                self.module.resize(msb, *width, true)
+                            } else {
+                                self.module.c_u64(*width, 0)
+                            };
+                            Ok(self.module.mux(in_range, shifted, fill))
+                        } else {
+                            Ok(shifted)
+                        }
                     }
                     "Power" => {
                         let w = (*width).max(1);
@@ -3598,6 +3809,7 @@ impl Lowerer {
                     arg_vals.push(self.lower_expr(a, env)?);
                 }
                 let saved_locals = std::mem::take(&mut self.local_exprs);
+                let saved_const_locals = std::mem::take(&mut self.const_locals);
                 for (p, v) in params.iter().zip(arg_vals) {
                     self.local_exprs.insert(p.clone(), v);
                 }
@@ -3612,7 +3824,13 @@ impl Lowerer {
                 let mut fn_nba = HashMap::new();
                 let mut fn_mw = Vec::new();
                 let en = self.module.c_bool(true);
-                self.lower_stmt(body, en, &mut fn_env, &mut fn_nba, &mut fn_mw, false, None)?;
+                let body_res =
+                    self.lower_stmt(body, en, &mut fn_env, &mut fn_nba, &mut fn_mw, false, None);
+                if let Err(e) = body_res {
+                    self.local_exprs = saved_locals;
+                    self.const_locals = saved_const_locals;
+                    return Err(e);
+                }
 
                 let returned_flag = self
                     .local_exprs
@@ -3633,6 +3851,7 @@ impl Lowerer {
                 let r_var = self.module.resize(ret_var_val, ret_w, *signed);
                 let ret = self.module.mux(returned_flag, r_stmt, r_var);
                 self.local_exprs = saved_locals;
+                self.const_locals = saved_const_locals;
                 Ok(ret)
             }
             Expr::Call {
@@ -3755,13 +3974,29 @@ impl Lowerer {
                 let arg0 = args.first().ok_or_else(|| anyhow!("$countones requires 1 argument"))?;
                 let v = self.lower_expr(arg0, env)?;
                 let vw = self.module.width(v);
-                let mut acc = self.module.c_u64(width, 0);
-                for bit in 0..vw {
-                    let b = self.module.slice(v, bit, bit);
-                    let bz = self.module.resize(b, width, false);
-                    acc = self.module.intern(width, ExprKind::Add(acc, bz));
+                // Balanced binary minimum-width popcount tree (O(log w) depth instead of O(w) 32-bit adders).
+                let mut level: Vec<ExprId> = (0..vw).map(|bit| self.module.slice(v, bit, bit)).collect();
+                let mut cur_w = 1u32;
+                while level.len() > 1 {
+                    let next_w = (cur_w + 1).min(width);
+                    let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                    let mut it = level.into_iter();
+                    while let Some(a) = it.next() {
+                        if let Some(b) = it.next() {
+                            let az = self.module.resize(a, next_w, false);
+                            let bz = self.module.resize(b, next_w, false);
+                            next.push(self.module.intern(next_w, ExprKind::Add(az, bz)));
+                        } else {
+                            next.push(self.module.resize(a, next_w, false));
+                        }
+                    }
+                    level = next;
+                    cur_w = next_w;
                 }
-                Ok(acc)
+                let root = level
+                    .pop()
+                    .unwrap_or_else(|| self.module.c_u64(width, 0));
+                Ok(self.module.resize(root, width, false))
             }
             "$countbits" => {
                 let arg0 = args
@@ -3790,7 +4025,7 @@ impl Lowerer {
                 if match_zero && match_one {
                     return Ok(self.module.c_u64(width, vw as u64));
                 }
-                let mut acc = self.module.c_u64(width, 0);
+                let mut level: Vec<ExprId> = Vec::with_capacity(vw as usize);
                 for bit in 0..vw {
                     let b = self.module.slice(v, bit, bit);
                     let mut hit = if match_one {
@@ -3804,10 +4039,29 @@ impl Lowerer {
                         let eq_dc = self.module.eq(b, dc, false);
                         hit = self.module.logic_or(hit, eq_dc);
                     }
-                    let hz = self.module.resize(hit, width, false);
-                    acc = self.module.intern(width, ExprKind::Add(acc, hz));
+                    level.push(hit);
                 }
-                Ok(acc)
+                let mut cur_w = 1u32;
+                while level.len() > 1 {
+                    let next_w = (cur_w + 1).min(width);
+                    let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                    let mut it = level.into_iter();
+                    while let Some(a) = it.next() {
+                        if let Some(b) = it.next() {
+                            let az = self.module.resize(a, next_w, false);
+                            let bz = self.module.resize(b, next_w, false);
+                            next.push(self.module.intern(next_w, ExprKind::Add(az, bz)));
+                        } else {
+                            next.push(self.module.resize(a, next_w, false));
+                        }
+                    }
+                    level = next;
+                    cur_w = next_w;
+                }
+                let root = level
+                    .pop()
+                    .unwrap_or_else(|| self.module.c_u64(width, 0));
+                Ok(self.module.resize(root, width, false))
             }
             "$isunknown" => {
                 if let Some(arg) = args.first() {

@@ -1117,8 +1117,42 @@ fn check_access_policy(
 
     // For RO, W1C, W1S:
     // - On Raw with read_latency == 0: combinational read mux exposes pre-write value on the write cycle.
+    // Special case: Read-to-Clear (`Rc`) and Read-to-Set (`Rs`) must check `Read -> Read`
+    // (NOT `Write -> Read`): after a valid read (without intervening reset/write), the next read
+    // observes all-0s (`res_val_c`) for `Rc` or all-1s (`mask_c | res_val_c`) for `Rs`!
+    if matches!(spec.access, AccessPolicy::Rc | AccessPolicy::Rs) {
+        let expected = if spec.access == AccessPolicy::Rc {
+            res_val_c
+        } else {
+            m.intern(spec.width, ExprKind::Or(mask_c, res_val_c))
+        };
+        let r1 = add_delay_reg(&mut m, "$rc_r1", rd_hit, true);
+        let q1 = m.logic_and(r1, not_rst);
+        let q1 = m.logic_and(q1, not_wr);
+        let en_rc = if bus.protocol == RegProtocol::Apb {
+            let r2 = add_delay_reg(&mut m, "$rc_r2", q1, true);
+            let pre = m.logic_or(r1, r2);
+            let e1 = m.logic_and(pre, rd_hit);
+            m.logic_and(e1, had_rst_e)
+        } else {
+            let e1 = m.logic_and(q1, rd_hit);
+            m.logic_and(e1, had_rst_e)
+        };
+        let (en_aligned, exp_aligned) = align_read_check(&mut m, bus, not_rst, en_rc, expected, "rc");
+        let cond = m.eq(rdata_w, exp_aligned, false);
+        m.properties.push(Property {
+            name: format!("reg_access_{}", spec.name),
+            kind: PropertyKind::Assert,
+            cond,
+            en: en_aligned,
+            source: None,
+        });
+        vf_ir::passes::coi_prune(&mut m);
+        return prove_reg_prop(&m, depth, solver, use_pdr);
+    }
+
     // - On APB or read_latency == 1: use explicit Read -> [Setup] -> Write -> [Setup] -> Read sequence!
-    let (en, prev_rdata, prev_wdata) = if bus.protocol == RegProtocol::Raw && bus.read_latency == 0
+    let (en, prev_rdata, prev_wdata) = if bus.protocol != RegProtocol::Apb && bus.read_latency == 0
     {
         let prev_wr_hit = add_delay_reg(&mut m, "$reg_prev_wr_hit", wr_hit, true);
         let prev_wdata = add_delay_reg(&mut m, "$reg_prev_wdata", wdata_w, false);

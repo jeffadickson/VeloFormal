@@ -64,11 +64,16 @@ pub fn run_secure_check(base: &Module, cfg: &SecureConfig) -> Result<(Module, Se
 
     let mut miter = Module::new(format!("secure_{}", base.name));
 
-    // Share every public input between copy A and copy B; split secret/untrusted inputs!
+    // Share every public input (and non-secret AnySeq/AnyConst) between copy A and copy B;
+    // split secret/untrusted sources so they can differ!
     let mut shared_inputs: HashMap<SignalId, SignalId> = HashMap::new();
     for s in &base.signals {
-        if s.kind == SignalKind::Input && !source_ids.contains(&s.id) {
-            let id = miter.add_signal(&s.name, s.width, s.signed, SignalKind::Input);
+        if matches!(
+            s.kind,
+            SignalKind::Input | SignalKind::AnySeq | SignalKind::AnyConst
+        ) && !source_ids.contains(&s.id)
+        {
+            let id = miter.add_signal(&s.name, s.width, s.signed, s.kind);
             miter.signal_mut(id).is_clock = s.is_clock;
             shared_inputs.insert(s.id, id);
         }
@@ -77,13 +82,49 @@ pub fn run_secure_check(base: &Module, cfg: &SecureConfig) -> Result<(Module, Se
     let map_a = embed_copy(&mut miter, base, "a", &shared_inputs, &source_ids);
     let map_b = embed_copy(&mut miter, base, "b", &shared_inputs, &source_ids);
 
-    // Optional declassification condition (evaluated on copy A; if true, allow divergence!).
+    // Tie all uninitialized non-secret FFs equal at cycle 0 (`$sec_init => a.ff == b.ff`) so
+    // resettable non-secret registers don't spuriously diverge at cycle 0!
+    let uninit_public_ffs: Vec<SignalId> = base
+        .ffs
+        .iter()
+        .filter(|ff| ff.init.is_none() && !source_ids.contains(&ff.signal))
+        .map(|ff| ff.signal)
+        .collect();
+    if !uninit_public_ffs.is_empty() {
+        let init_flag = miter.add_signal("$sec_init", 1, false, SignalKind::Reg);
+        miter.signal_mut(init_flag).init = Some(vf_ir::ConstBits::one(1));
+        let zero1 = miter.c_bool(false);
+        miter.ffs.push(Ff {
+            signal: init_flag,
+            next: zero1,
+            init: Some(vf_ir::ConstBits::one(1)),
+            clock: None,
+            async_reset: None,
+        });
+        let init_e = miter.sig_expr(init_flag);
+        for fsid in uninit_public_ffs {
+            let ae = miter.sig_expr(map_a[&fsid]);
+            let be = miter.sig_expr(map_b[&fsid]);
+            let eq = miter.eq(ae, be, false);
+            miter.properties.push(Property {
+                name: format!("$sec_init_eq_{}", base.signal(fsid).name),
+                kind: PropertyKind::Assume,
+                cond: eq,
+                en: init_e,
+                source: None,
+            });
+        }
+    }
+
+    // Optional declassification condition (evaluated on both copies; if false on both, require equality).
     let mut active_en = miter.c_bool(true);
     if let Some(dec) = &cfg.declassify {
-        // Prefix signal names with `a.` if needed, or resolve via temporary helper.
-        let dec_prefixed = prefix_cond_signals(base, dec, "a");
-        let dec_e = parse_simple_cond(&mut miter, &dec_prefixed)?;
-        active_en = miter.logic_not(dec_e);
+        let dec_prefixed_a = prefix_cond_signals(base, dec, "a", &source_ids);
+        let dec_prefixed_b = prefix_cond_signals(base, dec, "b", &source_ids);
+        let dec_a = parse_simple_cond(&mut miter, &dec_prefixed_a)?;
+        let dec_b = parse_simple_cond(&mut miter, &dec_prefixed_b)?;
+        let either_dec = miter.logic_or(dec_a, dec_b);
+        active_en = miter.logic_not(either_dec);
     }
 
     for tid in target_ids {
@@ -129,28 +170,43 @@ pub fn run_secure_check(base: &Module, cfg: &SecureConfig) -> Result<(Module, Se
     Ok((miter, outcome))
 }
 
-fn prefix_cond_signals(base: &Module, cond: &str, prefix: &str) -> String {
-    // Replace signal tokens that are not shared inputs with `<prefix>.<name>`.
+fn prefix_cond_signals(
+    base: &Module,
+    cond: &str,
+    prefix: &str,
+    source_ids: &HashSet<SignalId>,
+) -> String {
+    // Replace signal tokens that are not shared public inputs with `<prefix>.<name>`.
     let mut out = String::new();
     let mut cur = String::new();
     for ch in cond.chars() {
         if ch.is_alphanumeric() || ch == '_' || ch == '.' {
             cur.push(ch);
         } else {
-            flush_tok(base, &mut cur, prefix, &mut out);
+            flush_tok(base, &mut cur, prefix, source_ids, &mut out);
             out.push(ch);
         }
     }
-    flush_tok(base, &mut cur, prefix, &mut out);
+    flush_tok(base, &mut cur, prefix, source_ids, &mut out);
     out
 }
 
-fn flush_tok(base: &Module, tok: &mut String, prefix: &str, out: &mut String) {
+fn flush_tok(
+    base: &Module,
+    tok: &mut String,
+    prefix: &str,
+    source_ids: &HashSet<SignalId>,
+    out: &mut String,
+) {
     if tok.is_empty() {
         return;
     }
     if let Some(sid) = base.find_signal(tok) {
-        if base.signal(sid).kind != SignalKind::Input {
+        let is_shared = matches!(
+            base.signal(sid).kind,
+            SignalKind::Input | SignalKind::AnySeq | SignalKind::AnyConst
+        ) && !source_ids.contains(&sid);
+        if !is_shared {
             out.push_str(prefix);
             out.push('.');
         }
@@ -262,6 +318,12 @@ fn embed_copy(
     }
 
     for ca in &src.comb {
+        // If a non-input wire was explicitly marked as a secret source, leave it unconstrained
+        // (AnySeq) so copies A & B can independently take distinct secret values!
+        if source_ids.contains(&ca.signal) {
+            dst.signal_mut(sig_map[&ca.signal]).kind = SignalKind::AnySeq;
+            continue;
+        }
         dst.comb.push(CombAssign {
             signal: sig_map[&ca.signal],
             value: expr_map[ca.value.0],

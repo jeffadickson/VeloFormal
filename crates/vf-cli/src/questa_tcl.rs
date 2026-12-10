@@ -65,17 +65,49 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
         }
     };
 
-    let compile_raw = |files: &[PathBuf], top: &Option<String>| -> Result<Module> {
+    let mut tcl_vars: HashMap<String, String> = HashMap::new();
+    let mut extra_incdirs: Vec<PathBuf> = vec![base_dir.to_path_buf()];
+    let mut extra_defines: Vec<String> = Vec::new();
+    let mut cutpoints: Vec<String> = Vec::new();
+    let mut blackboxes: Vec<String> = Vec::new();
+    let mut cached_raw: Option<(Vec<PathBuf>, Option<String>, Vec<PathBuf>, Vec<String>, Module)> =
+        None;
+
+    let mut compile_raw = |files: &[PathBuf],
+                           top: &Option<String>,
+                           incdirs: &[PathBuf],
+                           defines: &[String]|
+     -> Result<Module> {
         if files.is_empty() {
             bail!("no Verilog/SV files compiled yet (use `formal compile -d <top> <files...>`)");
         }
+        if let Some((ref cf, ref ct, ref ci, ref cd, ref cm)) = cached_raw {
+            if cf == files && ct == top && ci == incdirs && cd == defines {
+                return Ok(cm.clone());
+            }
+        }
         let mut opts = CompileOptions::for_files(files.to_vec());
-        opts.include_dirs.push(base_dir.to_path_buf());
+        opts.include_dirs.extend(incdirs.iter().cloned());
+        opts.defines.extend(defines.iter().cloned());
         opts.top = top.clone();
-        compile_to_ir(&opts)
+        let m = compile_to_ir(&opts)?;
+        cached_raw = Some((
+            files.to_vec(),
+            top.clone(),
+            incdirs.to_vec(),
+            defines.to_vec(),
+            m.clone(),
+        ));
+        Ok(m)
     };
 
-    let prepare = |mut m: Module| -> Module {
+    let prepare = |mut m: Module, cuts: &[String], bbs: &[String]| -> Module {
+        for bb in bbs {
+            vf_ir::passes::blackbox_instance(&mut m, bb, false);
+        }
+        if !cuts.is_empty() {
+            vf_ir::passes::insert_cutpoints(&mut m, cuts);
+        }
         if has_multiple_clocks(&m) {
             clk2fflogic(&mut m);
         } else {
@@ -87,20 +119,56 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
         m
     };
 
-    for (line_no, raw_line) in text.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    // Join Tcl backslash line continuations and split `;` command separators cleanly.
+    let logical_lines = preprocess_tcl_lines(&text);
+    for (line_no, raw_line) in logical_lines.iter().enumerate() {
+        let stripped = strip_tcl_comment(raw_line);
+        if stripped.is_empty() {
             continue;
         }
-        let toks = split_tcl_tokens(line);
+        let expanded = expand_tcl_vars(stripped, &tcl_vars);
+        let toks = split_tcl_tokens(&expanded);
         if toks.is_empty() {
             continue;
         }
         match toks[0].as_str() {
+            "set" => {
+                if toks.len() >= 3 {
+                    tcl_vars.insert(toks[1].clone(), toks[2].clone());
+                }
+            }
             "vlog" | "read_verilog" => {
-                for t in &toks[1..] {
-                    if !t.starts_with('-') && !t.starts_with('+') {
+                let mut i = 1;
+                while i < toks.len() {
+                    let t = &toks[i];
+                    if matches!(t.as_str(), "-work" | "-L" | "-f" | "-F" | "-G" | "-I" | "-D")
+                        && i + 1 < toks.len()
+                    {
+                        if t == "-I" {
+                            extra_incdirs.push(resolve(&toks[i + 1]));
+                        } else if t == "-D" {
+                            extra_defines.push(toks[i + 1].clone());
+                        }
+                        i += 2;
+                    } else if let Some(inc) = t.strip_prefix("+incdir+") {
+                        for dir in inc.split('+') {
+                            if !dir.is_empty() {
+                                extra_incdirs.push(resolve(dir));
+                            }
+                        }
+                        i += 1;
+                    } else if let Some(def) = t.strip_prefix("+define+") {
+                        for d in def.split('+') {
+                            if !d.is_empty() {
+                                extra_defines.push(d.to_string());
+                            }
+                        }
+                        i += 1;
+                    } else if t.starts_with('-') || t.starts_with('+') {
+                        i += 1;
+                    } else {
                         files.push(resolve(t));
+                        i += 1;
                     }
                 }
             }
@@ -118,19 +186,53 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                         reset_active_low = Some(false);
                     }
                 }
+                Some("cutpoint") => {
+                    if let Some(sig) = toks.get(2) {
+                        cutpoints.push(sig.clone());
+                    }
+                }
+                Some("blackbox") => {
+                    if let Some(inst) = toks.get(2) {
+                        blackboxes.push(inst.clone());
+                    }
+                }
                 _ => {}
             },
             "formal" => match toks.get(1).map(String::as_str) {
                 Some("compile") => {
                     let mut i = 2;
                     while i < toks.len() {
-                        if (toks[i] == "-d" || toks[i] == "-top") && i + 1 < toks.len() {
+                        let t = &toks[i];
+                        if (t == "-d" || t == "-top") && i + 1 < toks.len() {
                             top = Some(toks[i + 1].clone());
                             i += 2;
-                        } else if toks[i].starts_with('-') {
+                        } else if matches!(t.as_str(), "-work" | "-L" | "-f" | "-G" | "-I" | "-D")
+                            && i + 1 < toks.len()
+                        {
+                            if t == "-I" {
+                                extra_incdirs.push(resolve(&toks[i + 1]));
+                            } else if t == "-D" {
+                                extra_defines.push(toks[i + 1].clone());
+                            }
+                            i += 2;
+                        } else if let Some(inc) = t.strip_prefix("+incdir+") {
+                            for dir in inc.split('+') {
+                                if !dir.is_empty() {
+                                    extra_incdirs.push(resolve(dir));
+                                }
+                            }
+                            i += 1;
+                        } else if let Some(def) = t.strip_prefix("+define+") {
+                            for d in def.split('+') {
+                                if !d.is_empty() {
+                                    extra_defines.push(d.to_string());
+                                }
+                            }
+                            i += 1;
+                        } else if t.starts_with('-') || t.starts_with('+') {
                             i += 1;
                         } else {
-                            files.push(resolve(&toks[i]));
+                            files.push(resolve(t));
                             i += 1;
                         }
                     }
@@ -141,7 +243,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                 Some("verify") => {
                     let depth = flag_usize(&toks, "-depth").unwrap_or(15);
                     let engine = flag_str(&toks, "-engine").unwrap_or("auto");
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let outcome = prove_module(&m, depth, engine)?;
                     push_prove_outcome(&mut report, "formal_verify", engine, outcome);
@@ -154,7 +260,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let engine = flag_str(&toks, "-engine").unwrap_or("auto");
                     let c_src = fs::read_to_string(resolve(spec_p))?;
                     let contract = vf_cameo::parse_spec_str(&c_src, None)?;
-                    let base = prepare(compile_raw(&files, &top)?);
+                    let base = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     let lowered = lower_contract_to_ir(&base, &contract, ContractRole::Provider, &HashMap::new())?;
                     report.module_name = lowered.module.name.clone();
                     let outcome = prove_module(&lowered.module, depth, engine)?;
@@ -200,6 +310,8 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     cfg.disabled_categories = autocheck_disabled.clone();
 
                     let mut opts = CompileOptions::for_files(files.clone());
+                    opts.include_dirs.extend(extra_incdirs.iter().cloned());
+                    opts.defines.extend(extra_defines.iter().cloned());
                     opts.top = top.clone();
                     let (m, findings) = run_autocheck(&opts, &cfg)?;
                     report.module_name = m.name.clone();
@@ -237,6 +349,8 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                 if toks.get(1).map(String::as_str) == Some("verify") {
                     let depth = flag_usize(&toks, "-depth").unwrap_or(15);
                     let mut opts = CompileOptions::for_files(files.clone());
+                    opts.include_dirs.extend(extra_incdirs.iter().cloned());
+                    opts.defines.extend(extra_defines.iter().cloned());
                     opts.top = top.clone();
                     let (m, items) = run_covercheck(
                         &opts,
@@ -274,7 +388,7 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let sdc = flag_str(&toks, "-sdc")
                         .map(|p| parse_sdc_file(&resolve(p)))
                         .transpose()?;
-                    let raw = compile_raw(&files, &top)?;
+                    let raw = compile_raw(&files, &top, &extra_incdirs, &extra_defines)?;
                     report.module_name = raw.name.clone();
                     let res = run_cdc_analysis(
                         &raw,
@@ -324,7 +438,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                 if toks.get(1).map(String::as_str) == Some("verify") {
                     let targets = flag_all(&toks, "-target");
                     let skip_cycles = flag_usize(&toks, "-skip").unwrap_or(0);
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let (_, results) = run_xcheck(
                         &m,
@@ -364,7 +482,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                         .unwrap_or_default();
                     let read_latency = flag_usize(&toks, "-read_latency").unwrap_or(0);
                     let specs = parse_regmap_auto(&resolve(spec_p))?;
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let findings = run_regcheck(
                         &m,
@@ -412,8 +534,14 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let reset_cycles = flag_usize(&toks, "-reset_cycles").unwrap_or(1);
                     let ignore_outputs = flag_all(&toks, "-ignore_output");
                     let valid_cond = flag_str(&toks, "-valid_cond").map(String::from);
-                    let gold = prepare(compile_to_ir(&CompileOptions::for_files(vec![resolve(gold_p)]))?);
-                    let gate = prepare(compile_to_ir(&CompileOptions::for_files(vec![resolve(gate_p)]))?);
+                    let mut gold_opts = CompileOptions::for_files(vec![resolve(gold_p)]);
+                    gold_opts.include_dirs.extend(extra_incdirs.iter().cloned());
+                    gold_opts.defines.extend(extra_defines.iter().cloned());
+                    let mut gate_opts = CompileOptions::for_files(vec![resolve(gate_p)]);
+                    gate_opts.include_dirs.extend(extra_incdirs.iter().cloned());
+                    gate_opts.defines.extend(extra_defines.iter().cloned());
+                    let gold = prepare(compile_to_ir(&gold_opts)?, &cutpoints, &blackboxes);
+                    let gate = prepare(compile_to_ir(&gate_opts)?, &cutpoints, &blackboxes);
                     report.module_name = format!("{} vs {}", gold.name, gate.name);
                     let (_, outcome) = check_slec(
                         &gold,
@@ -437,7 +565,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let outputs = flag_all(&toks, "-output");
                     let alarm = flag_str(&toks, "-alarm").map(String::from);
                     let depth = flag_usize(&toks, "-depth").unwrap_or(12);
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let frep = run_fault_analysis(
                         &m,
@@ -476,7 +608,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
                     let upf_p = flag_str(&toks, "-upf")
                         .ok_or_else(|| anyhow!("line {}: `powercheck verify` requires `-upf <file>`", line_no + 1))?;
                     let upf_spec = parse_upf_file(&resolve(upf_p))?;
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let findings = run_powercheck(&m, &upf_spec, &PowerCheckConfig::default())?;
                     for f in findings {
@@ -503,7 +639,11 @@ pub fn run_questa_tcl(script_path: &Path) -> Result<SignOffReport> {
             "deadend" => {
                 if toks.get(1).map(String::as_str) == Some("verify") {
                     let depth = flag_usize(&toks, "-depth").unwrap_or(15);
-                    let m = prepare(compile_raw(&files, &top)?);
+                    let m = prepare(
+                        compile_raw(&files, &top, &extra_incdirs, &extra_defines)?,
+                        &cutpoints,
+                        &blackboxes,
+                    );
                     report.module_name = m.name.clone();
                     let (status, detail, trace) = match check_deadends(&m, &DeadEndConfig { depth, solver: "z3".into() })? {
                         DeadEndOutcome::NoAssumptions => ("CLEAN".into(), "no assumptions".into(), None),
@@ -619,14 +759,128 @@ fn push_prove_outcome(
     }
 }
 
+fn preprocess_tcl_lines(text: &str) -> Vec<String> {
+    let mut joined = Vec::new();
+    let mut cur = String::new();
+    for raw in text.lines() {
+        let trimmed_end = raw.trim_end();
+        if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
+            cur.push_str(without_bs);
+            cur.push(' ');
+        } else {
+            cur.push_str(raw);
+            joined.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        joined.push(cur);
+    }
+    // Split `;` outside quotes and braces into individual commands.
+    let mut cmds = Vec::new();
+    for line in joined {
+        let mut part = String::new();
+        let mut in_quote = false;
+        let mut brace_depth = 0i32;
+        for ch in line.chars() {
+            match ch {
+                '"' if brace_depth == 0 => {
+                    in_quote = !in_quote;
+                    part.push(ch);
+                }
+                '{' if !in_quote => {
+                    brace_depth += 1;
+                    part.push(ch);
+                }
+                '}' if !in_quote && brace_depth > 0 => {
+                    brace_depth -= 1;
+                    part.push(ch);
+                }
+                ';' if !in_quote && brace_depth == 0 => {
+                    cmds.push(std::mem::take(&mut part));
+                }
+                _ => part.push(ch),
+            }
+        }
+        if !part.is_empty() {
+            cmds.push(part);
+        }
+    }
+    cmds
+}
+
+fn strip_tcl_comment(line: &str) -> &str {
+    let mut in_quote = false;
+    let mut brace_depth = 0i32;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' if brace_depth == 0 => in_quote = !in_quote,
+            '{' if !in_quote => brace_depth += 1,
+            '}' if !in_quote && brace_depth > 0 => brace_depth -= 1,
+            '#' if !in_quote && brace_depth == 0 => return line[..idx].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
+fn expand_tcl_vars(line: &str, vars: &HashMap<String, String>) -> String {
+    if !line.contains('$') || vars.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '{' {
+                if let Some(end) = chars[i + 2..].iter().position(|&c| c == '}') {
+                    let name: String = chars[i + 2..i + 2 + end].iter().collect();
+                    if let Some(val) = vars.get(&name) {
+                        out.push_str(val);
+                        i = i + 3 + end;
+                        continue;
+                    }
+                }
+            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    end += 1;
+                }
+                let name: String = chars[start..end].iter().collect();
+                if let Some(val) = vars.get(&name) {
+                    out.push_str(val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn split_tcl_tokens(line: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
+    let mut brace_depth = 0i32;
     for ch in line.chars() {
-        if ch == '"' {
+        if ch == '"' && brace_depth == 0 {
             in_quote = !in_quote;
-        } else if ch.is_whitespace() && !in_quote {
+        } else if ch == '{' && !in_quote {
+            if brace_depth > 0 {
+                cur.push(ch);
+            }
+            brace_depth += 1;
+        } else if ch == '}' && !in_quote && brace_depth > 0 {
+            brace_depth -= 1;
+            if brace_depth > 0 {
+                cur.push(ch);
+            }
+        } else if ch.is_whitespace() && !in_quote && brace_depth == 0 {
             if !cur.is_empty() {
                 toks.push(std::mem::take(&mut cur));
             }

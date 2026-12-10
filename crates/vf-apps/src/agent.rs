@@ -404,7 +404,7 @@ pub fn scaffold_vfc_contract(m: &Module) -> String {
                     first_out.name
                 ));
             } else {
-                let max_val = if first_out.width >= 63 {
+                let max_val = if first_out.width >= 64 {
                     u64::MAX
                 } else {
                     (1u64 << first_out.width) - 1
@@ -592,16 +592,13 @@ pub fn run_trust_audit(m: &Module, cfg: &TrustAuditConfig) -> Result<TrustAuditR
         let vacs = check_vacuity(
             m,
             &VacuityConfig {
-                depth: cfg.depth.min(12),
+                depth: cfg.depth.min(24),
                 solver: cfg.solver.clone(),
                 use_pdr: true,
             },
         )?;
         for v in vacs {
-            if matches!(
-                v.status,
-                VacuityStatus::Vacuous | VacuityStatus::BoundedVacuous { .. }
-            ) {
+            if !matches!(v.status, VacuityStatus::NonVacuous { .. }) {
                 vacuous_properties.push(v.property.clone());
                 issues.push(format!(
                     "vacuous assertion `{}` (antecedent/guard never triggers)",
@@ -624,7 +621,7 @@ pub fn run_trust_audit(m: &Module, cfg: &TrustAuditConfig) -> Result<TrustAuditR
         let mrep = run_mutation_analysis(
             m,
             &MutationConfig {
-                depth: cfg.depth.min(10),
+                depth: cfg.depth.min(20),
                 max_mutants: cfg.max_mutants,
                 solver: cfg.solver.clone(),
                 ..Default::default()
@@ -655,7 +652,9 @@ pub fn run_trust_audit(m: &Module, cfg: &TrustAuditConfig) -> Result<TrustAuditR
             ok,
         )
     } else {
-        (0, 0, 0, 0.0, Vec::new(), !proof_ok)
+        // When mutation testing is explicitly skipped (`max_mutants == 0`), don't fail the gate.
+        let skipped_ok = cfg.max_mutants == 0;
+        (0, 0, 0, 0.0, Vec::new(), skipped_ok)
     };
 
     let trustworthy =

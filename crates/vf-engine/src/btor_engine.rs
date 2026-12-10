@@ -103,25 +103,30 @@ pub fn validate_btor2_export(m: &Module) -> Result<(String, Btor2Summary)> {
     Ok((text, sum))
 }
 
-/// Detect the best installed word-level BTOR2 model checker on `PATH`.
+static DETECTED_BTOR: std::sync::OnceLock<Option<(BtorSolver, &'static str)>> =
+    std::sync::OnceLock::new();
+
+/// Detect the best installed word-level BTOR2 model checker on `PATH` (cached via `OnceLock`).
 pub fn detect_btor_solver() -> Option<(BtorSolver, &'static str)> {
-    for (kind, bin, flag) in [
-        (BtorSolver::PonoIc3ia, "pono", "--version"),
-        (BtorSolver::Avr, "avr", "--help"),
-        (BtorSolver::Btormc, "btormc", "-h"),
-    ] {
-        if Command::new(bin)
-            .arg(flag)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return Some((kind, bin));
+    *DETECTED_BTOR.get_or_init(|| {
+        for (kind, bin, flag) in [
+            (BtorSolver::PonoIc3ia, "pono", "--version"),
+            (BtorSolver::Avr, "avr", "--help"),
+            (BtorSolver::Btormc, "btormc", "-h"),
+        ] {
+            if Command::new(bin)
+                .arg(flag)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok()
+            {
+                return Some((kind, bin));
+            }
         }
-    }
-    None
+        None
+    })
 }
 
 /// Run a word-level BTOR2 model checker (`pono`, `avr`, or `btormc`) directly on `vf_ir::Module`
@@ -157,7 +162,9 @@ pub fn run_btor_cancellable(
         BtorSolver::Btormc => (BtorSolver::Btormc, "btormc"),
     };
 
-    let (btor_text, _) = validate_btor2_export(m)?;
+    // Combine all `Assert` properties into a single `bad` node so Pono/AVR (which default to
+    // checking only property index 0) verify ALL assertions soundly rather than only `bad` #0!
+    let btor_text = vf_smt::btor2::export_btor2_combined_bad(m);
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Ok(ProveOutcome::Unknown { max_k: 0 });
     }
@@ -241,18 +248,27 @@ pub fn run_btor_cancellable(
     let lower = combined.to_ascii_lowercase();
 
     // Pono / AVR / BTOR2 standard verdicts:
-    // - `unsat` / `proved` / `h` (AVR) for unbounded engines (`pono`, `avr`) -> Proved
-    // - `sat` / `falsified` / `b0` witness -> Fail (reconstruct word-level trace via BMC)
+    // - `unsat` / `property holds` / `verification successful` / AVR `result: h` -> Proved
+    // - `sat` / `falsified` / AVR `result: v` -> Fail (reconstruct word-level trace via BMC)
     let is_unbounded_engine = !matches!(solver_kind, BtorSolver::Btormc);
+    let avr_proved = matches!(solver_kind, BtorSolver::Avr)
+        && lower
+            .lines()
+            .any(|l| l.trim() == "h" || l.trim().starts_with("result: h"));
+    let avr_failed = matches!(solver_kind, BtorSolver::Avr)
+        && lower
+            .lines()
+            .any(|l| l.trim() == "v" || l.trim().starts_with("result: v"));
     if is_unbounded_engine
         && (lower.lines().any(|l| l.trim() == "unsat")
             || lower.contains("property holds")
-            || lower.contains("verification successful"))
+            || lower.contains("verification successful")
+            || avr_proved)
     {
         return Ok(ProveOutcome::Proved { k: 0 });
     }
 
-    if lower.lines().any(|l| l.trim() == "sat") || lower.contains("falsified") {
+    if lower.lines().any(|l| l.trim() == "sat") || lower.contains("falsified") || avr_failed {
         let witness_depth = parse_btor_witness_depth(&combined);
         let bmc_depth = witness_depth.unwrap_or(cfg.depth) + 1;
         if let Ok(BmcOutcome::Fail {

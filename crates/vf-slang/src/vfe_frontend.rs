@@ -2521,12 +2521,21 @@ impl<'a> UhdmToAst<'a> {
                 match op {
                     VPI_OVERLAP_IMPLY_OP
                     | VPI_NON_OVERLAP_IMPLY_OP
+                    | VPI_OVERLAP_FOLLOWED_BY_OP
+                    | VPI_NON_OVERLAP_FOLLOWED_BY_OP
                     | VPI_IMPLY_OP
                     | VPI_IFF_OP
                     | VPI_UNTIL_OP
                     | VPI_S_UNTIL_OP
                     | VPI_UNTIL_WITH_OP
                     | VPI_S_UNTIL_WITH_OP
+                    | VPI_THROUGHOUT_OP
+                    | VPI_INTERSECT_OP
+                    | VPI_WITHIN_OP
+                    | VPI_ACCEPT_ON_OP
+                    | VPI_REJECT_ON_OP
+                    | VPI_SYNC_ACCEPT_ON_OP
+                    | VPI_SYNC_REJECT_ON_OP
                     | VPI_LOG_AND_OP
                     | VPI_LOG_OR_OP
                         if ops.len() >= 2 =>
@@ -2534,12 +2543,21 @@ impl<'a> UhdmToAst<'a> {
                         let op_name = match op {
                             VPI_OVERLAP_IMPLY_OP => "OverlappedImplication",
                             VPI_NON_OVERLAP_IMPLY_OP => "NonOverlappedImplication",
+                            VPI_OVERLAP_FOLLOWED_BY_OP => "OverlappedFollowedBy",
+                            VPI_NON_OVERLAP_FOLLOWED_BY_OP => "NonOverlappedFollowedBy",
                             VPI_IMPLY_OP => "Implies",
                             VPI_IFF_OP => "Iff",
                             VPI_UNTIL_OP => "Until",
                             VPI_S_UNTIL_OP => "SUntil",
                             VPI_UNTIL_WITH_OP => "UntilWith",
                             VPI_S_UNTIL_WITH_OP => "SUntilWith",
+                            VPI_THROUGHOUT_OP => "Throughout",
+                            VPI_INTERSECT_OP => "Intersect",
+                            VPI_WITHIN_OP => "Within",
+                            VPI_ACCEPT_ON_OP => "AcceptOn",
+                            VPI_REJECT_ON_OP => "RejectOn",
+                            VPI_SYNC_ACCEPT_ON_OP => "SyncAcceptOn",
+                            VPI_SYNC_REJECT_ON_OP => "SyncRejectOn",
                             VPI_LOG_AND_OP => "And",
                             _ => "Or",
                         };
@@ -2549,6 +2567,12 @@ impl<'a> UhdmToAst<'a> {
                             op: op_name.to_string(),
                             left: Box::new(left),
                             right: Box::new(right),
+                        }
+                    }
+                    VPI_FIRST_MATCH_OP if !ops.is_empty() => {
+                        let inner = self.lower_assertion_expr(ops[0], prefix);
+                        AssertionExpr::FirstMatch {
+                            expr: Box::new(inner),
                         }
                     }
                     VPI_ALWAYS_OP
@@ -3062,10 +3086,15 @@ impl<'a> UhdmToAst<'a> {
                     "$clog2" | "$bits" | "$countones" | "$countbits" => 32,
                     _ => n.get_int_field("VpiSize").unwrap_or(1).max(1) as u32,
                 };
+                let call_signed = if name == "$past" {
+                    args.first().map(|a| a.is_signed()).unwrap_or(false)
+                } else {
+                    false
+                };
                 Expr::Call {
                     name,
                     width,
-                    signed: false,
+                    signed: call_signed,
                     args,
                 }
             }
@@ -3225,8 +3254,14 @@ impl<'a> UhdmToAst<'a> {
             }
             UhdmObjectType::Parameter | UhdmObjectType::RefObj => {
                 if let Some(raw) = n.get_string_field("VpiName") {
-                    if let Some((_, _, bits)) = self.resolve_param(raw, prefix) {
-                        return i64::from_str_radix(&bits, 2).ok();
+                    if let Some((w, is_signed, bits)) = self.resolve_param(raw, prefix) {
+                        if let Ok(u) = u64::from_str_radix(&bits, 2) {
+                            if is_signed && w > 0 && w < 64 && ((u >> (w - 1)) & 1) != 0 {
+                                let sign_ext = u | (!0u64 << w);
+                                return Some(sign_ext as i64);
+                            }
+                            return Some(u as i64);
+                        }
                     }
                 }
                 if let Some(v) = n.get_string_field("VpiValue") {
@@ -3335,7 +3370,7 @@ impl<'a> UhdmToAst<'a> {
                 }
             }
             VPI_MULTI_CONCAT_OP if op_ids.len() >= 2 => {
-                let count = self.eval_const_i64_in_scope(op_ids[0], prefix).unwrap_or(1).max(1) as u64;
+                let count = self.eval_const_i64_in_scope(op_ids[0], prefix).unwrap_or(1).max(0) as u64;
                 let inner_ops: Vec<Expr> = op_ids[1..]
                     .iter()
                     .map(|&o| self.lower_expr(o, prefix))

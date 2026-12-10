@@ -394,7 +394,94 @@ fn category_enabled(cfg: &MutationConfig, cat: &str) -> bool {
         .any(|c| c.eq_ignore_ascii_case(cat) || c.eq_ignore_ascii_case("all"))
 }
 
+/// Clone every expression reachable from `m.properties` into fresh disjoint `ExprId`s so
+/// mutating any RTL expression in-place (`mutated.exprs[idx].kind = ...`) can NEVER corrupt
+/// an `Assert` or `Assume` that previously hash-consed onto the same `ExprId`.
+fn detach_property_exprs(m: &mut Module) {
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    fn clone_expr(m: &mut Module, id: ExprId, memo: &mut HashMap<ExprId, ExprId>) -> ExprId {
+        if let Some(&mapped) = memo.get(&id) {
+            return mapped;
+        }
+        let node = m.exprs[id.0].clone();
+        let new_kind = match node.kind {
+            ExprKind::Const(c) => ExprKind::Const(c),
+            ExprKind::Signal(s) => ExprKind::Signal(s),
+            ExprKind::Not(a) => ExprKind::Not(clone_expr(m, a, memo)),
+            ExprKind::Neg(a) => ExprKind::Neg(clone_expr(m, a, memo)),
+            ExprKind::RedAnd(a) => ExprKind::RedAnd(clone_expr(m, a, memo)),
+            ExprKind::RedOr(a) => ExprKind::RedOr(clone_expr(m, a, memo)),
+            ExprKind::RedXor(a) => ExprKind::RedXor(clone_expr(m, a, memo)),
+            ExprKind::Add(a, b) => ExprKind::Add(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Sub(a, b) => ExprKind::Sub(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Mul(a, b) => ExprKind::Mul(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::UDiv(a, b) => ExprKind::UDiv(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::SDiv(a, b) => ExprKind::SDiv(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::UMod(a, b) => ExprKind::UMod(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::SMod(a, b) => ExprKind::SMod(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::And(a, b) => ExprKind::And(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Or(a, b) => ExprKind::Or(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Xor(a, b) => ExprKind::Xor(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Shl(a, b) => ExprKind::Shl(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Lshr(a, b) => ExprKind::Lshr(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Ashr(a, b) => ExprKind::Ashr(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Eq(a, b) => ExprKind::Eq(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Ne(a, b) => ExprKind::Ne(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Ult(a, b) => ExprKind::Ult(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Ule(a, b) => ExprKind::Ule(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Slt(a, b) => ExprKind::Slt(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Sle(a, b) => ExprKind::Sle(clone_expr(m, a, memo), clone_expr(m, b, memo)),
+            ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => ExprKind::Mux {
+                cond: clone_expr(m, cond, memo),
+                then_val: clone_expr(m, then_val, memo),
+                else_val: clone_expr(m, else_val, memo),
+            },
+            ExprKind::Concat(parts) => {
+                ExprKind::Concat(parts.into_iter().map(|p| clone_expr(m, p, memo)).collect())
+            }
+            ExprKind::Slice { expr, hi, lo } => ExprKind::Slice {
+                expr: clone_expr(m, expr, memo),
+                hi,
+                lo,
+            },
+            ExprKind::Zext { expr, width } => ExprKind::Zext {
+                expr: clone_expr(m, expr, memo),
+                width,
+            },
+            ExprKind::Sext { expr, width } => ExprKind::Sext {
+                expr: clone_expr(m, expr, memo),
+                width,
+            },
+            ExprKind::MemRead { mem, addr } => ExprKind::MemRead {
+                mem,
+                addr: clone_expr(m, addr, memo),
+            },
+        };
+        let new_id = ExprId(m.exprs.len());
+        m.exprs.push(vf_ir::ExprNode {
+            width: node.width,
+            kind: new_kind,
+        });
+        memo.insert(id, new_id);
+        new_id
+    }
+
+    let prop_roots: Vec<(ExprId, ExprId)> =
+        m.properties.iter().map(|p| (p.cond, p.en)).collect();
+    for (pi, (cond, en)) in prop_roots.into_iter().enumerate() {
+        m.properties[pi].cond = clone_expr(m, cond, &mut memo);
+        m.properties[pi].en = clone_expr(m, en, &mut memo);
+    }
+}
+
 fn generate_candidates(coi: &Module, cfg: &MutationConfig) -> Vec<MutantCandidate> {
+    let mut isolated = coi.clone();
+    detach_property_exprs(&mut isolated);
+    let coi = &isolated;
     let owners = map_rtl_expr_owners(coi);
     let mut buckets: BTreeMap<&'static str, Vec<MutantCandidate>> = BTreeMap::new();
 
@@ -899,9 +986,29 @@ fn check_mutant_equivalent(
     }
 }
 
+fn resolve_posix_shell() -> Option<String> {
+    if !cfg!(windows) {
+        return Some("sh".to_string());
+    }
+    if vf_smt::solver::is_solver_available("sh") {
+        return Some(vf_smt::solver::resolve_solver_bin("sh"));
+    }
+    for cand in [
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+        r"C:\Program Files (x86)\Git\bin\sh.exe",
+        r"C:\msys64\usr\bin\sh.exe",
+    ] {
+        if std::path::Path::new(cand).is_file() {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 /// Run an external simulation / testbench command on a mutated RTL module.
-/// Returns `Some(detail)` if the testbench killed the mutant (non-zero exit code),
-/// or `None` if the mutant survived (exit code 0).
+/// Returns `Ok(Some(detail))` if the testbench killed the mutant (non-zero exit code),
+/// `Ok(None)` if the mutant survived (exit code 0), or `Err(...)` if the shell failed to spawn.
 fn run_sim_command(
     sim_cmd: &str,
     id: usize,
@@ -909,7 +1016,7 @@ fn run_sim_command(
     target: &str,
     desc: &str,
     mutated: &Module,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let tmp_dir = std::env::temp_dir().join("vf_mutate_sim");
     let _ = fs::create_dir_all(&tmp_dir);
     let unique = format!("mut_{}_{}_{}", std::process::id(), id, &fingerprint[..8]);
@@ -919,9 +1026,21 @@ fn run_sim_command(
     let _ = fs::write(&sv_path, vf_ir::fmt::emit_verilog(mutated));
     let _ = fs::write(&ir_path, vf_ir::fmt::dump_module(mutated));
 
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(sim_cmd)
+    let mut cmd = if let Some(sh_bin) = resolve_posix_shell() {
+        let mut c = Command::new(sh_bin);
+        c.arg("-c").arg(sim_cmd);
+        c
+    } else if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(sim_cmd);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(sim_cmd);
+        c
+    };
+
+    let output = cmd
         .env("VF_MUTANT_ID", id.to_string())
         .env("VF_MUTANT_FINGERPRINT", fingerprint)
         .env("VF_MUTANT_TARGET", target)
@@ -946,13 +1065,13 @@ fn run_sim_command(
                 .trim()
                 .to_string();
             if msg.is_empty() {
-                Some(format!("killed by sim command (exit code {code})"))
+                Ok(Some(format!("killed by sim command (exit code {code})")))
             } else {
-                Some(format!("killed by sim command (exit {code}): {msg}"))
+                Ok(Some(format!("killed by sim command (exit {code}): {msg}")))
             }
         }
-        Ok(_) => None,
-        Err(e) => Some(format!("sim command error: {e}")),
+        Ok(_) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("failed to spawn sim command shell: {e}")),
     }
 }
 
@@ -1079,6 +1198,9 @@ pub fn run_mutation_analysis(base: &Module, cfg: &MutationConfig) -> Result<Muta
 
                 thread::spawn(move || {
                     // Stage 1: Formal assertion check (if assertions exist).
+                    // Note: `run_bmc(depth)` already checks all steps `0..depth`, so running a
+                    // redundant `run_kinduction(max_k = depth.min(4))` afterward can never find a
+                    // shorter failure and only wastes 2 extra solver spawns per surviving mutant.
                     if has_asserts {
                         let bmc = run_bmc(
                             &mutated,
@@ -1104,33 +1226,11 @@ pub fn run_mutation_analysis(base: &Module, cfg: &MutationConfig) -> Result<Muta
                                 cached: false,
                             };
                         }
-                        let kind = run_kinduction(
-                            &mutated,
-                            &ProveConfig {
-                                max_k: depth.min(4),
-                                solver: s.clone(),
-                            },
-                        );
-                        if let Ok(ProveOutcome::Fail { property, step, .. }) = kind {
-                            return MutantResult {
-                                id,
-                                fingerprint: fp,
-                                category,
-                                target,
-                                source,
-                                description: desc,
-                                status: MutantStatus::Killed,
-                                tag: "COVERED_FORMAL".to_string(),
-                                killed_by: Some("formal".to_string()),
-                                detail: format!("killed by `{property}` at cycle {step}"),
-                                cached: false,
-                            };
-                        }
                     }
 
                     // Stage 2: Hybrid simulation / external testbench command (if configured).
                     if let Some(ref cmd) = sim {
-                        if let Some(sim_detail) =
+                        if let Ok(Some(sim_detail)) =
                             run_sim_command(cmd, id, &fp, &target, &desc, &mutated)
                         {
                             return MutantResult {

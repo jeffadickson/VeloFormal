@@ -81,6 +81,48 @@ impl AigCircuit {
         if a == neg(b) {
             return FALSE;
         }
+        // 2-level Brummayer-Biere AIG structural rewriting rules.
+        if (a & 1) == 0 {
+            if let AigNode::And(x, y) = self.nodes[(a >> 1) as usize] {
+                if b == x || b == y {
+                    return a;
+                }
+                if b == neg(x) || b == neg(y) {
+                    return FALSE;
+                }
+            }
+        } else if let AigNode::And(x, y) = self.nodes[(a >> 1) as usize] {
+            if b == neg(x) || b == neg(y) {
+                return b;
+            }
+            if b == x {
+                return self.and(x, neg(y));
+            }
+            if b == y {
+                return self.and(y, neg(x));
+            }
+        }
+        if (b & 1) == 0 {
+            if let AigNode::And(x, y) = self.nodes[(b >> 1) as usize] {
+                if a == x || a == y {
+                    return b;
+                }
+                if a == neg(x) || a == neg(y) {
+                    return FALSE;
+                }
+            }
+        } else if let AigNode::And(x, y) = self.nodes[(b >> 1) as usize] {
+            if a == neg(x) || a == neg(y) {
+                return a;
+            }
+            if a == x {
+                return self.and(x, neg(y));
+            }
+            if a == y {
+                return self.and(y, neg(x));
+            }
+        }
+
         if a < b {
             std::mem::swap(&mut a, &mut b);
         }
@@ -143,54 +185,61 @@ impl AigCircuit {
 
         let mut next_and_var = 1 + num_i + num_l;
         let mut ordered_ands: Vec<(Lit, Lit)> = Vec::new();
+        let mut stack: Vec<(usize, bool)> = Vec::new();
 
-        fn visit(
-            lit: Lit,
-            nodes: &[AigNode],
-            var_map: &mut [Option<u32>],
-            next_and_var: &mut u32,
-            ordered_ands: &mut Vec<(Lit, Lit)>,
-        ) -> Lit {
-            let v = (lit >> 1) as usize;
-            let inv = lit & 1;
-            if let Some(mapped_v) = var_map[v] {
-                return (mapped_v << 1) | inv;
+        // Iterative post-order DFS avoids stack overflow on deep multiplier/divider AIG chains.
+        let mut map_lit = |lit: Lit,
+                           var_map: &mut [Option<u32>],
+                           next_and_var: &mut u32,
+                           ordered_ands: &mut Vec<(Lit, Lit)>|
+         -> Lit {
+            let root_v = (lit >> 1) as usize;
+            let root_inv = lit & 1;
+            if let Some(mv) = var_map[root_v] {
+                return (mv << 1) | root_inv;
             }
-            let AigNode::And(a, b) = nodes[v] else {
-                unreachable!()
-            };
-            let ma = visit(a, nodes, var_map, next_and_var, ordered_ands);
-            let mb = visit(b, nodes, var_map, next_and_var, ordered_ands);
-            let (rhs0, rhs1) = if ma >= mb { (ma, mb) } else { (mb, ma) };
-            let mv = *next_and_var;
-            *next_and_var += 1;
-            var_map[v] = Some(mv);
-            ordered_ands.push((rhs0, rhs1));
-            (mv << 1) | inv
-        }
+            stack.clear();
+            stack.push((root_v, false));
+            while let Some((v, expanded)) = stack.pop() {
+                if var_map[v].is_some() {
+                    continue;
+                }
+                let AigNode::And(a, b) = self.nodes[v] else {
+                    continue;
+                };
+                if !expanded {
+                    stack.push((v, true));
+                    let vb = (b >> 1) as usize;
+                    if var_map[vb].is_none() {
+                        stack.push((vb, false));
+                    }
+                    let va = (a >> 1) as usize;
+                    if var_map[va].is_none() {
+                        stack.push((va, false));
+                    }
+                } else {
+                    let ma = (var_map[(a >> 1) as usize].unwrap() << 1) | (a & 1);
+                    let mb = (var_map[(b >> 1) as usize].unwrap() << 1) | (b & 1);
+                    let (rhs0, rhs1) = if ma >= mb { (ma, mb) } else { (mb, ma) };
+                    let mv = *next_and_var;
+                    *next_and_var += 1;
+                    var_map[v] = Some(mv);
+                    ordered_ands.push((rhs0, rhs1));
+                }
+            }
+            (var_map[root_v].unwrap() << 1) | root_inv
+        };
 
         // Visit all latch next-states and bad outputs to collect reachable AND gates.
         let mut mapped_latches = Vec::with_capacity(self.latches.len());
         for &l in &self.latches {
-            mapped_latches.push(visit(
-                l,
-                &self.nodes,
-                &mut var_map,
-                &mut next_and_var,
-                &mut ordered_ands,
-            ));
+            mapped_latches.push(map_lit(l, &mut var_map, &mut next_and_var, &mut ordered_ands));
         }
         let mut mapped_outputs = Vec::with_capacity(self.bad_outputs.len());
         let mut output_names = Vec::with_capacity(self.bad_outputs.len());
         for (name, l) in &self.bad_outputs {
             output_names.push(name.clone());
-            mapped_outputs.push(visit(
-                *l,
-                &self.nodes,
-                &mut var_map,
-                &mut next_and_var,
-                &mut ordered_ands,
-            ));
+            mapped_outputs.push(map_lit(*l, &mut var_map, &mut next_and_var, &mut ordered_ands));
         }
 
         CanonicalAig {
@@ -258,6 +307,13 @@ impl CanonicalAig {
             encode_uleb128(lhs - rhs0, &mut bytes);
             encode_uleb128(rhs0 - rhs1, &mut bytes);
         }
+        for (i, name) in self.output_names.iter().enumerate() {
+            let clean: String = name
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' { '_' } else { c })
+                .collect();
+            bytes.extend_from_slice(format!("o{i} {clean}\n").as_bytes());
+        }
         bytes
     }
 
@@ -280,21 +336,70 @@ impl CanonicalAig {
         if parts.len() < 6 || parts[0] != "aig" {
             bail!("invalid binary AIGER header: '{header}'");
         }
-        let _m: u32 = parts[1].parse()?;
+        let max_var: u32 = parts[1].parse()?;
         let num_i: u32 = parts[2].parse()?;
         let num_l: u32 = parts[3].parse()?;
         let num_o: u32 = parts[4].parse()?;
         let num_a: u32 = parts[5].parse()?;
+        let expected_m = num_i
+            .checked_add(num_l)
+            .and_then(|x| x.checked_add(num_a))
+            .ok_or_else(|| anyhow::anyhow!("AIGER variable count overflow"))?;
+        if max_var < expected_m {
+            bail!("invalid AIGER header: M={max_var} < I+L+A={expected_m}");
+        }
+        let max_lit = (max_var << 1) | 1;
 
         let mut latches = Vec::with_capacity(num_l as usize);
         for _ in 0..num_l {
-            latches.push(next_line(&mut pos)?.parse::<Lit>()?);
+            let line = next_line(&mut pos)?;
+            // Support AIGER 1.9 optional reset literal (`<next> <reset>`).
+            let next_tok = line
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("empty AIGER latch line"))?;
+            let nl = next_tok.parse::<Lit>()?;
+            if nl > max_lit {
+                bail!("AIGER latch literal {nl} exceeds max literal {max_lit}");
+            }
+            latches.push(nl);
         }
         let mut outputs = Vec::with_capacity(num_o as usize);
         let mut output_names = Vec::with_capacity(num_o as usize);
         for i in 0..num_o {
-            outputs.push(next_line(&mut pos)?.parse::<Lit>()?);
+            let ol = next_line(&mut pos)?.parse::<Lit>()?;
+            if ol > max_lit {
+                bail!("AIGER output literal {ol} exceeds max literal {max_lit}");
+            }
+            outputs.push(ol);
             output_names.push(format!("o{i}"));
+        }
+        // Skip optional AIGER 1.9 bad/constraint/justice/fairness header sections if present.
+        let num_b: u32 = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let num_c: u32 = parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let num_j: u32 = parts.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let num_f: u32 = parts.get(9).and_then(|s| s.parse().ok()).unwrap_or(0);
+        for i in 0..num_b {
+            let bl = next_line(&mut pos)?.parse::<Lit>()?;
+            if num_o == 0 {
+                outputs.push(bl);
+                output_names.push(format!("b{i}"));
+            }
+        }
+        for _ in 0..num_c {
+            let _ = next_line(&mut pos)?;
+        }
+        let mut j_sizes = Vec::with_capacity(num_j as usize);
+        for _ in 0..num_j {
+            j_sizes.push(next_line(&mut pos)?.parse::<usize>()?);
+        }
+        for sz in j_sizes {
+            for _ in 0..sz {
+                let _ = next_line(&mut pos)?;
+            }
+        }
+        for _ in 0..num_f {
+            let _ = next_line(&mut pos)?;
         }
 
         let decode_uleb128 = |pos: &mut usize| -> Result<u32> {
@@ -304,9 +409,16 @@ impl CanonicalAig {
                 if *pos >= bytes.len() {
                     bail!("unexpected EOF decoding AIGER AND gate");
                 }
+                if shift >= 32 {
+                    bail!("corrupt AIGER ULEB128 delta (shift overflow)");
+                }
                 let b = bytes[*pos];
                 *pos += 1;
-                val |= u32::from(b & 0x7f) << shift;
+                let low = u32::from(b & 0x7f);
+                if shift == 28 && low > 0x0f {
+                    bail!("corrupt AIGER ULEB128 delta (u32 overflow)");
+                }
+                val |= low << shift;
                 if (b & 0x80) == 0 {
                     return Ok(val);
                 }
@@ -319,9 +431,40 @@ impl CanonicalAig {
             let lhs = (1 + num_i + num_l + i) << 1;
             let d0 = decode_uleb128(&mut pos)?;
             let d1 = decode_uleb128(&mut pos)?;
-            let rhs0 = lhs.checked_sub(d0).ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta0"))?;
-            let rhs1 = rhs0.checked_sub(d1).ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta1"))?;
+            let rhs0 = lhs
+                .checked_sub(d0)
+                .ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta0"))?;
+            let rhs1 = rhs0
+                .checked_sub(d1)
+                .ok_or_else(|| anyhow::anyhow!("corrupt AIGER delta1"))?;
+            if rhs0 >= lhs || rhs1 > rhs0 {
+                bail!("invalid AIGER AND gate ordering at index {i}");
+            }
             ands.push((rhs0, rhs1));
+        }
+
+        // Parse optional AIGER symbol table (until `c\n` comment marker or EOF).
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            let line = std::str::from_utf8(&bytes[start..pos]).unwrap_or("").trim();
+            if pos < bytes.len() {
+                pos += 1;
+            }
+            if line == "c" {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix('o') {
+                if let Some((idx_s, name)) = rest.split_once(' ') {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        if idx < output_names.len() && !name.is_empty() {
+                            output_names[idx] = name.to_string();
+                        }
+                    }
+                }
+            }
         }
 
         Ok(Self {
@@ -352,7 +495,9 @@ pub fn bitblast_to_aig(m: &Module) -> Result<AigCircuit> {
 struct BitBlaster<'a> {
     m: &'a Module,
     aig: AigCircuit,
-    init_done_lit: Lit,
+    init_done_lit: Option<Lit>,
+    comb_map: HashMap<SignalId, ExprId>,
+    visiting_sigs: HashSet<SignalId>,
     sig_bits: HashMap<SignalId, Vec<Lit>>,
     /// (latch_idx, invert_on_write) for each bit of each FF.
     ff_latches: HashMap<SignalId, Vec<(usize, bool)>>,
@@ -364,19 +509,30 @@ struct BitBlaster<'a> {
 
 impl<'a> BitBlaster<'a> {
     fn new(m: &'a Module) -> Self {
-        let mut aig = AigCircuit::new();
-        let (init_done_idx, init_done_lit) = aig.new_latch();
-        aig.set_latch_next(init_done_idx, TRUE);
+        let comb_map: HashMap<SignalId, ExprId> =
+            m.comb.iter().map(|c| (c.signal, c.value)).collect();
         Self {
             m,
-            aig,
-            init_done_lit,
+            aig: AigCircuit::new(),
+            init_done_lit: None,
+            comb_map,
+            visiting_sigs: HashSet::new(),
             sig_bits: HashMap::new(),
             ff_latches: HashMap::new(),
             mem_bits: HashMap::new(),
             mem_latches: HashMap::new(),
             expr_cache: HashMap::new(),
         }
+    }
+
+    fn init_done_lit(&mut self) -> Lit {
+        if let Some(lit) = self.init_done_lit {
+            return lit;
+        }
+        let (idx, lit) = self.aig.new_latch();
+        self.aig.set_latch_next(idx, TRUE);
+        self.init_done_lit = Some(lit);
+        lit
     }
 
     fn build(&mut self) -> Result<()> {
@@ -488,15 +644,19 @@ impl<'a> BitBlaster<'a> {
                 for bit in 0..s.width {
                     let (lidx, llit) = self.aig.new_latch();
                     if let Some(init) = &ff.init {
-                        // MSB-first string -> bit `bit` from LSB
-                        let ch = init.bits.as_bytes()[(init.width - 1 - bit) as usize];
-                        let inv = ch == b'1';
+                        // MSB-first string -> bit `bit` from LSB (safe if init.width < s.width)
+                        let inv = if bit < init.width {
+                            init.bits.as_bytes()[(init.width - 1 - bit) as usize] == b'1'
+                        } else {
+                            false
+                        };
                         eff_bits.push(if inv { neg(llit) } else { llit });
                         latches.push((lidx, inv));
                     } else {
                         // Unconstrained initial state: choose via PI at cycle 0, latch thereafter.
+                        let init_done = self.init_done_lit();
                         let init_pi = self.aig.new_input();
-                        let eff = self.aig.mux(self.init_done_lit, llit, init_pi);
+                        let eff = self.aig.mux(init_done, llit, init_pi);
                         eff_bits.push(eff);
                         latches.push((lidx, false));
                     }
@@ -505,10 +665,11 @@ impl<'a> BitBlaster<'a> {
                 self.ff_latches.insert(s.id, latches);
             } else if s.kind == SignalKind::AnyConst {
                 let mut eff_bits = Vec::with_capacity(s.width as usize);
+                let init_done = self.init_done_lit();
                 for _ in 0..s.width {
                     let pi = self.aig.new_input();
                     let (lidx, llit) = self.aig.new_latch();
-                    let eff = self.aig.mux(self.init_done_lit, llit, pi);
+                    let eff = self.aig.mux(init_done, llit, pi);
                     self.aig.set_latch_next(lidx, eff);
                     eff_bits.push(eff);
                 }
@@ -519,7 +680,9 @@ impl<'a> BitBlaster<'a> {
             }
         }
 
-        // 2. Bit-blast bounded memories (up to depth 256) into latch arrays.
+        // 2. Bit-blast bounded memories (up to depth 256) into latch arrays (or free PIs for pure
+        //    combinational-write memories without sequential writes).
+        let mut comb_mem_ids: HashSet<MemId> = HashSet::new();
         for mem in &self.m.memories {
             if !needed_mems.contains(&mem.id) {
                 continue;
@@ -531,6 +694,11 @@ impl<'a> BitBlaster<'a> {
                     mem.depth
                 );
             }
+            let has_cw = self.m.comb_mem_writes.iter().any(|w| w.mem == mem.id);
+            let has_sw = self.m.mem_writes.iter().any(|w| w.mem == mem.id);
+            if has_cw {
+                comb_mem_ids.insert(mem.id);
+            }
             let init_map: HashMap<u32, &vf_ir::ConstBits> =
                 mem.init.iter().map(|(a, v)| (*a, v)).collect();
             let mut words = Vec::with_capacity(mem.depth as usize);
@@ -539,33 +707,89 @@ impl<'a> BitBlaster<'a> {
                 let mut wbits = Vec::with_capacity(mem.data_width as usize);
                 let mut wlatches = Vec::with_capacity(mem.data_width as usize);
                 for bit in 0..mem.data_width {
-                    let (lidx, llit) = self.aig.new_latch();
-                    if let Some(init) = init_map.get(&addr) {
-                        let ch = init.bits.as_bytes()[(init.width - 1 - bit) as usize];
-                        let inv = ch == b'1';
-                        wbits.push(if inv { neg(llit) } else { llit });
-                        wlatches.push((lidx, inv));
+                    if has_cw && !has_sw {
+                        // Pure combinational memory base: init at cycle 0 if specified, else PI.
+                        let pi = self.aig.new_input();
+                        if let Some(init) = init_map.get(&addr) {
+                            let init_done = self.init_done_lit();
+                            let iv = if bit < init.width
+                                && init.bits.as_bytes()[(init.width - 1 - bit) as usize] == b'1'
+                            {
+                                TRUE
+                            } else {
+                                FALSE
+                            };
+                            wbits.push(self.aig.mux(init_done, pi, iv));
+                        } else {
+                            wbits.push(pi);
+                        }
                     } else {
-                        let init_pi = self.aig.new_input();
-                        let eff = self.aig.mux(self.init_done_lit, llit, init_pi);
-                        wbits.push(eff);
-                        wlatches.push((lidx, false));
+                        let (lidx, llit) = self.aig.new_latch();
+                        if let Some(init) = init_map.get(&addr) {
+                            let inv = if bit < init.width {
+                                init.bits.as_bytes()[(init.width - 1 - bit) as usize] == b'1'
+                            } else {
+                                false
+                            };
+                            wbits.push(if inv { neg(llit) } else { llit });
+                            wlatches.push((lidx, inv));
+                        } else {
+                            let init_done = self.init_done_lit();
+                            let init_pi = self.aig.new_input();
+                            let eff = self.aig.mux(init_done, llit, init_pi);
+                            wbits.push(eff);
+                            wlatches.push((lidx, false));
+                        }
                     }
                 }
                 words.push(wbits);
-                word_latches.push(wlatches);
+                if !(has_cw && !has_sw) {
+                    word_latches.push(wlatches);
+                }
             }
             self.mem_bits.insert(mem.id, words);
-            self.mem_latches.insert(mem.id, word_latches);
+            if !(has_cw && !has_sw) {
+                self.mem_latches.insert(mem.id, word_latches);
+            }
         }
 
-        // 3. Bit-blast combinational assigns in topological order.
-        for ca in &self.m.comb {
-            if !needed_sigs.contains(&ca.signal) {
+        // 2b. Apply combinational memory writes on top of base memory words before evaluating reads.
+        for mem in &self.m.memories {
+            if !needed_mems.contains(&mem.id) || !comb_mem_ids.contains(&mem.id) {
                 continue;
             }
-            let bits = self.blast_expr(ca.value)?;
-            self.sig_bits.insert(ca.signal, bits);
+            let mut cur_words = self.mem_bits[&mem.id].clone();
+            let cwrites: Vec<vf_ir::MemWrite> = self
+                .m
+                .comb_mem_writes
+                .iter()
+                .filter(|w| w.mem == mem.id)
+                .cloned()
+                .collect();
+            for mw in cwrites {
+                let addr_bits = self.blast_expr(mw.addr)?;
+                let data_bits = self.blast_expr(mw.data)?;
+                let en = self.blast_expr(mw.enable)?[0];
+                for addr in 0..mem.depth {
+                    let addr_c = self.const_bits_u64(mem.addr_width, addr as u64);
+                    let eq = self.blast_eq(&addr_bits, &addr_c);
+                    let wr_en = self.aig.and(en, eq);
+                    for bit in 0..mem.data_width as usize {
+                        let dbit = *data_bits.get(bit).unwrap_or(&FALSE);
+                        cur_words[addr as usize][bit] =
+                            self.aig.mux(wr_en, dbit, cur_words[addr as usize][bit]);
+                    }
+                }
+            }
+            self.mem_bits.insert(mem.id, cur_words);
+        }
+
+        // 3. Bit-blast combinational assigns (resolving dependencies on demand so unsorted comb is safe).
+        for ca in &self.m.comb {
+            if !needed_sigs.contains(&ca.signal) || ff_map.contains_key(&ca.signal) {
+                continue;
+            }
+            let _ = self.resolve_signal(ca.signal)?;
         }
 
         // 4. Connect flip-flop next-state logic.
@@ -575,19 +799,30 @@ impl<'a> BitBlaster<'a> {
             }
             let next_bits = self.blast_expr(ff.next)?;
             let latches = self.ff_latches[&ff.signal].clone();
-            for ((lidx, inv), &nlit) in latches.into_iter().zip(next_bits.iter()) {
+            for ((lidx, inv), bit_idx) in latches.into_iter().zip(0usize..) {
+                let nlit = *next_bits.get(bit_idx).unwrap_or(&FALSE);
                 self.aig
                     .set_latch_next(lidx, if inv { neg(nlit) } else { nlit });
             }
         }
 
-        // 5. Connect bit-blasted memory write ports.
+        // 5. Connect bit-blasted sequential memory write ports.
         for mem in &self.m.memories {
             if !needed_mems.contains(&mem.id) {
                 continue;
             }
+            let Some(word_latches) = self.mem_latches.get(&mem.id).cloned() else {
+                continue;
+            };
             let mut cur_words = self.mem_bits[&mem.id].clone();
-            for mw in self.m.mem_writes.iter().filter(|w| w.mem == mem.id) {
+            let swrites: Vec<vf_ir::MemWrite> = self
+                .m
+                .mem_writes
+                .iter()
+                .filter(|w| w.mem == mem.id)
+                .cloned()
+                .collect();
+            for mw in swrites {
                 let addr_bits = self.blast_expr(mw.addr)?;
                 let data_bits = self.blast_expr(mw.data)?;
                 let en = self.blast_expr(mw.enable)?[0];
@@ -596,12 +831,12 @@ impl<'a> BitBlaster<'a> {
                     let eq = self.blast_eq(&addr_bits, &addr_c);
                     let wr_en = self.aig.and(en, eq);
                     for bit in 0..mem.data_width as usize {
+                        let dbit = *data_bits.get(bit).unwrap_or(&FALSE);
                         cur_words[addr as usize][bit] =
-                            self.aig.mux(wr_en, data_bits[bit], cur_words[addr as usize][bit]);
+                            self.aig.mux(wr_en, dbit, cur_words[addr as usize][bit]);
                     }
                 }
             }
-            let word_latches = self.mem_latches[&mem.id].clone();
             for (addr, latches) in word_latches.into_iter().enumerate() {
                 for (bit, (lidx, inv)) in latches.into_iter().enumerate() {
                     let nlit = cur_words[addr][bit];
@@ -611,10 +846,13 @@ impl<'a> BitBlaster<'a> {
             }
         }
 
-        // 6. Fold all assumptions into a sticky `$assumes_violated` latch (`init = 0`).
+        // 6. Fold all assumptions into a sticky `$assumes_violated` latch (`init = 0`), allocated
+        //    lazily only when at least one `Assume` exists (so combinational modules keep 0 latches).
+        let mut has_assumes = false;
         let mut assumes_now = TRUE;
         for p in &self.m.properties {
             if p.kind == PropertyKind::Assume {
+                has_assumes = true;
                 let en = self.blast_expr(p.en)?[0];
                 let cond = self.blast_expr(p.cond)?[0];
                 // en => cond  ===  !en | cond
@@ -623,10 +861,14 @@ impl<'a> BitBlaster<'a> {
             }
         }
 
-        let (viol_idx, viol_q) = self.aig.new_latch();
-        let viol_now = self.aig.or(viol_q, neg(assumes_now));
-        self.aig.set_latch_next(viol_idx, viol_now);
-        let assumes_valid = neg(viol_now);
+        let assumes_valid = if has_assumes && assumes_now != TRUE {
+            let (viol_idx, viol_q) = self.aig.new_latch();
+            let viol_now = self.aig.or(viol_q, neg(assumes_now));
+            self.aig.set_latch_next(viol_idx, viol_now);
+            neg(viol_now)
+        } else {
+            TRUE
+        };
 
         // 7. Emit folded bad outputs for every Assert property.
         for p in &self.m.properties {
@@ -648,6 +890,25 @@ impl<'a> BitBlaster<'a> {
             .collect()
     }
 
+    fn resolve_signal(&mut self, s: SignalId) -> Result<Vec<Lit>> {
+        if let Some(bits) = self.sig_bits.get(&s) {
+            return Ok(bits.clone());
+        }
+        if !self.visiting_sigs.contains(&s) {
+            if let Some(&rhs) = self.comb_map.get(&s) {
+                self.visiting_sigs.insert(s);
+                let bits = self.blast_expr(rhs)?;
+                self.visiting_sigs.remove(&s);
+                self.sig_bits.insert(s, bits.clone());
+                return Ok(bits);
+            }
+        }
+        let w = self.m.signal(s).width;
+        let bits: Vec<Lit> = (0..w).map(|_| self.aig.new_input()).collect();
+        self.sig_bits.insert(s, bits.clone());
+        Ok(bits)
+    }
+
     fn blast_expr(&mut self, id: ExprId) -> Result<Vec<Lit>> {
         if let Some(v) = self.expr_cache.get(&id) {
             return Ok(v.clone());
@@ -663,7 +924,7 @@ impl<'a> BitBlaster<'a> {
                     }
                 })
                 .collect(),
-            ExprKind::Signal(s) => self.sig_bits[&s].clone(),
+            ExprKind::Signal(s) => self.resolve_signal(s)?,
             ExprKind::Not(a) => self.blast_expr(a)?.into_iter().map(neg).collect(),
             ExprKind::Neg(a) => {
                 let inv: Vec<Lit> = self.blast_expr(a)?.into_iter().map(neg).collect();
@@ -671,25 +932,16 @@ impl<'a> BitBlaster<'a> {
                 self.blast_add(&inv, &one)
             }
             ExprKind::RedAnd(a) => {
-                let mut acc = TRUE;
-                for l in self.blast_expr(a)? {
-                    acc = self.aig.and(acc, l);
-                }
-                vec![acc]
+                let bits = self.blast_expr(a)?;
+                vec![self.blast_reduce_tree(bits, TRUE, |aig, x, y| aig.and(x, y))]
             }
             ExprKind::RedOr(a) => {
-                let mut acc = FALSE;
-                for l in self.blast_expr(a)? {
-                    acc = self.aig.or(acc, l);
-                }
-                vec![acc]
+                let bits = self.blast_expr(a)?;
+                vec![self.blast_reduce_tree(bits, FALSE, |aig, x, y| aig.or(x, y))]
             }
             ExprKind::RedXor(a) => {
-                let mut acc = FALSE;
-                for l in self.blast_expr(a)? {
-                    acc = self.aig.xor(acc, l);
-                }
-                vec![acc]
+                let bits = self.blast_expr(a)?;
+                vec![self.blast_reduce_tree(bits, FALSE, |aig, x, y| aig.xor(x, y))]
             }
             ExprKind::Add(a, b) => {
                 let a = self.blast_expr(a)?;
@@ -706,7 +958,10 @@ impl<'a> BitBlaster<'a> {
                 let b = self.blast_expr(b)?;
                 let w = a.len();
                 let mut acc = vec![FALSE; w];
-                for (i, &bi) in b.iter().enumerate() {
+                for (i, &bi) in b.iter().take(w).enumerate() {
+                    if bi == FALSE {
+                        continue;
+                    }
                     let mut pp = vec![FALSE; w];
                     for j in 0..(w - i) {
                         pp[i + j] = self.aig.and(a[j], bi);
@@ -858,11 +1113,37 @@ impl<'a> BitBlaster<'a> {
         Ok(bits)
     }
 
+    fn blast_reduce_tree<F>(&mut self, mut bits: Vec<Lit>, identity: Lit, mut op: F) -> Lit
+    where
+        F: FnMut(&mut AigCircuit, Lit, Lit) -> Lit,
+    {
+        if bits.is_empty() {
+            return identity;
+        }
+        while bits.len() > 1 {
+            let mut next = Vec::with_capacity(bits.len().div_ceil(2));
+            let mut it = bits.into_iter();
+            while let Some(x) = it.next() {
+                if let Some(y) = it.next() {
+                    next.push(op(&mut self.aig, x, y));
+                } else {
+                    next.push(x);
+                }
+            }
+            bits = next;
+        }
+        bits[0]
+    }
+
     fn blast_add(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
         self.blast_add_cin(a, b, FALSE)
     }
 
-    fn blast_add_cin(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> Vec<Lit> {
+    fn blast_add_cin(&mut self, a: &[Lit], b: &[Lit], carry: Lit) -> Vec<Lit> {
+        self.blast_add_cin_cout(a, b, carry).0
+    }
+
+    fn blast_add_cin_cout(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> (Vec<Lit>, Lit) {
         let mut out = Vec::with_capacity(a.len());
         for (&ai, &bi) in a.iter().zip(b.iter()) {
             let axb = self.aig.xor(ai, bi);
@@ -872,29 +1153,28 @@ impl<'a> BitBlaster<'a> {
             carry = self.aig.or(c1, c2);
             out.push(sum);
         }
-        out
+        (out, carry)
     }
 
     fn blast_eq(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
-        let mut acc = TRUE;
-        for (&ai, &bi) in a.iter().zip(b.iter()) {
-            let xnor = neg(self.aig.xor(ai, bi));
-            acc = self.aig.and(acc, xnor);
-        }
-        acc
+        let eqs: Vec<Lit> = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&ai, &bi)| neg(self.aig.xor(ai, bi)))
+            .collect();
+        self.blast_reduce_tree(eqs, TRUE, |aig, x, y| aig.and(x, y))
     }
 
     fn blast_ult(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
-        // Unsigned a < b: compute borrow-out of a - b (carry-out of a + ~b + 1 == 0)
-        let mut carry = TRUE;
+        // Unsigned a < b: borrow recurrence lt' = (~a & b) | ((~a | b) & lt) (3 ANDs/bit).
+        let mut lt = FALSE;
         for (&ai, &bi) in a.iter().zip(b.iter()) {
-            let nbi = neg(bi);
-            let axb = self.aig.xor(ai, nbi);
-            let c1 = self.aig.and(ai, nbi);
-            let c2 = self.aig.and(axb, carry);
-            carry = self.aig.or(c1, c2);
+            let na_and_b = self.aig.and(neg(ai), bi);
+            let na_or_b = self.aig.or(neg(ai), bi);
+            let keep = self.aig.and(na_or_b, lt);
+            lt = self.aig.or(na_and_b, keep);
         }
-        neg(carry)
+        lt
     }
 
     fn blast_slt(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
@@ -961,15 +1241,14 @@ impl<'a> BitBlaster<'a> {
         let w = a.len();
         let mut rem = vec![FALSE; w];
         let mut quot = vec![FALSE; w];
+        let b_inv: Vec<Lit> = b.iter().map(|&l| neg(l)).collect();
         for i in (0..w).rev() {
             // shift rem left by 1, bring in a[i]
             let mut next_rem = Vec::with_capacity(w);
             next_rem.push(a[i]);
             next_rem.extend_from_slice(&rem[..w - 1]);
-            // check next_rem >= b
-            let ge = neg(self.blast_ult(&next_rem, b));
-            let b_inv: Vec<Lit> = b.iter().map(|&l| neg(l)).collect();
-            let sub = self.blast_add_cin(&next_rem, &b_inv, TRUE);
+            // Compute next_rem - b once: carry-out == 1 iff next_rem >= b (~2x fewer gates).
+            let (sub, ge) = self.blast_add_cin_cout(&next_rem, &b_inv, TRUE);
             rem = next_rem
                 .into_iter()
                 .zip(sub)

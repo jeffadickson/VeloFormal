@@ -263,14 +263,14 @@ fn test_mcp_vip_and_compose_tools() {
         .parent()
         .unwrap()
         .join(if cfg!(windows) { "vf-mcp.exe" } else { "vf-mcp" });
-    if !mcp_bin.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "-p", "vf-mcp"])
-            .current_dir(&root)
-            .status()
-            .expect("build vf-mcp");
-        assert!(status.success());
-    }
+    // Always ensure `vf-mcp` is up-to-date (cargo no-ops in <0.2s when already fresh)
+    // so stale binaries from earlier builds never mask or fail tests.
+    let status = Command::new("cargo")
+        .args(["build", "-p", "vf-mcp"])
+        .current_dir(&root)
+        .status()
+        .expect("build vf-mcp");
+    assert!(status.success());
 
     let req1 = serde_json::json!({
         "jsonrpc": "2.0",

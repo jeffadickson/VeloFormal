@@ -101,13 +101,29 @@ pub fn parse_sub_arg(raw: &str) -> Result<SubmoduleSpec> {
     let mut i = 0;
     while i < raw_parts.len() {
         let seg = raw_parts[i];
-        if seg.len() == 1
-            && seg.as_bytes()[0].is_ascii_alphabetic()
+        // Rejoin Windows drive letters (`C:\...`, `\\?\C:\...`, or comma-separated `a.sv,D:\b.sv`).
+        let ends_with_drive = (seg.len() == 1 && seg.as_bytes()[0].is_ascii_alphabetic())
+            || (seg.len() >= 2
+                && seg.as_bytes()[seg.len() - 1].is_ascii_alphabetic()
+                && matches!(seg.as_bytes()[seg.len() - 2], b'\\' | b'/' | b',' | b'?'));
+        if ends_with_drive
             && i + 1 < raw_parts.len()
             && (raw_parts[i + 1].starts_with('\\') || raw_parts[i + 1].starts_with('/'))
         {
-            parts.push(format!("{seg}:{}", raw_parts[i + 1]));
+            let mut joined = format!("{seg}:{}", raw_parts[i + 1]);
             i += 2;
+            // Handle additional comma-separated Windows paths inside the same RTL segment.
+            while i < raw_parts.len()
+                && joined.len() >= 2
+                && joined.as_bytes()[joined.len() - 1].is_ascii_alphabetic()
+                && joined.as_bytes()[joined.len() - 2] == b','
+                && (raw_parts[i].starts_with('\\') || raw_parts[i].starts_with('/'))
+            {
+                joined.push(':');
+                joined.push_str(raw_parts[i]);
+                i += 1;
+            }
+            parts.push(joined);
         } else {
             parts.push(seg.to_string());
             i += 1;
@@ -251,7 +267,9 @@ pub fn run_compose(cfg: &ComposeConfig) -> Result<ComposeResult> {
         .top_module
         .clone()
         .or_else(|| Some(top_contract.target_module.clone()));
-    let mut top_mod = prepare_ir(compile_to_ir(&top_opts)?);
+    // Blackbox verified leaf instances BEFORE `prepare_ir` so `async2sync`/`clk2fflogic` don't
+    // rename submodule FFs out of `<inst>.*` and don't waste work transforming blackboxed internals!
+    let mut top_mod = compile_to_ir(&top_opts)?;
     let top_ffs_before_blackbox = top_mod.ffs.len();
 
     let mut total_blackboxed = 0usize;
@@ -275,6 +293,7 @@ pub fn run_compose(cfg: &ComposeConfig) -> Result<ComposeResult> {
         top_mod = bound.module;
     }
 
+    top_mod = prepare_ir(top_mod);
     let top_ffs_after_blackbox = top_mod.ffs.len();
     let top_lowered = lower_contract_to_ir(
         &top_mod,

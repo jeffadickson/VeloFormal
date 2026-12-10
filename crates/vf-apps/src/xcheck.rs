@@ -97,10 +97,11 @@ pub fn run_xcheck(base: &Module, cfg: &XCheckConfig) -> Result<(Module, Vec<XChe
         });
         vf_ir::passes::coi_prune(&mut sub);
 
+        let kind_k = cfg.depth.min(8).max(cfg.skip_cycles + 2).min(cfg.depth);
         let status = match run_kinduction(
             &sub,
             &ProveConfig {
-                max_k: cfg.depth.min(8),
+                max_k: kind_k,
                 solver: cfg.solver.clone(),
             },
         )? {
@@ -371,21 +372,68 @@ fn build_dual_rail_module(
                     },
                 );
                 let addr_has_x = dst.to_bool(ax);
+                // IEEE 1800: out-of-bounds memory read (`addr >= depth`) also evaluates to `'x`.
+                let mem_info = src.memory(*mem);
+                let oob = if (mem_info.depth as u64) < (1u64.checked_shl(mem_info.addr_width).unwrap_or(u64::MAX)) {
+                    let cmp_w = mem_info.addr_width + 1;
+                    let av_ext = dst.resize(av, cmp_w, false);
+                    let depth_c = dst.c_u64(cmp_w, mem_info.depth as u64);
+                    let in_bounds = dst.intern(1, ExprKind::Ult(av_ext, depth_c));
+                    dst.logic_not(in_bounds)
+                } else {
+                    dst.c_bool(false)
+                };
+                let bad_addr = dst.logic_or(addr_has_x, oob);
                 let all1 = dst.c_bits(all_ones(w));
-                let x = dst.mux(addr_has_x, all1, data_x);
+                let x = dst.mux(bad_addr, all1, data_x);
                 (v, x)
             }
-            // Binary arithmetic, shift, and relational ops: any X bit makes result all-X (IEEE 1800).
+            // Bit-accurate shifts: when shift amount is known (`bx == 0`), shift the X mask
+            // accurately (shifted-in zero bits remain known!); when `bx != 0`, result is all-X.
+            ExprKind::Shl(a, b) | ExprKind::Lshr(a, b) | ExprKind::Ashr(a, b) => {
+                let (av, ax) = expr_map[a.0];
+                let (bv, bx) = expr_map[b.0];
+                let (v_kind, x_shifted_kind) = match &node.kind {
+                    ExprKind::Shl(_, _) => (ExprKind::Shl(av, bv), ExprKind::Shl(ax, bv)),
+                    ExprKind::Lshr(_, _) => (ExprKind::Lshr(av, bv), ExprKind::Lshr(ax, bv)),
+                    ExprKind::Ashr(_, _) => (ExprKind::Ashr(av, bv), ExprKind::Ashr(ax, bv)),
+                    _ => unreachable!(),
+                };
+                let v = dst.intern(w, v_kind);
+                let x_shifted = dst.intern(w, x_shifted_kind);
+                let bx_any = dst.to_bool(bx);
+                let all1 = dst.c_bits(all_ones(w));
+                let x = dst.mux(bx_any, all1, x_shifted);
+                (v, x)
+            }
+            // Division & modulo: IEEE 1800 produces all-X when divisor is 0 OR either operand has X!
+            ExprKind::UDiv(a, b)
+            | ExprKind::SDiv(a, b)
+            | ExprKind::UMod(a, b)
+            | ExprKind::SMod(a, b) => {
+                let (av, ax) = expr_map[a.0];
+                let (bv, bx) = expr_map[b.0];
+                let v_kind = match &node.kind {
+                    ExprKind::UDiv(_, _) => ExprKind::UDiv(av, bv),
+                    ExprKind::SDiv(_, _) => ExprKind::SDiv(av, bv),
+                    ExprKind::UMod(_, _) => ExprKind::UMod(av, bv),
+                    ExprKind::SMod(_, _) => ExprKind::SMod(av, bv),
+                    _ => unreachable!(),
+                };
+                let v = dst.intern(w, v_kind);
+                let ax_any = dst.to_bool(ax);
+                let bx_any = dst.to_bool(bx);
+                let bv_zero_c = dst.c_bits(ConstBits::zero(dst.width(bv)));
+                let div_zero = dst.intern(1, ExprKind::Eq(bv, bv_zero_c));
+                let ab_x = dst.logic_or(ax_any, bx_any);
+                let any_x = dst.logic_or(ab_x, div_zero);
+                let x = broadcast_x(&mut dst, any_x, w);
+                (v, x)
+            }
+            // Binary arithmetic and relational ops: any X bit makes result all-X (IEEE 1800).
             ExprKind::Add(a, b)
             | ExprKind::Sub(a, b)
             | ExprKind::Mul(a, b)
-            | ExprKind::UDiv(a, b)
-            | ExprKind::SDiv(a, b)
-            | ExprKind::UMod(a, b)
-            | ExprKind::SMod(a, b)
-            | ExprKind::Shl(a, b)
-            | ExprKind::Lshr(a, b)
-            | ExprKind::Ashr(a, b)
             | ExprKind::Eq(a, b)
             | ExprKind::Ne(a, b)
             | ExprKind::Ult(a, b)
@@ -398,13 +446,6 @@ fn build_dual_rail_module(
                     ExprKind::Add(_, _) => ExprKind::Add(av, bv),
                     ExprKind::Sub(_, _) => ExprKind::Sub(av, bv),
                     ExprKind::Mul(_, _) => ExprKind::Mul(av, bv),
-                    ExprKind::UDiv(_, _) => ExprKind::UDiv(av, bv),
-                    ExprKind::SDiv(_, _) => ExprKind::SDiv(av, bv),
-                    ExprKind::UMod(_, _) => ExprKind::UMod(av, bv),
-                    ExprKind::SMod(_, _) => ExprKind::SMod(av, bv),
-                    ExprKind::Shl(_, _) => ExprKind::Shl(av, bv),
-                    ExprKind::Lshr(_, _) => ExprKind::Lshr(av, bv),
-                    ExprKind::Ashr(_, _) => ExprKind::Ashr(av, bv),
                     ExprKind::Eq(_, _) => ExprKind::Eq(av, bv),
                     ExprKind::Ne(_, _) => ExprKind::Ne(av, bv),
                     ExprKind::Ult(_, _) => ExprKind::Ult(av, bv),
@@ -454,15 +495,49 @@ fn build_dual_rail_module(
         });
 
         let x_init = dst.signal(x_sig_map[&ff.signal]).init.clone();
+        let x_arst = ff.async_reset.as_ref().map(|r| {
+            let cond_v = expr_map[r.cond.0].0;
+            let cond_x = dst.to_bool(expr_map[r.cond.0].1);
+            let rval_x = expr_map[r.reset_val.0].1;
+            let all1 = dst.c_bits(all_ones(dst.width(rval_x)));
+            AsyncReset {
+                cond: dst.logic_or(cond_v, cond_x),
+                reset_val: dst.mux(cond_x, all1, rval_x),
+            }
+        });
         dst.ffs.push(Ff {
             signal: x_sig_map[&ff.signal],
             next: nx,
             init: x_init,
             clock: clk,
-            async_reset: ff.async_reset.as_ref().map(|r| AsyncReset {
-                cond: expr_map[r.cond.0].0,
-                reset_val: expr_map[r.reset_val.0].1,
-            }),
+            async_reset: x_arst,
+        });
+    }
+
+    for mw in &src.comb_mem_writes {
+        let (av, ax) = expr_map[mw.addr.0];
+        let (dv, dx) = expr_map[mw.data.0];
+        let (ev, ex) = expr_map[mw.enable.0];
+        let dw = src.memory(mw.mem).data_width;
+        dst.comb_mem_writes.push(MemWrite {
+            mem: v_mem_map[&mw.mem],
+            addr: av,
+            data: dv,
+            enable: ev,
+            clock: None,
+        });
+        let ax_any = dst.to_bool(ax);
+        let ex_any = dst.to_bool(ex);
+        let ctrl_x = dst.logic_or(ax_any, ex_any);
+        let all1 = dst.c_bits(all_ones(dw));
+        let x_data = dst.mux(ctrl_x, all1, dx);
+        let x_en = dst.logic_or(ev, ex_any);
+        dst.comb_mem_writes.push(MemWrite {
+            mem: x_mem_map[&mw.mem],
+            addr: av,
+            data: x_data,
+            enable: x_en,
+            clock: None,
         });
     }
 

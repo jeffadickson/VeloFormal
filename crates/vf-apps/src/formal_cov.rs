@@ -341,7 +341,7 @@ pub fn run_formal_coverage(base: &Module, cfg: &FormalCovConfig) -> Result<Forma
                 )
             }
             None => {
-                // Attempt unbounded unreachability proof (`assert !goal`) via short k-induction.
+                // Attempt unbounded unreachability proof (`assert !goal`) via COI-pruned k-induction.
                 let mut unreach_mod = work.clone();
                 unreach_mod.properties.retain(|p| p.kind == PropertyKind::Assume);
                 let not_goal = unreach_mod.logic_not(goal.cond);
@@ -352,28 +352,35 @@ pub fn run_formal_coverage(base: &Module, cfg: &FormalCovConfig) -> Result<Forma
                     en: one,
                     source: goal.source.clone(),
                 });
-                let proved_dead = matches!(
-                    run_kinduction(
-                        &unreach_mod,
-                        &ProveConfig {
-                            max_k: cfg.depth.min(6),
-                            solver: cfg.solver.clone(),
-                        },
-                    ),
-                    Ok(ProveOutcome::Proved { .. })
-                );
-                if proved_dead {
-                    unreachable += 1;
-                    (
-                        CovGoalStatus::Unreachable,
-                        "provably unreachable (dead code / impossible condition)".to_string(),
-                    )
-                } else {
-                    unknown += 1;
-                    (
-                        CovGoalStatus::Unknown,
-                        format!("not reached within {} cycles", cfg.depth),
-                    )
+                vf_ir::passes::coi_prune(&mut unreach_mod);
+                match run_kinduction(
+                    &unreach_mod,
+                    &ProveConfig {
+                        max_k: cfg.depth.min(6),
+                        solver: cfg.solver.clone(),
+                    },
+                ) {
+                    Ok(ProveOutcome::Proved { .. }) => {
+                        unreachable += 1;
+                        (
+                            CovGoalStatus::Unreachable,
+                            "provably unreachable (dead code / impossible condition)".to_string(),
+                        )
+                    }
+                    Ok(ProveOutcome::Fail { step, .. }) => {
+                        reachable += 1;
+                        (
+                            CovGoalStatus::Reachable { step },
+                            format!("reached at cycle {step}"),
+                        )
+                    }
+                    _ => {
+                        unknown += 1;
+                        (
+                            CovGoalStatus::Unknown,
+                            format!("not reached within {} cycles", cfg.depth),
+                        )
+                    }
                 }
             }
         };

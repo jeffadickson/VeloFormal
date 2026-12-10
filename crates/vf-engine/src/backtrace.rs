@@ -30,7 +30,19 @@ pub fn compute_cex_backtrace(
     failed_prop: Option<&str>,
     trace: &[TraceFrame],
 ) -> CexBacktrace {
-    let failing_cycle = trace.len().saturating_sub(1);
+    compute_cex_backtrace_at(m, failed_prop, trace, None)
+}
+
+/// Variant of [`compute_cex_backtrace`] accepting an explicit `failing_cycle` (accurate when `append > 0`).
+pub fn compute_cex_backtrace_at(
+    m: &Module,
+    failed_prop: Option<&str>,
+    trace: &[TraceFrame],
+    explicit_failing_cycle: Option<usize>,
+) -> CexBacktrace {
+    let failing_cycle = explicit_failing_cycle
+        .map(|c| c.min(trace.len().saturating_sub(1)))
+        .unwrap_or_else(|| trace.len().saturating_sub(1));
     let prop_name = failed_prop.unwrap_or("assertion").to_string();
 
     // Build a COI-pruned view focused specifically on the failing property (if known).
@@ -42,7 +54,80 @@ pub fn compute_cex_backtrace(
     vf_ir::passes::coi_prune(&mut sub);
 
     let ff_set: HashSet<_> = sub.ffs.iter().map(|f| f.signal).collect();
-    let comb_set: HashSet<_> = sub.comb.iter().map(|c| c.signal).collect();
+
+    // Collect only signals actually referenced by the pruned COI (not dead primary inputs!).
+    let mut referenced_sigs: HashSet<vf_ir::SignalId> = HashSet::new();
+    let mut work: Vec<vf_ir::ExprId> = Vec::new();
+    let mut seen_e: HashSet<vf_ir::ExprId> = HashSet::new();
+    for p in &sub.properties {
+        work.push(p.en);
+        work.push(p.cond);
+    }
+    for ca in &sub.comb {
+        referenced_sigs.insert(ca.signal);
+        work.push(ca.value);
+    }
+    for ff in &sub.ffs {
+        referenced_sigs.insert(ff.signal);
+        work.push(ff.next);
+    }
+    for mw in sub.mem_writes.iter().chain(sub.comb_mem_writes.iter()) {
+        work.push(mw.addr);
+        work.push(mw.data);
+        work.push(mw.enable);
+    }
+    while let Some(eid) = work.pop() {
+        if !seen_e.insert(eid) {
+            continue;
+        }
+        match &sub.expr(eid).kind {
+            vf_ir::ExprKind::Signal(s) => {
+                referenced_sigs.insert(*s);
+            }
+            vf_ir::ExprKind::Const(_) => {}
+            vf_ir::ExprKind::Not(a)
+            | vf_ir::ExprKind::Neg(a)
+            | vf_ir::ExprKind::RedAnd(a)
+            | vf_ir::ExprKind::RedOr(a)
+            | vf_ir::ExprKind::RedXor(a)
+            | vf_ir::ExprKind::Slice { expr: a, .. }
+            | vf_ir::ExprKind::Zext { expr: a, .. }
+            | vf_ir::ExprKind::Sext { expr: a, .. }
+            | vf_ir::ExprKind::MemRead { addr: a, .. } => work.push(*a),
+            vf_ir::ExprKind::Add(a, b)
+            | vf_ir::ExprKind::Sub(a, b)
+            | vf_ir::ExprKind::Mul(a, b)
+            | vf_ir::ExprKind::UDiv(a, b)
+            | vf_ir::ExprKind::SDiv(a, b)
+            | vf_ir::ExprKind::UMod(a, b)
+            | vf_ir::ExprKind::SMod(a, b)
+            | vf_ir::ExprKind::And(a, b)
+            | vf_ir::ExprKind::Or(a, b)
+            | vf_ir::ExprKind::Xor(a, b)
+            | vf_ir::ExprKind::Shl(a, b)
+            | vf_ir::ExprKind::Lshr(a, b)
+            | vf_ir::ExprKind::Ashr(a, b)
+            | vf_ir::ExprKind::Eq(a, b)
+            | vf_ir::ExprKind::Ne(a, b)
+            | vf_ir::ExprKind::Ult(a, b)
+            | vf_ir::ExprKind::Ule(a, b)
+            | vf_ir::ExprKind::Slt(a, b)
+            | vf_ir::ExprKind::Sle(a, b) => {
+                work.push(*a);
+                work.push(*b);
+            }
+            vf_ir::ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                work.push(*cond);
+                work.push(*then_val);
+                work.push(*else_val);
+            }
+            vf_ir::ExprKind::Concat(parts) => work.extend(parts.iter().copied()),
+        }
+    }
 
     // Collect all signals referenced by any expression in `sub` (inputs + driven FFs/wires).
     let mut coi_names: HashSet<String> = HashSet::new();
@@ -51,11 +136,7 @@ pub fn compute_cex_backtrace(
         if s.name.starts_with('$') || s.is_clock {
             continue;
         }
-        let in_coi = s.kind == SignalKind::Input
-            || s.kind == SignalKind::AnySeq
-            || s.kind == SignalKind::AnyConst
-            || ff_set.contains(&s.id)
-            || comb_set.contains(&s.id);
+        let in_coi = referenced_sigs.contains(&s.id);
         if in_coi {
             let role = if ff_set.contains(&s.id) {
                 "reg"

@@ -433,11 +433,21 @@ pub fn run_powercheck(
         }
     }
 
-    // 3. Structural un-isolated crossing check for switchable domains.
+    // 3. Structural un-isolated crossing check for switchable domains (including switchable domains
+    //    that are missing a `set_isolation` rule entirely!).
+    let empty_set: HashSet<String> = HashSet::new();
     for dom in &upf.domains {
-        let Some(covered) = isolated_by_domain.get(dom.name.as_str()) else {
+        if dom.elements.is_empty() {
             continue;
-        };
+        }
+        let is_switchable = isolated_by_domain.contains_key(dom.name.as_str())
+            || cfg.pd_off.iter().any(|(d, _)| d == &dom.name);
+        if !is_switchable {
+            continue;
+        }
+        let covered = isolated_by_domain
+            .get(dom.name.as_str())
+            .unwrap_or(&empty_set);
         let dom_elem_set: HashSet<SignalId> = dom
             .elements
             .iter()
@@ -791,6 +801,14 @@ fn signal_feeds_outside(m: &Module, sid: SignalId, domain_set: &HashSet<SignalId
     }
     for ff in &m.ffs {
         if !domain_set.contains(&ff.signal) && expr_uses_signal(m, ff.next, sid) {
+            return true;
+        }
+    }
+    for mw in m.mem_writes.iter().chain(m.comb_mem_writes.iter()) {
+        if expr_uses_signal(m, mw.addr, sid)
+            || expr_uses_signal(m, mw.data, sid)
+            || expr_uses_signal(m, mw.enable, sid)
+        {
             return true;
         }
     }

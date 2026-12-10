@@ -110,34 +110,34 @@ pub fn run_covercheck(
         });
         vf_ir::passes::coi_prune(&mut unreach_mod);
 
-        let proved_unreachable = match run_kinduction(
+        let status = match run_kinduction(
             &unreach_mod,
             &ProveConfig {
                 max_k: cfg.depth.min(6),
                 solver: cfg.solver.clone(),
             },
         )? {
-            ProveOutcome::Proved { .. } => true,
-            ProveOutcome::Unknown { .. } if cfg.use_pdr => matches!(
-                run_pdr(
-                    &unreach_mod,
-                    &PdrConfig {
-                        smt_solver: cfg.solver.clone(),
-                        ..Default::default()
-                    },
-                ),
-                Ok(ProveOutcome::Proved { .. })
-            ),
-            _ => false,
+            ProveOutcome::Proved { .. } => CoverageStatus::Unreachable,
+            ProveOutcome::Fail { step, trace, .. } => CoverageStatus::Reachable { step, trace },
+            ProveOutcome::Unknown { .. } if cfg.use_pdr => match run_pdr(
+                &unreach_mod,
+                &PdrConfig {
+                    smt_solver: cfg.solver.clone(),
+                    ..Default::default()
+                },
+            ) {
+                Ok(ProveOutcome::Proved { .. }) => CoverageStatus::Unreachable,
+                Ok(ProveOutcome::Fail { step, trace, .. }) => {
+                    CoverageStatus::Reachable { step, trace }
+                }
+                _ => CoverageStatus::Undecided,
+            },
+            _ => CoverageStatus::Undecided,
         };
 
         items.push(CoverageItem {
             name: prop.name.clone(),
-            status: if proved_unreachable {
-                CoverageStatus::Unreachable
-            } else {
-                CoverageStatus::Undecided
-            },
+            status,
         });
     }
 

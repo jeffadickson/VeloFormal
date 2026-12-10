@@ -393,24 +393,62 @@ fn build_fault_miter(
         model.as_str()
     ));
 
-    // Share all primary inputs between `gold` and `fault` copies.
+    // Share all primary inputs and AnySeq/AnyConst between `gold` and `fault` copies.
     let mut shared_inputs: HashMap<SignalId, SignalId> = HashMap::new();
     for s in &base.signals {
-        if s.kind == SignalKind::Input {
-            let id = miter.add_signal(&s.name, s.width, s.signed, SignalKind::Input);
+        if matches!(
+            s.kind,
+            SignalKind::Input | SignalKind::AnySeq | SignalKind::AnyConst
+        ) {
+            let id = miter.add_signal(&s.name, s.width, s.signed, s.kind);
             miter.signal_mut(id).is_clock = s.is_clock;
             shared_inputs.insert(s.id, id);
         }
     }
 
-    let gold_map = embed_fault_copy(&mut miter, base, "gold", &shared_inputs, None);
+    let gold_map = embed_fault_copy(&mut miter, base, "gold", &shared_inputs, None, true);
     let fault_map = embed_fault_copy(
         &mut miter,
         base,
         "fault",
         &shared_inputs,
         Some((target, bit, model)),
+        false,
     );
+
+    // Synchronize all uninitialized FFs between `gold` and `fault` at cycle 0 (`$fault_init`)
+    // so uninitialized registers don't cause spurious `DangerousSpf` at cycle 0!
+    let uninit_ffs: Vec<SignalId> = base
+        .ffs
+        .iter()
+        .filter(|ff| ff.init.is_none() && ff.signal != target)
+        .map(|ff| ff.signal)
+        .collect();
+    if !uninit_ffs.is_empty() {
+        let init_flag = miter.add_signal("$fault_init", 1, false, SignalKind::Reg);
+        miter.signal_mut(init_flag).init = Some(ConstBits::one(1));
+        let zero1 = miter.c_bool(false);
+        miter.ffs.push(Ff {
+            signal: init_flag,
+            next: zero1,
+            init: Some(ConstBits::one(1)),
+            clock: None,
+            async_reset: None,
+        });
+        let init_e = miter.sig_expr(init_flag);
+        for fsid in uninit_ffs {
+            let ge = miter.sig_expr(gold_map[&fsid]);
+            let fe = miter.sig_expr(fault_map[&fsid]);
+            let eq = miter.eq(ge, fe, false);
+            miter.properties.push(Property {
+                name: format!("$fault_init_eq_{}", base.signal(fsid).name),
+                kind: PropertyKind::Assume,
+                cond: eq,
+                en: init_e,
+                source: None,
+            });
+        }
+    }
 
     // Optional settling mask: 0 for `0..skip_cycles`, then 1 forever.
     let mut valid_en = miter.c_bool(true);
@@ -438,10 +476,15 @@ fn build_fault_miter(
 
     if let Some(aid) = alarm_id {
         // Safety Mechanism Detection Check:
-        // Whenever `any_mismatch` occurs (after `skip_cycles`), `fault.<alarm>` must have asserted
-        // at or before `t + detect_latency`.
+        // Whenever `any_mismatch` occurs (after `skip_cycles`), `fault.<alarm>` must assert
+        // (and not already be spuriously asserted in `gold` during reset/skip) at or before `t + detect_latency`.
         let alarm_raw = miter.sig_expr(fault_map[&aid]);
-        let alarm_b = miter.to_bool(alarm_raw);
+        let gold_alarm_raw = miter.sig_expr(gold_map[&aid]);
+        let fault_alarm_b = miter.to_bool(alarm_raw);
+        let gold_alarm_b = miter.to_bool(gold_alarm_raw);
+        let not_gold_alarm = miter.logic_not(gold_alarm_b);
+        let gated_fault_alarm = miter.logic_and(valid_en, fault_alarm_b);
+        let alarm_b = miter.logic_and(gated_fault_alarm, not_gold_alarm);
         let alarm_seen_reg = miter.add_signal("$fault_alarm_seen", 1, false, SignalKind::Reg);
         miter.signal_mut(alarm_seen_reg).init = Some(ConstBits::zero(1));
         let alarm_seen_e = miter.sig_expr(alarm_seen_reg);
@@ -528,6 +571,7 @@ fn embed_fault_copy(
     prefix: &str,
     shared_inputs: &HashMap<SignalId, SignalId>,
     fault: Option<(SignalId, u32, FaultModel)>,
+    import_assumes: bool,
 ) -> HashMap<SignalId, SignalId> {
     let fault_target = fault.map(|(sid, _, _)| sid);
     let mut sig_map: HashMap<SignalId, SignalId> = HashMap::new();
@@ -679,15 +723,28 @@ fn embed_fault_copy(
             }),
         });
     }
-    for p in &src.properties {
-        if p.kind == PropertyKind::Assume {
-            dst.properties.push(Property {
-                name: format!("{prefix}.{}", p.name),
-                kind: PropertyKind::Assume,
-                cond: expr_map[p.cond.0],
-                en: expr_map[p.en.0],
-                source: p.source.clone(),
-            });
+    for mw in &src.comb_mem_writes {
+        dst.comb_mem_writes.push(MemWrite {
+            mem: mem_map[&mw.mem],
+            addr: expr_map[mw.addr.0],
+            data: expr_map[mw.data.0],
+            enable: expr_map[mw.enable.0],
+            clock: None,
+        });
+    }
+    // Only embed `Assume` constraints on the `gold` copy so faults violating an internal invariant
+    // on the `fault` copy are NEVER silently masked as `SafeMasked`!
+    if import_assumes {
+        for p in &src.properties {
+            if p.kind == PropertyKind::Assume {
+                dst.properties.push(Property {
+                    name: format!("{prefix}.{}", p.name),
+                    kind: PropertyKind::Assume,
+                    cond: expr_map[p.cond.0],
+                    en: expr_map[p.en.0],
+                    source: p.source.clone(),
+                });
+            }
         }
     }
 

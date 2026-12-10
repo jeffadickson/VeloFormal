@@ -53,61 +53,79 @@ pub fn run_bmc(m: &Module, cfg: &BmcConfig) -> Result<BmcOutcome> {
 
     let mut solver = SmtSolver::spawn(&cfg.solver)?;
     solver.send(&smt2::header(m))?;
+    let has_assumes = m.properties.iter().any(|p| p.kind == PropertyKind::Assume);
+    let mut step_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.depth);
 
     for t in 0..cfg.depth {
-        solver.send(&smt2::encode_step(m, t, t == 0, t.checked_sub(1)))?;
-        solver.send(&smt2::encode_assumes(m, t))?;
+        let mut sc = smt2::StepCache::new(t);
+        let step_smt = if t == 0 {
+            smt2::encode_step_cached(m, t, true, None, &mut sc, None)
+        } else {
+            let prev_c = &mut step_caches[t - 1];
+            smt2::encode_step_cached(m, t, false, Some(t - 1), &mut sc, Some(prev_c))
+        };
+        solver.send(&step_smt)?;
+        solver.send(&smt2::encode_assumes_cached(m, t, &mut sc))?;
 
         if assert_indices.is_empty() || t < cfg.skip {
+            if t == 0 && solver.check_sat()? == SatResult::Unsat {
+                return Ok(BmcOutcome::AssumptionsUnsat { step: t });
+            }
+            step_caches.push(sc);
             continue;
         }
 
         solver.push()?;
-        let mut clauses = Vec::with_capacity(assert_indices.len());
-        for &idx in &assert_indices {
-            let (defs, fail) = smt2::encode_assert_failure(m, idx, t);
+        let mut q_cache = sc.clone();
+        let mut fail_syms = Vec::with_capacity(assert_indices.len());
+        for (ai, &idx) in assert_indices.iter().enumerate() {
+            let (defs, fail) = smt2::encode_assert_failure_cached(m, idx, t, &mut q_cache);
             solver.send(&defs)?;
-            clauses.push(fail);
+            let sym = format!("bmcf_{t}_{ai}");
+            solver.send(&format!("(declare-fun {sym} () Bool)\n(assert (= {sym} {fail}))\n"))?;
+            fail_syms.push(sym);
         }
-        let disj = if clauses.len() == 1 {
-            clauses[0].clone()
+        let disj = if fail_syms.len() == 1 {
+            fail_syms[0].clone()
         } else {
-            format!("(or {})", clauses.join(" "))
+            format!("(or {})", fail_syms.join(" "))
         };
         solver.send(&format!("(assert {disj})\n"))?;
 
         match solver.check_sat()? {
             SatResult::Sat => {
-                // Optionally append extra cycles after the failure (SymbiYosys `append N`).
-                let mut total_steps = t + 1;
+                // Identify the exact failing property from the current SAT model before `append` or `pop`!
+                let failed_name = if assert_indices.len() == 1 {
+                    m.properties[assert_indices[0]].name.clone()
+                } else {
+                    let vals = solver.get_raw_values(&fail_syms)?;
+                    assert_indices
+                        .iter()
+                        .zip(fail_syms.iter())
+                        .find_map(|(&idx, sym)| {
+                            vals.iter()
+                                .find(|(k_name, v)| k_name == sym && v.trim() == "true")
+                                .map(|_| m.properties[idx].name.clone())
+                        })
+                        .unwrap_or_else(|| m.properties[assert_indices[0]].name.clone())
+                };
+                // Extract pre-append trace first so an UNSAT `append` never loses the counterexample!
+                let base_trace = solver.extract_trace(m, t + 1)?;
+                let mut trace = base_trace;
                 if cfg.append > 0 {
+                    solver.push()?;
                     for extra in 1..=cfg.append {
                         let nt = t + extra;
                         solver.send(&smt2::encode_step(m, nt, false, Some(nt - 1)))?;
                         solver.send(&smt2::encode_assumes(m, nt))?;
                     }
                     if solver.check_sat()? == SatResult::Sat {
-                        total_steps = t + 1 + cfg.append;
+                        trace = solver.extract_trace(m, t + 1 + cfg.append)?;
                     }
+                    solver.pop()?;
                 }
-                let trace = solver.extract_trace(m, total_steps)?;
                 solver.pop()?;
 
-                let mut failed_name = m.properties[assert_indices[0]].name.clone();
-                if assert_indices.len() > 1 {
-                    for &idx in &assert_indices {
-                        solver.push()?;
-                        let (defs, fail) = smt2::encode_assert_failure(m, idx, t);
-                        solver.send(&defs)?;
-                        solver.send(&format!("(assert {fail})\n"))?;
-                        let sat = solver.check_sat()?;
-                        solver.pop()?;
-                        if sat == SatResult::Sat {
-                            failed_name = m.properties[idx].name.clone();
-                            break;
-                        }
-                    }
-                }
                 return Ok(BmcOutcome::Fail {
                     property: failed_name,
                     step: t,
@@ -120,7 +138,10 @@ pub fn run_bmc(m: &Module, cfg: &BmcConfig) -> Result<BmcOutcome> {
             }
             SatResult::Unsat => {
                 solver.pop()?;
-                if t == 0 {
+                // Check assumptions at t == 0 and once at the final depth (by monotonicity, SAT at
+                // depth-1 guarantees assumptions were satisfiable on all steps 0..depth without
+                // paying K redundant SAT checks!).
+                if t == 0 || (has_assumes && t + 1 == cfg.depth) {
                     match solver.check_sat()? {
                         SatResult::Unsat => return Ok(BmcOutcome::AssumptionsUnsat { step: t }),
                         SatResult::Unknown => return Ok(BmcOutcome::Unknown { step: t }),
@@ -129,6 +150,7 @@ pub fn run_bmc(m: &Module, cfg: &BmcConfig) -> Result<BmcOutcome> {
                 }
             }
         }
+        step_caches.push(sc);
     }
 
     if assert_indices.is_empty() && cfg.depth == 0 {
@@ -208,25 +230,28 @@ fn eval_expr_u128(
             let av = sext_u128(eval_expr_u128(m, *a, sig_vals, mem_vals, cache), aw);
             let bv = sext_u128(eval_expr_u128(m, *b, sig_vals, mem_vals, cache), aw);
             if bv == 0 {
-                mask
+                // Match SMT-LIB2 `bvsdiv`: -1 (mask) if a >= 0, +1 if a < 0.
+                if av < 0 { 1 & mask } else { mask }
             } else {
                 (av.wrapping_div(bv) as u128) & mask
             }
         }
         vf_ir::ExprKind::UMod(a, b) => {
+            let av = eval_expr_u128(m, *a, sig_vals, mem_vals, cache);
             let bv = eval_expr_u128(m, *b, sig_vals, mem_vals, cache);
             if bv == 0 {
-                0
+                av & mask
             } else {
-                (eval_expr_u128(m, *a, sig_vals, mem_vals, cache) % bv) & mask
+                (av % bv) & mask
             }
         }
         vf_ir::ExprKind::SMod(a, b) => {
             let aw = m.exprs[a.0].width;
-            let av = sext_u128(eval_expr_u128(m, *a, sig_vals, mem_vals, cache), aw);
+            let raw_a = eval_expr_u128(m, *a, sig_vals, mem_vals, cache);
+            let av = sext_u128(raw_a, aw);
             let bv = sext_u128(eval_expr_u128(m, *b, sig_vals, mem_vals, cache), aw);
             if bv == 0 {
-                0
+                raw_a & mask
             } else {
                 (av.wrapping_rem(bv) as u128) & mask
             }
@@ -348,7 +373,12 @@ fn eval_expr_u128(
 /// runs a fast concrete random simulation for `fuzz_cycles` cycles (honoring all `Assume`s)
 /// to catch deep state-space bugs far beyond normal BMC depth, then falls back to `run_bmc`.
 pub fn run_fuzz_bmc(m: &Module, cfg: &BmcConfig, fuzz_cycles: usize) -> Result<BmcOutcome> {
-    if fuzz_cycles > 0 && m.signals.iter().all(|s| s.width <= 128) {
+    if fuzz_cycles > 0
+        && m.signals.iter().all(|s| s.width <= 128)
+        && m.exprs.iter().all(|e| e.width <= 128)
+        && m.comb_mem_writes.is_empty()
+        && m.ffs.iter().all(|f| f.async_reset.is_none())
+    {
         let mut rng: u64 = 0x9e3779b97f4a7c15;
         let mut next_rand = || -> u128 {
             rng ^= rng << 13;

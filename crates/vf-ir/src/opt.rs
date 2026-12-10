@@ -34,14 +34,22 @@ pub fn resolve_self_slices(module: &mut Module) {
     }
 
     // Pass 2: cross-signal slice-level dependency splitting.
-    // When a packed array `sig` is assembled as `Concat(slice_k, ..., slice_0)` (or a `Mux` tree
-    // whose branches are `Concat`s/constants with common slice boundaries) and another
-    // combinational signal reads `Slice(Signal(sig), hi, lo)` (e.g. round `k` reading round `k-1`
-    // through intermediate wires, or FPU quotient bit-ripple), split each leaf slice into its own
-    // wire `$slice_<name>_<hi>_<lo>` and forward `Slice(Signal(sig), hi, lo)` across `module.comb`.
+    // Precompute the set of signals that are sliced anywhere in `module.comb` in one O(E) scan.
+    let mut sliced_sigs: std::collections::HashSet<SignalId> = std::collections::HashSet::new();
+    for e in &module.exprs {
+        if let ExprKind::Slice { expr, .. } = e.kind {
+            if let ExprKind::Signal(s) = module.expr(expr).kind {
+                sliced_sigs.insert(s);
+            }
+        }
+    }
+
     let orig_len = module.comb.len();
     for idx in 0..orig_len {
         let sig = module.comb[idx].signal;
+        if !sliced_sigs.contains(&sig) {
+            continue;
+        }
         let root = module.comb[idx].value;
         let leaves: Vec<(u32, u32, ExprId)> = match module.expr(root).kind {
             ExprKind::Concat(_) => {
@@ -50,14 +58,6 @@ pub fn resolve_self_slices(module: &mut Module) {
                 out
             }
             ExprKind::Mux { .. } => {
-                // Only check Mux trees if `sig` is actually sliced somewhere in `module.comb`.
-                let is_sliced = module
-                    .comb
-                    .iter()
-                    .any(|c| expr_has_slice_of(module, c.value, sig));
-                if !is_sliced {
-                    continue;
-                }
                 let Some(bounds) = collect_mux_concat_bounds(module, root) else {
                     continue;
                 };
@@ -66,7 +66,10 @@ pub fn resolve_self_slices(module: &mut Module) {
                 }
                 bounds
                     .into_iter()
-                    .map(|(hi, lo)| (hi, lo, slice_through_mux(module, root, hi, lo)))
+                    .map(|(hi, lo)| {
+                        let mut memo = HashMap::new();
+                        (hi, lo, slice_through_mux(module, root, hi, lo, &mut memo))
+                    })
                     .collect()
             }
             _ => continue,
@@ -74,15 +77,12 @@ pub fn resolve_self_slices(module: &mut Module) {
         if leaves.len() < 2 {
             continue;
         }
-        // Only split if `sig` is actually sliced somewhere in `module.comb`.
-        let mut is_sliced = false;
-        for c in &module.comb {
-            if expr_has_slice_of(module, c.value, sig) {
-                is_sliced = true;
-                break;
-            }
-        }
-        if !is_sliced {
+        // Double-check `sig` is still sliced in current `module.comb`.
+        if !module
+            .comb
+            .iter()
+            .any(|c| expr_has_slice_of(module, c.value, sig))
+        {
             continue;
         }
         let base_name = module.signal(sig).name.clone();
@@ -124,12 +124,14 @@ fn collect_mux_concat_bounds(module: &Module, root: ExprId) -> Option<Vec<(u32, 
         return None;
     }
     let mut stack = vec![root];
+    let mut seen: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
     let mut common_splits: Option<std::collections::BTreeSet<u32>> = None;
     let mut saw_concat = false;
-    let mut visited = 0usize;
     while let Some(e) = stack.pop() {
-        visited += 1;
-        if visited > 64 {
+        if !seen.insert(e) {
+            continue;
+        }
+        if seen.len() > 64 {
             return None;
         }
         match &module.expr(e).kind {
@@ -180,19 +182,31 @@ fn collect_mux_concat_bounds(module: &Module, root: ExprId) -> Option<Vec<(u32, 
     Some(bounds)
 }
 
-/// Push `Slice(hi, lo)` through a `Mux` tree so each slice only depends on its own branch slice.
-fn slice_through_mux(module: &mut Module, expr: ExprId, hi: u32, lo: u32) -> ExprId {
-    if let ExprKind::Mux {
+/// Push `Slice(hi, lo)` through a `Mux` tree with DAG memoization so shared muxes stay O(N).
+fn slice_through_mux(
+    module: &mut Module,
+    expr: ExprId,
+    hi: u32,
+    lo: u32,
+    memo: &mut HashMap<ExprId, ExprId>,
+) -> ExprId {
+    if let Some(&res) = memo.get(&expr) {
+        return res;
+    }
+    let res = if let ExprKind::Mux {
         cond,
         then_val,
         else_val,
     } = module.expr(expr).kind
     {
-        let t = slice_through_mux(module, then_val, hi, lo);
-        let e = slice_through_mux(module, else_val, hi, lo);
-        return module.mux(cond, t, e);
-    }
-    module.slice(expr, hi, lo)
+        let t = slice_through_mux(module, then_val, hi, lo, memo);
+        let e = slice_through_mux(module, else_val, hi, lo, memo);
+        module.mux(cond, t, e)
+    } else {
+        module.slice(expr, hi, lo)
+    };
+    memo.insert(expr, res);
+    res
 }
 
 fn collect_concat_leaves(
@@ -591,6 +605,9 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
         }
         ExprKind::RedAnd(a) => {
             let a = remap[a.0];
+            if module.width(a) == 1 {
+                return a;
+            }
             if let Some(c) = as_const(module, a) {
                 return module.c_bool(c.is_all_ones());
             }
@@ -598,6 +615,9 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
         }
         ExprKind::RedOr(a) => {
             let a = remap[a.0];
+            if module.width(a) == 1 {
+                return a;
+            }
             if let Some(c) = as_const(module, a) {
                 return module.c_bool(!c.is_zero());
             }
@@ -605,6 +625,9 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
         }
         ExprKind::RedXor(a) => {
             let a = remap[a.0];
+            if module.width(a) == 1 {
+                return a;
+            }
             if let Some(c) = as_const(module, a) {
                 let ones = c.bits.bytes().filter(|&b| b == b'1').count();
                 return module.c_bool(ones % 2 == 1);
@@ -616,16 +639,57 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
             then_val,
             else_val,
         } => {
-            let cond = remap[cond.0];
-            let then_val = remap[then_val.0];
-            let else_val = remap[else_val.0];
+            let mut cond = remap[cond.0];
+            let mut then_val = remap[then_val.0];
+            let mut else_val = remap[else_val.0];
+            // Canonicalize `Mux(Not(c), t, e) -> Mux(c, e, t)`.
+            if let ExprKind::Not(inner_c) = module.expr(cond).kind {
+                cond = inner_c;
+                std::mem::swap(&mut then_val, &mut else_val);
+            }
+            // Simplify 1-bit muxes with constant arms into direct boolean ops.
+            if width == 1 {
+                if let Some(ct) = as_const(module, then_val) {
+                    if ct.is_all_ones() {
+                        return module.intern(1, ExprKind::Or(cond, else_val));
+                    }
+                    if ct.is_zero() {
+                        let nc = module.not(cond);
+                        return module.intern(1, ExprKind::And(nc, else_val));
+                    }
+                }
+                if let Some(ce) = as_const(module, else_val) {
+                    if ce.is_zero() {
+                        return module.intern(1, ExprKind::And(cond, then_val));
+                    }
+                    if ce.is_all_ones() {
+                        let nc = module.not(cond);
+                        return module.intern(1, ExprKind::Or(nc, then_val));
+                    }
+                }
+            }
             module.mux(cond, then_val, else_val)
         }
         ExprKind::And(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if a == b {
                 return a;
+            }
+            if matches!(module.expr(a).kind, ExprKind::Not(x) if x == b)
+                || matches!(module.expr(b).kind, ExprKind::Not(x) if x == a)
+            {
+                return module.c_bits(ConstBits::zero(width));
+            }
+            if let (Some(ca), Some(cb)) = (as_const(module, a).cloned(), as_const(module, b).cloned())
+            {
+                let bits: String = ca
+                    .bits
+                    .bytes()
+                    .zip(cb.bits.bytes())
+                    .map(|(x, y)| if x == b'1' && y == b'1' { '1' } else { '0' })
+                    .collect();
+                return module.c_bits(ConstBits::new(width, bits));
             }
             if let Some(c) = as_const(module, a) {
                 if c.is_zero() {
@@ -642,14 +706,32 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
                 if c.is_all_ones() {
                     return a;
                 }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
             }
             module.intern(width, ExprKind::And(a, b))
         }
         ExprKind::Or(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if a == b {
                 return a;
+            }
+            if matches!(module.expr(a).kind, ExprKind::Not(x) if x == b)
+                || matches!(module.expr(b).kind, ExprKind::Not(x) if x == a)
+            {
+                return module.c_bits(ConstBits::new(width, "1".repeat(width as usize)));
+            }
+            if let (Some(ca), Some(cb)) = (as_const(module, a).cloned(), as_const(module, b).cloned())
+            {
+                let bits: String = ca
+                    .bits
+                    .bytes()
+                    .zip(cb.bits.bytes())
+                    .map(|(x, y)| if x == b'1' || y == b'1' { '1' } else { '0' })
+                    .collect();
+                return module.c_bits(ConstBits::new(width, bits));
             }
             if let Some(c) = as_const(module, a) {
                 if c.is_zero() {
@@ -666,30 +748,52 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
                 if c.is_all_ones() {
                     return module.c_bits(ConstBits::new(width, "1".repeat(width as usize)));
                 }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
             }
             module.intern(width, ExprKind::Or(a, b))
         }
         ExprKind::Xor(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if a == b {
                 return module.c_bits(ConstBits::zero(width));
+            }
+            if let (Some(ca), Some(cb)) = (as_const(module, a).cloned(), as_const(module, b).cloned())
+            {
+                let bits: String = ca
+                    .bits
+                    .bytes()
+                    .zip(cb.bits.bytes())
+                    .map(|(x, y)| if x != y { '1' } else { '0' })
+                    .collect();
+                return module.c_bits(ConstBits::new(width, bits));
             }
             if let Some(c) = as_const(module, a) {
                 if c.is_zero() {
                     return b;
+                }
+                if c.is_all_ones() {
+                    return module.not(b);
                 }
             }
             if let Some(c) = as_const(module, b) {
                 if c.is_zero() {
                     return a;
                 }
+                if c.is_all_ones() {
+                    return module.not(a);
+                }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
             }
             module.intern(width, ExprKind::Xor(a, b))
         }
         ExprKind::Add(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if let Some(c) = as_const(module, a) {
                 if c.is_zero() {
                     return b;
@@ -710,6 +814,9 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
                     (1u128 << width) - 1
                 };
                 return module.c_bits(ConstBits::from_u128(width, va.wrapping_add(vb) & mask));
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
             }
             module.intern(width, ExprKind::Add(a, b))
         }
@@ -738,59 +845,214 @@ fn fold_node(module: &mut Module, width: u32, kind: &ExprKind, remap: &[ExprId])
             module.intern(width, ExprKind::Sub(a, b))
         }
         ExprKind::Mul(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
+            if let (Some(va), Some(vb)) = (
+                as_const(module, a).and_then(|c| c.to_u128()),
+                as_const(module, b).and_then(|c| c.to_u128()),
+            ) {
+                let mask = if width == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                return module.c_bits(ConstBits::from_u128(width, va.wrapping_mul(vb) & mask));
+            }
             if let Some(c) = as_const(module, a) {
                 if c.is_zero() {
                     return module.c_bits(ConstBits::zero(width));
                 }
-                if c.to_u128() == Some(1) {
-                    return b;
+                if let Some(v) = c.to_u128() {
+                    if v == 1 {
+                        return b;
+                    }
+                    if v.is_power_of_two() && width <= 128 {
+                        let sh = module.c_u64(width, v.trailing_zeros() as u64);
+                        return module.intern(width, ExprKind::Shl(b, sh));
+                    }
                 }
             }
             if let Some(c) = as_const(module, b) {
                 if c.is_zero() {
                     return module.c_bits(ConstBits::zero(width));
                 }
-                if c.to_u128() == Some(1) {
-                    return a;
+                if let Some(v) = c.to_u128() {
+                    if v == 1 {
+                        return a;
+                    }
+                    if v.is_power_of_two() && width <= 128 {
+                        let sh = module.c_u64(width, v.trailing_zeros() as u64);
+                        return module.intern(width, ExprKind::Shl(a, sh));
+                    }
                 }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
             }
             module.intern(width, ExprKind::Mul(a, b))
         }
-        ExprKind::UDiv(a, b) => module.intern(width, ExprKind::UDiv(remap[a.0], remap[b.0])),
-        ExprKind::SDiv(a, b) => module.intern(width, ExprKind::SDiv(remap[a.0], remap[b.0])),
-        ExprKind::UMod(a, b) => module.intern(width, ExprKind::UMod(remap[a.0], remap[b.0])),
-        ExprKind::SMod(a, b) => module.intern(width, ExprKind::SMod(remap[a.0], remap[b.0])),
-        ExprKind::Shl(a, b) => module.intern(width, ExprKind::Shl(remap[a.0], remap[b.0])),
-        ExprKind::Lshr(a, b) => module.intern(width, ExprKind::Lshr(remap[a.0], remap[b.0])),
-        ExprKind::Ashr(a, b) => module.intern(width, ExprKind::Ashr(remap[a.0], remap[b.0])),
-        ExprKind::Eq(a, b) => {
+        ExprKind::UDiv(a, b) => {
             let a = remap[a.0];
             let b = remap[b.0];
+            if let (Some(va), Some(vb)) = (
+                as_const(module, a).and_then(|c| c.to_u128()),
+                as_const(module, b).and_then(|c| c.to_u128()),
+            ) {
+                if vb != 0 {
+                    return module.c_bits(ConstBits::from_u128(width, va / vb));
+                }
+            }
+            if as_const(module, b).and_then(|c| c.to_u128()) == Some(1) {
+                return a;
+            }
+            module.intern(width, ExprKind::UDiv(a, b))
+        }
+        ExprKind::SDiv(a, b) => module.intern(width, ExprKind::SDiv(remap[a.0], remap[b.0])),
+        ExprKind::UMod(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if let (Some(va), Some(vb)) = (
+                as_const(module, a).and_then(|c| c.to_u128()),
+                as_const(module, b).and_then(|c| c.to_u128()),
+            ) {
+                if vb != 0 {
+                    return module.c_bits(ConstBits::from_u128(width, va % vb));
+                }
+            }
+            module.intern(width, ExprKind::UMod(a, b))
+        }
+        ExprKind::SMod(a, b) => module.intern(width, ExprKind::SMod(remap[a.0], remap[b.0])),
+        ExprKind::Shl(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if let Some(sb) = as_const(module, b).and_then(|c| c.to_u128()) {
+                if sb == 0 {
+                    return a;
+                }
+                if sb >= width as u128 {
+                    return module.c_bits(ConstBits::zero(width));
+                }
+                if let Some(va) = as_const(module, a).and_then(|c| c.to_u128()) {
+                    let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+                    return module.c_bits(ConstBits::from_u128(width, (va << (sb as u32)) & mask));
+                }
+            }
+            module.intern(width, ExprKind::Shl(a, b))
+        }
+        ExprKind::Lshr(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if let Some(sb) = as_const(module, b).and_then(|c| c.to_u128()) {
+                if sb == 0 {
+                    return a;
+                }
+                if sb >= width as u128 {
+                    return module.c_bits(ConstBits::zero(width));
+                }
+                if let Some(va) = as_const(module, a).and_then(|c| c.to_u128()) {
+                    return module.c_bits(ConstBits::from_u128(width, va >> (sb as u32)));
+                }
+            }
+            module.intern(width, ExprKind::Lshr(a, b))
+        }
+        ExprKind::Ashr(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if let Some(sb) = as_const(module, b).and_then(|c| c.to_u128()) {
+                if sb == 0 {
+                    return a;
+                }
+            }
+            module.intern(width, ExprKind::Ashr(a, b))
+        }
+        ExprKind::Eq(a, b) => {
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if a == b {
                 return module.c_bool(true);
             }
             if let (Some(ca), Some(cb)) = (as_const(module, a), as_const(module, b)) {
                 return module.c_bool(ca == cb);
             }
+            if module.width(a) == 1 {
+                if let Some(ca) = as_const(module, a) {
+                    return if ca.is_zero() { module.not(b) } else { b };
+                }
+                if let Some(cb) = as_const(module, b) {
+                    return if cb.is_zero() { module.not(a) } else { a };
+                }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
+            }
             module.intern(1, ExprKind::Eq(a, b))
         }
         ExprKind::Ne(a, b) => {
-            let a = remap[a.0];
-            let b = remap[b.0];
+            let mut a = remap[a.0];
+            let mut b = remap[b.0];
             if a == b {
                 return module.c_bool(false);
             }
             if let (Some(ca), Some(cb)) = (as_const(module, a), as_const(module, b)) {
                 return module.c_bool(ca != cb);
             }
+            if module.width(a) == 1 {
+                if let Some(ca) = as_const(module, a) {
+                    return if ca.is_zero() { b } else { module.not(b) };
+                }
+                if let Some(cb) = as_const(module, b) {
+                    return if cb.is_zero() { a } else { module.not(a) };
+                }
+            }
+            if a.0 > b.0 {
+                std::mem::swap(&mut a, &mut b);
+            }
             module.intern(1, ExprKind::Ne(a, b))
         }
-        ExprKind::Ult(a, b) => module.intern(1, ExprKind::Ult(remap[a.0], remap[b.0])),
-        ExprKind::Ule(a, b) => module.intern(1, ExprKind::Ule(remap[a.0], remap[b.0])),
-        ExprKind::Slt(a, b) => module.intern(1, ExprKind::Slt(remap[a.0], remap[b.0])),
-        ExprKind::Sle(a, b) => module.intern(1, ExprKind::Sle(remap[a.0], remap[b.0])),
+        ExprKind::Ult(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if a == b {
+                return module.c_bool(false);
+            }
+            if let (Some(va), Some(vb)) = (
+                as_const(module, a).and_then(|c| c.to_u128()),
+                as_const(module, b).and_then(|c| c.to_u128()),
+            ) {
+                return module.c_bool(va < vb);
+            }
+            module.intern(1, ExprKind::Ult(a, b))
+        }
+        ExprKind::Ule(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if a == b {
+                return module.c_bool(true);
+            }
+            if let (Some(va), Some(vb)) = (
+                as_const(module, a).and_then(|c| c.to_u128()),
+                as_const(module, b).and_then(|c| c.to_u128()),
+            ) {
+                return module.c_bool(va <= vb);
+            }
+            module.intern(1, ExprKind::Ule(a, b))
+        }
+        ExprKind::Slt(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if a == b {
+                return module.c_bool(false);
+            }
+            module.intern(1, ExprKind::Slt(a, b))
+        }
+        ExprKind::Sle(a, b) => {
+            let a = remap[a.0];
+            let b = remap[b.0];
+            if a == b {
+                return module.c_bool(true);
+            }
+            module.intern(1, ExprKind::Sle(a, b))
+        }
         ExprKind::Concat(parts) => {
             let mapped: Vec<ExprId> = parts.iter().map(|p| remap[p.0]).collect();
             if mapped.iter().all(|&p| as_const(module, p).is_some()) {

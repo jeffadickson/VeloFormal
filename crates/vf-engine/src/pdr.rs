@@ -90,7 +90,10 @@ pub fn run_pdr_cancellable(
                     return Ok(ProveOutcome::Proved { k });
                 }
             }
-            if let Ok(ProveOutcome::Proved { k }) = run_pdr_single(&abs_m, cfg, cancel.clone()) {
+            // Over-approximated abstraction: skip BMC trace reconstruction on spurious CEXs!
+            if let Ok(ProveOutcome::Proved { k }) =
+                run_pdr_single_inner(&abs_m, cfg, cancel.clone(), false)
+            {
                 return Ok(ProveOutcome::Proved { k });
             }
         } else if cfg.strategy == PdrStrategy::PdrSimplified {
@@ -849,6 +852,10 @@ fn scalarize_packed_slices(m: &mut Module) -> bool {
                 };
                 if let Some(pnext) = proj_next {
                     if orig_ar.is_some() && proj_ar.is_none() {
+                        // Roll back the speculative signal if async reset projection failed.
+                        if m.signals.last().map(|s| s.id) == Some(sl_sig) {
+                            m.signals.pop();
+                        }
                         continue;
                     }
                     let new_init = m.ffs[fi].init.as_ref().map(|c| const_slice(c, hi, lo));
@@ -864,6 +871,9 @@ fn scalarize_packed_slices(m: &mut Module) -> bool {
                     ff_slice_cache.insert((sig, hi, lo), sl_sig);
                     let repl = m.sig_expr(sl_sig);
                     rewrites.insert(slice_e, repl);
+                } else if m.signals.last().map(|s| s.id) == Some(sl_sig) {
+                    // Roll back speculative signal when next projection fails.
+                    m.signals.pop();
                 }
             }
         }
@@ -1347,12 +1357,12 @@ impl<'a> LiaChContext<'a> {
                 width: target_w,
             } => {
                 let iw = self.m.width(*inner);
-                if iw == 1 {
+                if iw >= *target_w {
+                    self.emit(*inner)?
+                } else if iw == 1 {
                     let si = self.emit(*inner)?;
                     let maxv = Self::mask_str(*target_w)?;
                     self.fresh_let(format!("(ite {si} {maxv} 0)"))
-                } else if iw >= *target_w {
-                    self.emit(*inner)?
                 } else {
                     let si = self.emit(*inner)?;
                     let msb = Self::pow2_str(iw - 1)?;
@@ -1804,6 +1814,15 @@ fn run_pdr_single(
     cfg: &PdrConfig,
     cancel: Option<Arc<CancelToken>>,
 ) -> Result<ProveOutcome> {
+    run_pdr_single_inner(m, cfg, cancel, true)
+}
+
+fn run_pdr_single_inner(
+    m: &Module,
+    cfg: &PdrConfig,
+    cancel: Option<Arc<CancelToken>>,
+    reconstruct_trace: bool,
+) -> Result<ProveOutcome> {
     let has_asserts = m.properties.iter().any(|p| p.kind == PropertyKind::Assert);
     if !has_asserts {
         return Ok(ProveOutcome::Proved { k: 0 });
@@ -1842,9 +1861,17 @@ fn run_pdr_single(
             }
         }
         PdrStrategy::PdrRaw => "pdr",
-        PdrStrategy::Interpolation => "strash; dc2; int -k",
+        PdrStrategy::Interpolation => {
+            // ABC's `int` requires a single-output miter; fold multi-PO miters via `orpos`
+            // so `int -k` never silently checks only PO 0!
+            if aig.bad_outputs.len() > 1 {
+                "orpos; strash; dc2; int -k"
+            } else {
+                "strash; dc2; int -k"
+            }
+        }
     };
-    let abc_cmd = format!("read_aiger {}; {engine_script}", aig_path.display());
+    let abc_cmd = format!("read_aiger \"{}\"; {engine_script}", aig_path.display());
 
     let mut child = match Command::new(&cfg.abc_bin)
         .args(["-c", &abc_cmd])
@@ -1908,6 +1935,13 @@ fn run_pdr_single(
             .unwrap_or_else(|| format!("assert_{out_idx}"));
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Ok(ProveOutcome::Unknown { max_k: 0 });
+        }
+        if !reconstruct_trace {
+            return Ok(ProveOutcome::Fail {
+                property: prop_name,
+                step: frame,
+                trace: Vec::new(),
+            });
         }
         // Reconstruct a clean word-level trace via BMC up to exact frame + 1.
         let bmc = run_bmc(

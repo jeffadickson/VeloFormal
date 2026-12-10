@@ -88,6 +88,7 @@ pub fn check_vacuity(m: &Module, cfg: &VacuityConfig) -> Result<Vec<VacuityResul
         }
 
         // Step 2: Not hit within `depth` — try to PROVE `assert(!a.en)` unboundedly (proving vacuity!).
+        // If k-ind or PDR finds a `Fail` (deep reachability witness!), report `NonVacuous`!
         let mut vac_mod = m.clone();
         vac_mod.properties.retain(|p| p.kind == PropertyKind::Assume);
         let one_v = vac_mod.c_bool(true);
@@ -101,34 +102,34 @@ pub fn check_vacuity(m: &Module, cfg: &VacuityConfig) -> Result<Vec<VacuityResul
         });
         vf_ir::passes::coi_prune(&mut vac_mod);
 
-        let proved = match run_kinduction(
+        let status = match run_kinduction(
             &vac_mod,
             &ProveConfig {
                 max_k: cfg.depth.min(8),
                 solver: cfg.solver.clone(),
             },
         )? {
-            ProveOutcome::Proved { .. } => true,
-            ProveOutcome::Unknown { .. } if cfg.use_pdr => matches!(
-                run_pdr(
-                    &vac_mod,
-                    &PdrConfig {
-                        smt_solver: cfg.solver.clone(),
-                        ..Default::default()
-                    },
-                ),
-                Ok(ProveOutcome::Proved { .. })
-            ),
-            _ => false,
+            ProveOutcome::Proved { .. } => VacuityStatus::Vacuous,
+            ProveOutcome::Fail { step, trace, .. } => VacuityStatus::NonVacuous { step, trace },
+            ProveOutcome::Unknown { .. } if cfg.use_pdr => match run_pdr(
+                &vac_mod,
+                &PdrConfig {
+                    smt_solver: cfg.solver.clone(),
+                    ..Default::default()
+                },
+            ) {
+                Ok(ProveOutcome::Proved { .. }) => VacuityStatus::Vacuous,
+                Ok(ProveOutcome::Fail { step, trace, .. }) => {
+                    VacuityStatus::NonVacuous { step, trace }
+                }
+                _ => VacuityStatus::BoundedVacuous { depth: cfg.depth },
+            },
+            _ => VacuityStatus::BoundedVacuous { depth: cfg.depth },
         };
 
         results.push(VacuityResult {
             property: a.name.clone(),
-            status: if proved {
-                VacuityStatus::Vacuous
-            } else {
-                VacuityStatus::BoundedVacuous { depth: cfg.depth }
-            },
+            status,
         });
     }
 

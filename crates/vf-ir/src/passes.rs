@@ -16,44 +16,100 @@ pub enum ChformalAction {
 
 /// Yosys `chformal` equivalent: remove or transform formal properties on a `Module`.
 pub fn chformal(m: &mut Module, filter: Option<PropertyKind>, action: ChformalAction) {
+    let matches_filter = |kind: PropertyKind| filter.map_or(true, |f| f == kind);
     match action {
         ChformalAction::Remove => {
-            m.properties.retain(|p| match filter {
-                Some(k) => p.kind != k,
-                None => false,
-            });
+            m.properties.retain(|p| !matches_filter(p.kind));
         }
         ChformalAction::Assert2Assume => {
             for p in &mut m.properties {
-                if p.kind == PropertyKind::Assert {
+                if p.kind == PropertyKind::Assert && matches_filter(p.kind) {
                     p.kind = PropertyKind::Assume;
                 }
             }
         }
         ChformalAction::Assume2Assert => {
             for p in &mut m.properties {
-                if p.kind == PropertyKind::Assume {
+                if p.kind == PropertyKind::Assume && matches_filter(p.kind) {
                     p.kind = PropertyKind::Assert;
                 }
             }
         }
         ChformalAction::Cover2Assert => {
             for p in &mut m.properties {
-                if p.kind == PropertyKind::Cover {
+                if p.kind == PropertyKind::Cover && matches_filter(p.kind) {
                     p.kind = PropertyKind::Assert;
                 }
             }
         }
         ChformalAction::Live2Fair => {
             for p in &mut m.properties {
-                if p.kind == PropertyKind::Live {
+                if p.kind == PropertyKind::Live && matches_filter(p.kind) {
                     p.kind = PropertyKind::Fair;
                 }
             }
         }
         ChformalAction::Fair2Live => {
             for p in &mut m.properties {
-                if p.kind == PropertyKind::Fair {
+                if p.kind == PropertyKind::Fair && matches_filter(p.kind) {
+                    p.kind = PropertyKind::Live;
+                }
+            }
+        }
+    }
+}
+
+/// Extended Yosys `chformal` supporting multiple kind filters and optional hierarchical prefix selection.
+pub fn chformal_multi(
+    m: &mut Module,
+    filters: &[PropertyKind],
+    prefix: Option<&str>,
+    action: ChformalAction,
+) {
+    let matches = |p: &crate::Property| {
+        let kind_ok = filters.is_empty() || filters.contains(&p.kind);
+        let scope_ok = prefix.map_or(true, |pre| {
+            p.name.starts_with(pre)
+                || p.name.contains(&format!("{pre}."))
+                || p.source.as_deref().is_some_and(|s| s.starts_with(pre))
+        });
+        kind_ok && scope_ok
+    };
+    match action {
+        ChformalAction::Remove => {
+            m.properties.retain(|p| !matches(p));
+        }
+        ChformalAction::Assert2Assume => {
+            for p in &mut m.properties {
+                if p.kind == PropertyKind::Assert && matches(p) {
+                    p.kind = PropertyKind::Assume;
+                }
+            }
+        }
+        ChformalAction::Assume2Assert => {
+            for p in &mut m.properties {
+                if p.kind == PropertyKind::Assume && matches(p) {
+                    p.kind = PropertyKind::Assert;
+                }
+            }
+        }
+        ChformalAction::Cover2Assert => {
+            for p in &mut m.properties {
+                if p.kind == PropertyKind::Cover && matches(p) {
+                    p.kind = PropertyKind::Assert;
+                }
+            }
+        }
+        ChformalAction::Live2Fair => {
+            for p in &mut m.properties {
+                if p.kind == PropertyKind::Live && matches(p) {
+                    p.kind = PropertyKind::Fair;
+                }
+            }
+        }
+        ChformalAction::Fair2Live => {
+            for p in &mut m.properties {
+                if p.kind == PropertyKind::Fair && matches(p) {
                     p.kind = PropertyKind::Live;
                 }
             }
@@ -83,6 +139,11 @@ pub fn async2sync(m: &mut Module) {
             let mut subst_cache = HashMap::new();
             let reset_val = subst_signal_id(m, arst.reset_val, orig_sig, q_reg, &mut subst_cache);
             // Effective current value of `orig_sig`: if async reset is active NOW, `reset_val`, else `q_reg`.
+            // Mark `orig_sig` as a combinational wire (no longer a Reg with stale init).
+            if m.signal(orig_sig).kind == SignalKind::Reg {
+                m.signal_mut(orig_sig).kind = SignalKind::Wire;
+            }
+            m.signal_mut(orig_sig).init = None;
             let q_reg_e = m.sig_expr(q_reg);
             let effective_val = m.mux(arst.cond, reset_val, q_reg_e);
             new_comb.push(CombAssign {
@@ -370,10 +431,18 @@ pub fn clk2fflogic(m: &mut Module) {
             let d_reg_e = m.sig_expr(d_reg);
             let synced_q = m.mux(edge, d_reg_e, q_reg_e);
             let effective_q = if let Some(arst) = ff.async_reset.take() {
-                m.mux(arst.cond, arst.reset_val, synced_q)
+                // Rewrite self-references to `orig_sig` in partial async reset values to `q_reg`
+                // so `orig_sig = mux(arst.cond, reset_val, synced_q)` never forms a self-loop.
+                let mut subst_cache = HashMap::new();
+                let rval = subst_signal_id(m, arst.reset_val, orig_sig, q_reg, &mut subst_cache);
+                m.mux(arst.cond, rval, synced_q)
             } else {
                 synced_q
             };
+            if m.signal(orig_sig).kind == SignalKind::Reg {
+                m.signal_mut(orig_sig).kind = SignalKind::Wire;
+            }
+            m.signal_mut(orig_sig).init = None;
             new_comb.push(CombAssign {
                 signal: orig_sig,
                 value: effective_q,
@@ -402,13 +471,44 @@ pub fn clk2fflogic(m: &mut Module) {
     m.comb.extend(new_comb);
     let _ = m.topo_sort_comb();
 
-    // Gate each clocked memory write enable with its clock edge.
+    // Pre-edge sample clocked memory write ports (`addr`, `data`, `enable`) into `d_reg` FFs
+    // just like clocked FFs, so memory writes capture pre-edge values aligned with FF updates!
     let old_mws = std::mem::take(&mut m.mem_writes);
     let mut new_mws = Vec::with_capacity(old_mws.len());
-    for mut mw in old_mws {
+    for (wi, mut mw) in old_mws.into_iter().enumerate() {
         if let Some(cspec) = mw.clock.take() {
             let edge = edge_exprs[&cspec];
-            mw.enable = m.logic_and(edge, mw.enable);
+            let aw = m.width(mw.addr);
+            let dw = m.width(mw.data);
+            let d_addr = m.add_signal(format!("$clk2ff_mw_addr_{wi}"), aw, false, SignalKind::Reg);
+            let d_data = m.add_signal(format!("$clk2ff_mw_data_{wi}"), dw, false, SignalKind::Reg);
+            let d_en = m.add_signal(format!("$clk2ff_mw_en_{wi}"), 1, false, SignalKind::Reg);
+            m.signal_mut(d_en).init = Some(ConstBits::zero(1));
+            m.ffs.push(Ff {
+                signal: d_addr,
+                next: mw.addr,
+                init: None,
+                clock: None,
+                async_reset: None,
+            });
+            m.ffs.push(Ff {
+                signal: d_data,
+                next: mw.data,
+                init: None,
+                clock: None,
+                async_reset: None,
+            });
+            m.ffs.push(Ff {
+                signal: d_en,
+                next: mw.enable,
+                init: Some(ConstBits::zero(1)),
+                clock: None,
+                async_reset: None,
+            });
+            let d_en_e = m.sig_expr(d_en);
+            mw.addr = m.sig_expr(d_addr);
+            mw.data = m.sig_expr(d_data);
+            mw.enable = m.logic_and(edge, d_en_e);
         }
         new_mws.push(mw);
     }
@@ -546,6 +646,16 @@ pub fn coi_prune(m: &mut Module) {
     for p in &m.properties {
         work_exprs.push(p.cond);
         work_exprs.push(p.en);
+        if let Some(cspec) = m.prop_clocks.get(&p.name) {
+            if needed_sigs.insert(cspec.signal) {
+                if let Some(&val) = comb_map.get(&cspec.signal) {
+                    work_exprs.push(val);
+                }
+                if let Some(ff) = ff_map.get(&cspec.signal) {
+                    work_exprs.push(ff.next);
+                }
+            }
+        }
     }
 
     while let Some(e) = work_exprs.pop() {
@@ -565,6 +675,16 @@ pub fn coi_prune(m: &mut Module) {
                             work_exprs.push(ar.cond);
                             work_exprs.push(ar.reset_val);
                         }
+                        if let Some(cspec) = ff.clock {
+                            if needed_sigs.insert(cspec.signal) {
+                                if let Some(&cval) = comb_map.get(&cspec.signal) {
+                                    work_exprs.push(cval);
+                                }
+                                if let Some(cff) = ff_map.get(&cspec.signal) {
+                                    work_exprs.push(cff.next);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -580,6 +700,16 @@ pub fn coi_prune(m: &mut Module) {
                         work_exprs.push(mw.addr);
                         work_exprs.push(mw.data);
                         work_exprs.push(mw.enable);
+                        if let Some(cspec) = mw.clock {
+                            if needed_sigs.insert(cspec.signal) {
+                                if let Some(&cval) = comb_map.get(&cspec.signal) {
+                                    work_exprs.push(cval);
+                                }
+                                if let Some(cff) = ff_map.get(&cspec.signal) {
+                                    work_exprs.push(cff.next);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -643,11 +773,18 @@ pub fn blackbox_instance(m: &mut Module, instance_prefix: &str, promote_asserts_
         format!("{instance_prefix}.")
     };
 
-    // Identify internal signals belonging to `instance_prefix.*` that are driven internally
-    // (NOT input port bindings from the parent, i.e. comb assigns whose RHS references signals OUTSIDE prefix_dot).
+    // Identify internal signals belonging to `instance_prefix.*` (including post-`async2sync` and
+    // post-`clk2fflogic` renamed FF states `$async2sync_q_<inst>.*`, `$clk2ff_q_<inst>.*`, etc.).
+    let async_prefix = format!("$async2sync_q_{prefix_dot}");
+    let clk_q_prefix = format!("$clk2ff_q_{prefix_dot}");
+    let clk_d_prefix = format!("$clk2ff_d_{prefix_dot}");
     let mut sub_sigs: HashSet<SignalId> = HashSet::new();
     for s in &m.signals {
-        if s.name.starts_with(&prefix_dot) {
+        if s.name.starts_with(&prefix_dot)
+            || s.name.starts_with(&async_prefix)
+            || s.name.starts_with(&clk_q_prefix)
+            || s.name.starts_with(&clk_d_prefix)
+        {
             sub_sigs.insert(s.id);
         }
     }
@@ -655,8 +792,8 @@ pub fn blackbox_instance(m: &mut Module, instance_prefix: &str, promote_asserts_
         return 0;
     }
 
-    // Keep parent->submodule input port bindings (`connect u_sub.in_port = parent_sig`);
-    // remove internal FFs, mem_writes, and internal comb assignments driven inside the submodule!
+    // Keep parent->submodule input port bindings (`connect u_sub.in_port = <parent_expr>`);
+    // remove internal FFs, mem_writes, comb_mem_writes, and internal comb assignments driven inside the submodule!
     let mut freed = HashSet::new();
     m.ffs.retain(|f| {
         if sub_sigs.contains(&f.signal) {
@@ -669,16 +806,88 @@ pub fn blackbox_instance(m: &mut Module, instance_prefix: &str, promote_asserts_
     let memories = &m.memories;
     m.mem_writes
         .retain(|w| !memories[w.mem.0].name.starts_with(&prefix_dot));
+    m.comb_mem_writes
+        .retain(|w| !memories[w.mem.0].name.starts_with(&prefix_dot));
+
+    // Helper: returns true iff `expr` references NO signal inside `sub_sigs` (i.e. driven purely by parent/constants).
+    let expr_only_parent = |root: ExprId, exprs: &[crate::ExprNode]| -> bool {
+        let mut stack = vec![root];
+        let mut visited = HashSet::new();
+        let mut has_any_ref = false;
+        while let Some(e) = stack.pop() {
+            if !visited.insert(e) {
+                continue;
+            }
+            match &exprs[e.0].kind {
+                ExprKind::Const(_) => {}
+                ExprKind::Signal(src) => {
+                    has_any_ref = true;
+                    if sub_sigs.contains(src) {
+                        return false;
+                    }
+                }
+                ExprKind::MemRead { mem, addr } => {
+                    if memories[mem.0].name.starts_with(&prefix_dot) {
+                        return false;
+                    }
+                    stack.push(*addr);
+                }
+                ExprKind::Not(a)
+                | ExprKind::Neg(a)
+                | ExprKind::RedAnd(a)
+                | ExprKind::RedOr(a)
+                | ExprKind::RedXor(a)
+                | ExprKind::Slice { expr: a, .. }
+                | ExprKind::Zext { expr: a, .. }
+                | ExprKind::Sext { expr: a, .. } => stack.push(*a),
+                ExprKind::Add(a, b)
+                | ExprKind::Sub(a, b)
+                | ExprKind::Mul(a, b)
+                | ExprKind::UDiv(a, b)
+                | ExprKind::SDiv(a, b)
+                | ExprKind::UMod(a, b)
+                | ExprKind::SMod(a, b)
+                | ExprKind::And(a, b)
+                | ExprKind::Or(a, b)
+                | ExprKind::Xor(a, b)
+                | ExprKind::Shl(a, b)
+                | ExprKind::Lshr(a, b)
+                | ExprKind::Ashr(a, b)
+                | ExprKind::Eq(a, b)
+                | ExprKind::Ne(a, b)
+                | ExprKind::Ult(a, b)
+                | ExprKind::Ule(a, b)
+                | ExprKind::Slt(a, b)
+                | ExprKind::Sle(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                ExprKind::Mux {
+                    cond,
+                    then_val,
+                    else_val,
+                } => {
+                    stack.push(*cond);
+                    stack.push(*then_val);
+                    stack.push(*else_val);
+                }
+                ExprKind::Concat(parts) => stack.extend(parts.iter().copied()),
+            }
+        }
+        // Keep parent expressions (`.rst_n(~rst)`, `.en(a & b)`, `.bus(x[7:0])`) and constant
+        // input port ties (only when signal is an Input port, not an internal constant output).
+        has_any_ref
+    };
+
     let exprs = &m.exprs;
+    let signals = &m.signals;
     m.comb.retain(|c| {
         if !sub_sigs.contains(&c.signal) {
             return true;
         }
-        // Check if this is a parent-to-child input port wire (`connect u_sub.a = top_a`).
-        let is_parent_input = match exprs[c.value.0].kind {
-            ExprKind::Signal(src) => !sub_sigs.contains(&src),
-            _ => false,
-        };
+        let is_const_input_tie = signals[c.signal.0].kind == SignalKind::Input
+            && matches!(exprs[c.value.0].kind, ExprKind::Const(_));
+        let is_parent_input = is_const_input_tie || expr_only_parent(c.value, exprs);
         if is_parent_input {
             true
         } else {
@@ -694,10 +903,11 @@ pub fn blackbox_instance(m: &mut Module, instance_prefix: &str, promote_asserts_
 
     if promote_asserts_to_assumes {
         for p in &mut m.properties {
-            let in_sub = p.name.contains(&prefix_dot)
+            let in_sub = p.name.starts_with(&prefix_dot)
+                || p.name.contains(&format!(".{prefix_dot}"))
                 || p.source
                     .as_deref()
-                    .map(|s| s.contains(instance_prefix))
+                    .map(|s| s == instance_prefix || s.starts_with(&prefix_dot))
                     .unwrap_or(false);
             if in_sub && p.kind == PropertyKind::Assert {
                 p.kind = PropertyKind::Assume;
@@ -750,6 +960,8 @@ pub fn abstract_memory(m: &mut Module, mem_names: &[String]) -> usize {
     }
 
     let mut abstracted_ids = HashSet::new();
+    // Map each abstracted `MemId` -> `(addr_expr, valid_expr, data_expr, mem_name, data_width)`.
+    let mut abs_info: HashMap<crate::MemId, (ExprId, ExprId, ExprId, String, u32)> = HashMap::new();
     for mem in &targets {
         abstracted_ids.insert(mem.id);
         let addr_sig = m.add_signal(
@@ -772,23 +984,17 @@ pub fn abstract_memory(m: &mut Module, mem_names: &[String]) -> usize {
             SignalKind::Reg,
         );
         m.signal_mut(data_sig).init = Some(ConstBits::zero(mem.data_width));
-        let other_sig = m.add_signal(
-            format!("$abs_other_{}", mem.name),
-            mem.data_width,
-            false,
-            SignalKind::AnySeq,
-        );
 
         let e_addr = m.sig_expr(addr_sig);
         let e_valid = m.sig_expr(valid_sig);
         let e_data = m.sig_expr(data_sig);
-        let e_other = m.sig_expr(other_sig);
         let one = m.c_bool(true);
 
-        // Fold all MemWrites targeting `mem.id` into FF updates for `$abs_valid` and `$abs_data`.
+        // Fold all sequential and combinational MemWrites targeting `mem.id` into `$abs_valid` / `$abs_data`.
         let writes: Vec<_> = m
             .mem_writes
             .iter()
+            .chain(m.comb_mem_writes.iter())
             .filter(|mw| mw.mem == mem.id)
             .cloned()
             .collect();
@@ -820,28 +1026,132 @@ pub fn abstract_memory(m: &mut Module, mem_names: &[String]) -> usize {
             async_reset: None,
         });
 
-        // Rewrite all `ExprKind::MemRead { mem: mem.id, addr }` nodes in-place.
-        for idx in 0..m.exprs.len() {
-            let read_addr = match m.exprs[idx].kind {
-                ExprKind::MemRead {
-                    mem: mid,
-                    addr,
-                } if mid == mem.id => Some(addr),
-                _ => None,
-            };
-            if let Some(r_addr) = read_addr {
+        abs_info.insert(
+            mem.id,
+            (e_addr, e_valid, e_data, mem.name.clone(), mem.data_width),
+        );
+    }
+
+    // Rewrite all `ExprKind::MemRead` of abstracted memories in a bottom-up pass that:
+    // 1) Gives each read port its OWN independent `AnySeq` fallback (sound over-approximation:
+    //    never forces `mem[a] == mem[b]` for distinct unwritten addresses!).
+    // 2) Preserves strict bottom-up topological `ExprId` ordering and valid `expr_intern` hash-consing!
+    let orig_len = m.exprs.len();
+    let mut remap: Vec<ExprId> = (0..orig_len).map(ExprId).collect();
+    let mut read_counter = 0usize;
+    for idx in 0..orig_len {
+        let node = m.exprs[idx].clone();
+        let new_id = match node.kind {
+            ExprKind::MemRead { mem, addr } if abs_info.contains_key(&mem) => {
+                let r_addr = remap[addr.0];
+                let (e_addr, e_valid, e_data, ref mname, dw) = abs_info[&mem];
+                let other_sig = m.add_signal(
+                    format!("$abs_other_{mname}_{read_counter}"),
+                    dw,
+                    false,
+                    SignalKind::AnySeq,
+                );
+                read_counter += 1;
+                let e_other = m.sig_expr(other_sig);
                 let addr_eq = m.eq(r_addr, e_addr, false);
                 let hit = m.logic_and(addr_eq, e_valid);
-                m.exprs[idx].kind = ExprKind::Mux {
-                    cond: hit,
-                    then_val: e_data,
-                    else_val: e_other,
-                };
+                m.mux(hit, e_data, e_other)
             }
+            ExprKind::Const(_) | ExprKind::Signal(_) => ExprId(idx),
+            ExprKind::Not(a) => m.intern(node.width, ExprKind::Not(remap[a.0])),
+            ExprKind::Neg(a) => m.intern(node.width, ExprKind::Neg(remap[a.0])),
+            ExprKind::RedAnd(a) => m.intern(1, ExprKind::RedAnd(remap[a.0])),
+            ExprKind::RedOr(a) => m.intern(1, ExprKind::RedOr(remap[a.0])),
+            ExprKind::RedXor(a) => m.intern(1, ExprKind::RedXor(remap[a.0])),
+            ExprKind::Add(a, b) => m.intern(node.width, ExprKind::Add(remap[a.0], remap[b.0])),
+            ExprKind::Sub(a, b) => m.intern(node.width, ExprKind::Sub(remap[a.0], remap[b.0])),
+            ExprKind::Mul(a, b) => m.intern(node.width, ExprKind::Mul(remap[a.0], remap[b.0])),
+            ExprKind::UDiv(a, b) => m.intern(node.width, ExprKind::UDiv(remap[a.0], remap[b.0])),
+            ExprKind::SDiv(a, b) => m.intern(node.width, ExprKind::SDiv(remap[a.0], remap[b.0])),
+            ExprKind::UMod(a, b) => m.intern(node.width, ExprKind::UMod(remap[a.0], remap[b.0])),
+            ExprKind::SMod(a, b) => m.intern(node.width, ExprKind::SMod(remap[a.0], remap[b.0])),
+            ExprKind::And(a, b) => m.intern(node.width, ExprKind::And(remap[a.0], remap[b.0])),
+            ExprKind::Or(a, b) => m.intern(node.width, ExprKind::Or(remap[a.0], remap[b.0])),
+            ExprKind::Xor(a, b) => m.intern(node.width, ExprKind::Xor(remap[a.0], remap[b.0])),
+            ExprKind::Shl(a, b) => m.intern(node.width, ExprKind::Shl(remap[a.0], remap[b.0])),
+            ExprKind::Lshr(a, b) => m.intern(node.width, ExprKind::Lshr(remap[a.0], remap[b.0])),
+            ExprKind::Ashr(a, b) => m.intern(node.width, ExprKind::Ashr(remap[a.0], remap[b.0])),
+            ExprKind::Eq(a, b) => m.intern(1, ExprKind::Eq(remap[a.0], remap[b.0])),
+            ExprKind::Ne(a, b) => m.intern(1, ExprKind::Ne(remap[a.0], remap[b.0])),
+            ExprKind::Ult(a, b) => m.intern(1, ExprKind::Ult(remap[a.0], remap[b.0])),
+            ExprKind::Ule(a, b) => m.intern(1, ExprKind::Ule(remap[a.0], remap[b.0])),
+            ExprKind::Slt(a, b) => m.intern(1, ExprKind::Slt(remap[a.0], remap[b.0])),
+            ExprKind::Sle(a, b) => m.intern(1, ExprKind::Sle(remap[a.0], remap[b.0])),
+            ExprKind::Mux {
+                cond,
+                then_val,
+                else_val,
+            } => m.mux(remap[cond.0], remap[then_val.0], remap[else_val.0]),
+            ExprKind::Concat(parts) => {
+                let mapped: Vec<ExprId> = parts.into_iter().map(|p| remap[p.0]).collect();
+                m.concat(mapped)
+            }
+            ExprKind::Slice { expr, hi, lo } => m.slice(remap[expr.0], hi, lo),
+            ExprKind::Zext { expr, width } => m.intern(
+                node.width,
+                ExprKind::Zext {
+                    expr: remap[expr.0],
+                    width,
+                },
+            ),
+            ExprKind::Sext { expr, width } => m.intern(
+                node.width,
+                ExprKind::Sext {
+                    expr: remap[expr.0],
+                    width,
+                },
+            ),
+            ExprKind::MemRead { mem, addr } => m.intern(
+                node.width,
+                ExprKind::MemRead {
+                    mem,
+                    addr: remap[addr.0],
+                },
+            ),
+        };
+        remap[idx] = new_id;
+    }
+
+    let map_id = |id: ExprId| -> ExprId {
+        if id.0 < remap.len() {
+            remap[id.0]
+        } else {
+            id
         }
+    };
+    for c in &mut m.comb {
+        c.value = map_id(c.value);
+    }
+    for ff in &mut m.ffs {
+        ff.next = map_id(ff.next);
+        if let Some(ar) = &mut ff.async_reset {
+            ar.cond = map_id(ar.cond);
+            ar.reset_val = map_id(ar.reset_val);
+        }
+    }
+    for mw in &mut m.mem_writes {
+        mw.addr = map_id(mw.addr);
+        mw.data = map_id(mw.data);
+        mw.enable = map_id(mw.enable);
+    }
+    for mw in &mut m.comb_mem_writes {
+        mw.addr = map_id(mw.addr);
+        mw.data = map_id(mw.data);
+        mw.enable = map_id(mw.enable);
+    }
+    for p in &mut m.properties {
+        p.cond = map_id(p.cond);
+        p.en = map_id(p.en);
     }
 
     m.mem_writes.retain(|mw| !abstracted_ids.contains(&mw.mem));
+    m.comb_mem_writes
+        .retain(|mw| !abstracted_ids.contains(&mw.mem));
     targets.len()
 }
 

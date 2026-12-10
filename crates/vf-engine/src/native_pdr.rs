@@ -372,9 +372,13 @@ impl CdclSolver {
                         }
                         Some(false) => {
                             // Direct conflict with assumption `a`!
+                            // Include `-a` if it was itself an earlier decision assumption (reason == None).
                             let mut core = vec![a];
-                            if let Some(r) = self.reason[a.unsigned_abs() as usize] {
+                            let v = a.unsigned_abs() as usize;
+                            if let Some(r) = self.reason[v] {
                                 core.extend(self.extract_assumption_core(r, assumptions));
+                            } else if self.level[v] > 0 && assumptions.contains(&(-a)) {
+                                core.push(-a);
                             }
                             core.sort_unstable();
                             core.dedup();
@@ -698,7 +702,10 @@ pub fn run_native_pdr_aig(aig: &CanonicalAig, cfg: &NativePdrConfig) -> NativePd
                                     if let Some(&pos) = cur_cube.iter().find(|&&l| l > 0) {
                                         gen_cube.push(pos);
                                     } else {
-                                        return NativePdrOutcome::Fail { depth: k + 1 };
+                                        // Reached initial state at `lvl`; true CEX length from I to Bad is (k - lvl) + 1.
+                                        return NativePdrOutcome::Fail {
+                                            depth: k.saturating_sub(lvl) + 1,
+                                        };
                                     }
                                 }
                                 let mut cl: Vec<SatLit> =
@@ -764,18 +771,41 @@ pub fn run_native_pdr(m: &Module, cfg: &NativePdrConfig) -> Result<(ProveOutcome
             k,
             invariant_clauses,
         } => Ok((ProveOutcome::Proved { k }, Some(invariant_clauses))),
-        NativePdrOutcome::Fail { depth } => Ok((
-            ProveOutcome::Fail {
-                property: canonical
-                    .output_names
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "assertion".into()),
-                step: depth,
-                trace: Vec::new(),
-            },
-            None,
-        )),
+        NativePdrOutcome::Fail { depth } => {
+            // Reconstruct exact failing property name and word-level trace via BMC up to `depth + 1`.
+            if let Ok(crate::bmc::BmcOutcome::Fail {
+                property,
+                step,
+                trace,
+            }) = crate::bmc::run_bmc(
+                m,
+                &crate::bmc::BmcConfig {
+                    depth: depth + 1,
+                    ..Default::default()
+                },
+            ) {
+                return Ok((
+                    ProveOutcome::Fail {
+                        property,
+                        step,
+                        trace,
+                    },
+                    None,
+                ));
+            }
+            Ok((
+                ProveOutcome::Fail {
+                    property: canonical
+                        .output_names
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "assertion".into()),
+                    step: depth,
+                    trace: Vec::new(),
+                },
+                None,
+            ))
+        }
         NativePdrOutcome::Unknown => Ok((
             ProveOutcome::Unknown {
                 max_k: cfg.max_frames,
