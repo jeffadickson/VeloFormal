@@ -64,6 +64,14 @@ use vf_smt::{aiger, btor2, smt2, vcd};
     about = "Native Verilog/SystemVerilog formal verification suite (embedded Slang + RTL IR + SMT/PDR/SBY + Questa-class Formal Apps)"
 )]
 struct Cli {
+    /// Increase diagnostic verbosity on stderr (-v for stage/engine progress, -vv for solver commands & timings)
+    #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+
+    /// Suppress non-error informational notices on stderr
+    #[arg(short = 'q', long = "quiet", global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -135,26 +143,101 @@ impl SourceArgs {
     }
 
     fn compile_raw(&self) -> Result<Module> {
-        compile_to_ir(&self.to_compile_options())
+        let opts = self.to_compile_options();
+        let eff_fe = opts.effective_frontend();
+        let t0 = std::time::Instant::now();
+        vf_ir::log::verbose(
+            "elab",
+            format_args!(
+                "elaborating {} file(s) via {:?}{}",
+                opts.files.len(),
+                eff_fe,
+                opts.top
+                    .as_deref()
+                    .map(|t| format!(" (top={t})"))
+                    .unwrap_or_default()
+            ),
+        );
+        let m = compile_to_ir(&opts)?;
+        if vf_ir::log::is_verbose() {
+            let mut n_assert = 0usize;
+            let mut n_assume = 0usize;
+            let mut n_cover = 0usize;
+            let mut n_live = 0usize;
+            let mut n_fair = 0usize;
+            for p in &m.properties {
+                match p.kind {
+                    vf_ir::PropertyKind::Assert => n_assert += 1,
+                    vf_ir::PropertyKind::Assume => n_assume += 1,
+                    vf_ir::PropertyKind::Cover => n_cover += 1,
+                    vf_ir::PropertyKind::Live => n_live += 1,
+                    vf_ir::PropertyKind::Fair => n_fair += 1,
+                }
+            }
+            vf_ir::log::verbose(
+                "elab",
+                format_args!(
+                    "module `{}`: {} signals, {} FFs, {} comb, {} memories, props=[assert:{}, assume:{}, cover:{}, live:{}, fair:{}] ({:.1} ms)",
+                    m.name,
+                    m.signals.len(),
+                    m.ffs.len(),
+                    m.comb.len(),
+                    m.memories.len(),
+                    n_assert,
+                    n_assume,
+                    n_cover,
+                    n_live,
+                    n_fair,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
+            for p in &m.properties {
+                vf_ir::log::debug(
+                    "prop",
+                    format_args!(
+                        "{:?} `{}`{}",
+                        p.kind,
+                        p.name,
+                        p.source
+                            .as_deref()
+                            .map(|s| format!(" @ {s}"))
+                            .unwrap_or_default()
+                    ),
+                );
+            }
+        }
+        Ok(m)
     }
 
     fn compile_and_prepare(&self) -> Result<Module> {
         let mut m = self.compile_raw()?;
         if self.multiclock || has_multiple_clocks(&m) {
+            let before_ffs = m.ffs.len();
             clk2fflogic(&mut m);
+            vf_ir::log::verbose(
+                "pass",
+                format_args!("clk2fflogic: {} -> {} FFs", before_ffs, m.ffs.len()),
+            );
         } else {
             sync_single_clock_props(&mut m);
         }
         if m.ffs.iter().any(|f| f.async_reset.is_some()) {
+            let arst_cnt = m.ffs.iter().filter(|f| f.async_reset.is_some()).count();
             async2sync(&mut m);
+            vf_ir::log::verbose(
+                "pass",
+                format_args!("async2sync: converted {arst_cnt} async-reset FF(s)"),
+            );
         }
         if !self.abstract_mems.is_empty() {
             let n = abstract_memory(&mut m, &self.abstract_mems);
-            eprintln!("abstracted {n} memory array(s) via 2-slot symbolic forwarding");
+            vf_ir::log::info(format_args!(
+                "abstracted {n} memory array(s) via 2-slot symbolic forwarding"
+            ));
         }
         if !self.abstract_counters.is_empty() {
             let n = abstract_counter(&mut m, &self.abstract_counters);
-            eprintln!("abstracted {n} counter register(s)");
+            vf_ir::log::info(format_args!("abstracted {n} counter register(s)"));
         }
         Ok(m)
     }
@@ -1082,7 +1165,18 @@ fn apply_initial_reset_assumption(
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    match cli.command {
+    vf_ir::log::init_from_cli(cli.verbose, cli.quiet);
+    let total_t0 = std::time::Instant::now();
+    let exit = run_command(cli.command)?;
+    vf_ir::log::verbose(
+        "done",
+        format_args!("finished in {:.1} ms", total_t0.elapsed().as_secs_f64() * 1000.0),
+    );
+    Ok(exit)
+}
+
+fn run_command(command: Commands) -> Result<ExitCode> {
+    match command {
         Commands::Bmc {
             src,
             depth,
@@ -1160,7 +1254,9 @@ fn run() -> Result<ExitCode> {
             }
             for inst in &blackbox {
                 let n = blackbox_instance(&mut module, inst, true);
-                eprintln!("blackboxed `{inst}` ({n} internal drivers abstracted)");
+                vf_ir::log::info(format_args!(
+                    "blackboxed `{inst}` ({n} internal drivers abstracted)"
+                ));
             }
             for cp in &cutpoints {
                 if !apply_cutpoint(&mut module, cp) {
@@ -1168,7 +1264,18 @@ fn run() -> Result<ExitCode> {
                 }
             }
             if coi {
+                let (bf, bc) = (module.ffs.len(), module.comb.len());
                 coi_prune(&mut module);
+                vf_ir::log::verbose(
+                    "pass",
+                    format_args!(
+                        "coi_prune: FFs {} -> {}, comb {} -> {}",
+                        bf,
+                        module.ffs.len(),
+                        bc,
+                        module.comb.len()
+                    ),
+                );
             }
 
             let mut winner_note: Option<String> = None;

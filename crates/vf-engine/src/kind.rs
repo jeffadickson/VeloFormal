@@ -126,8 +126,21 @@ fn run_kinduction_inner(
     let init_sig = m.find_signal("$initstate");
     let mut base_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.max_k);
     let mut ind_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.max_k);
+    vf_ir::log::verbose(
+        "kind",
+        format_args!(
+            "starting k-induction{} on `{}` (max_k={}, asserts={}, ffs={}, solver={})",
+            if unique_states { " --unique" } else { "" },
+            m.name,
+            cfg.max_k,
+            assert_indices.len(),
+            m.ffs.len(),
+            cfg.solver
+        ),
+    );
 
     for k in 0..cfg.max_k {
+        let k_t0 = std::time::Instant::now();
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Ok((ProveOutcome::Unknown { max_k: k }, Vec::new()));
         }
@@ -294,10 +307,24 @@ fn run_kinduction_inner(
                 {
                     return Ok((ProveOutcome::AssumptionsUnsat { step: k }, Vec::new()));
                 }
+                vf_ir::log::verbose(
+                    "kind",
+                    format_args!(
+                        "k={k}: base UNSAT, ind UNSAT -> PROVED ({:.1} ms)",
+                        k_t0.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 // Both base case (0..=k) and inductive step (k) succeeded -> UNBOUNDED PROOF!
                 return Ok((ProveOutcome::Proved { k }, Vec::new()));
             }
             SatResult::Sat => {
+                vf_ir::log::verbose(
+                    "kind",
+                    format_args!(
+                        "k={k}: base UNSAT, ind SAT ({:.1} ms)",
+                        k_t0.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 if k + 1 == cfg.max_k {
                     let mut still_unproved = Vec::new();
                     for (&idx, fail) in assert_indices.iter().zip(ind_fails.iter()) {

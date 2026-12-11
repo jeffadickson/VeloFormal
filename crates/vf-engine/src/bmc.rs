@@ -55,8 +55,20 @@ pub fn run_bmc(m: &Module, cfg: &BmcConfig) -> Result<BmcOutcome> {
     solver.send(&smt2::header(m))?;
     let has_assumes = m.properties.iter().any(|p| p.kind == PropertyKind::Assume);
     let mut step_caches: Vec<smt2::StepCache> = Vec::with_capacity(cfg.depth);
+    vf_ir::log::verbose(
+        "bmc",
+        format_args!(
+            "starting BMC on `{}` (depth={}, skip={}, asserts={}, solver={})",
+            m.name,
+            cfg.depth,
+            cfg.skip,
+            assert_indices.len(),
+            cfg.solver
+        ),
+    );
 
     for t in 0..cfg.depth {
+        let step_t0 = std::time::Instant::now();
         let mut sc = smt2::StepCache::new(t);
         let step_smt = if t == 0 {
             smt2::encode_step_cached(m, t, true, None, &mut sc, None)
@@ -134,10 +146,26 @@ pub fn run_bmc(m: &Module, cfg: &BmcConfig) -> Result<BmcOutcome> {
             }
             SatResult::Unknown => {
                 solver.pop()?;
+                vf_ir::log::verbose(
+                    "bmc",
+                    format_args!(
+                        "step {t}/{}: UNKNOWN ({:.1} ms)",
+                        cfg.depth,
+                        step_t0.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 return Ok(BmcOutcome::Unknown { step: t });
             }
             SatResult::Unsat => {
                 solver.pop()?;
+                vf_ir::log::verbose(
+                    "bmc",
+                    format_args!(
+                        "step {t}/{}: UNSAT ({:.1} ms)",
+                        cfg.depth,
+                        step_t0.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 // Check assumptions at t == 0 and once at the final depth (by monotonicity, SAT at
                 // depth-1 guarantees assumptions were satisfiable on all steps 0..depth without
                 // paying K redundant SAT checks!).

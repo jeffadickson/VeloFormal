@@ -162,9 +162,18 @@ pub fn run_btor_cancellable(
         BtorSolver::Btormc => (BtorSolver::Btormc, "btormc"),
     };
 
-    // Combine all `Assert` properties into a single `bad` node so Pono/AVR (which default to
-    // checking only property index 0) verify ALL assertions soundly rather than only `bad` #0!
+    let btor_t0 = std::time::Instant::now();
     let btor_text = vf_smt::btor2::export_btor2_combined_bad(m);
+    vf_ir::log::verbose(
+        "btor",
+        format_args!(
+            "running `{bin}` ({solver_kind:?}) on `{}` ({} BTOR2 lines, {} bytes, depth={})",
+            m.name,
+            btor_text.lines().count(),
+            btor_text.len(),
+            cfg.depth
+        ),
+    );
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Ok(ProveOutcome::Unknown { max_k: 0 });
     }
@@ -265,6 +274,13 @@ pub fn run_btor_cancellable(
             || lower.contains("verification successful")
             || avr_proved)
     {
+        vf_ir::log::verbose(
+            "btor",
+            format_args!(
+                "`{bin}` ({solver_kind:?}) -> PROVED ({:.1} ms)",
+                btor_t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         return Ok(ProveOutcome::Proved { k: 0 });
     }
 

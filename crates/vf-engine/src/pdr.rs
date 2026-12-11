@@ -1831,11 +1831,25 @@ fn run_pdr_single_inner(
         return Ok(ProveOutcome::Unknown { max_k: 0 });
     }
 
+    let pdr_t0 = std::time::Instant::now();
     let aig = bitblast_to_aig(m)?;
     if cfg.strategy == PdrStrategy::Interpolation && aig.latches.is_empty() {
         return Ok(ProveOutcome::Unknown { max_k: 0 });
     }
     let bytes = aig.to_binary_aig();
+    vf_ir::log::verbose(
+        "pdr",
+        format_args!(
+            "AIGER bit-blasted `{}` ({:?}): {} inputs, {} latches, {} outputs ({} bytes, {:.1} ms)",
+            m.name,
+            cfg.strategy,
+            aig.num_inputs,
+            aig.latches.len(),
+            aig.bad_outputs.len(),
+            bytes.len(),
+            pdr_t0.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
 
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Ok(ProveOutcome::Unknown { max_k: 0 });
@@ -1872,6 +1886,10 @@ fn run_pdr_single_inner(
         }
     };
     let abc_cmd = format!("read_aiger \"{}\"; {engine_script}", aig_path.display());
+    vf_ir::log::debug(
+        "pdr",
+        format_args!("running `{} -c '{}'`", cfg.abc_bin, abc_cmd),
+    );
 
     let mut child = match Command::new(&cfg.abc_bin)
         .args(["-c", &abc_cmd])
@@ -1924,6 +1942,14 @@ fn run_pdr_single_inner(
     let combined = format!("{stdout_buf}\n{stderr_buf}");
 
     if combined.contains("Property proved.") {
+        vf_ir::log::verbose(
+            "pdr",
+            format_args!(
+                "ABC {:?} -> PROVED ({:.1} ms)",
+                cfg.strategy,
+                pdr_t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         return Ok(ProveOutcome::Proved { k: 0 });
     }
 

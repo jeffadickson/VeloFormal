@@ -376,6 +376,18 @@ pub fn parse_sby_tasks(path: &Path) -> Result<Vec<SbyTaskConfig>> {
 }
 
 pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTaskResult> {
+    let task_t0 = std::time::Instant::now();
+    vf_ir::log::verbose(
+        "sby",
+        format_args!(
+            "[{}] starting task (mode={:?}, depth={}, engines={:?}, files={})",
+            cfg.name,
+            cfg.mode,
+            cfg.depth,
+            cfg.engines,
+            cfg.compile.files.len()
+        ),
+    );
     let mut compile = cfg.compile.clone();
 
     // Materialize `[file <name>]` inline files into a temp or workdir folder.
@@ -607,6 +619,16 @@ pub fn run_sby_task(cfg: &SbyTaskConfig, workdir: Option<&Path>) -> Result<SbyTa
     }
 
     let expected_ok = cfg.expect.contains(&status);
+    vf_ir::log::verbose(
+        "sby",
+        format_args!(
+            "[{}] finished: {} — {} ({:.1} ms)",
+            cfg.name,
+            status,
+            detail,
+            task_t0.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     Ok(SbyTaskResult {
         task: cfg.name.clone(),
         status,

@@ -1,4 +1,5 @@
 pub mod fmt;
+pub mod log;
 pub mod opt;
 pub mod passes;
 

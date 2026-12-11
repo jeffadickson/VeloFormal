@@ -182,6 +182,10 @@ impl SmtSolver {
             cmd.args(["-in", "-smt2"]);
             true
         };
+        vf_ir::log::debug(
+            "smt",
+            format_args!("spawn solver `{resolved_bin}` (requested `{solver_bin}`)"),
+        );
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -242,21 +246,44 @@ impl SmtSolver {
     }
 
     pub fn check_sat(&mut self) -> Result<SatResult> {
+        let t0 = if vf_ir::log::is_debug() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         // On large quantifier-free BV/ABV formulas (>= 64 KB), Z3's `or-else qfbv smt` tactic
         // enables full preprocessing (`solve-eqs` + `qfbv`), avoiding multi-minute stalls on deep
         // FIFO/UART unrollings, while keeping quantified `ALL` formulas on plain `(check-sat)`.
-        if self.is_z3 && !self.is_quantified && self.bytes_sent >= 65_536 {
+        let used_tactic = self.is_z3 && !self.is_quantified && self.bytes_sent >= 65_536;
+        if used_tactic {
             self.send("(check-sat-using (or-else qfbv smt))\n")?;
         } else {
             self.send("(check-sat)\n")?;
         }
         let line = self.read_nonempty_line()?;
-        match line.trim() {
-            "sat" => Ok(SatResult::Sat),
-            "unsat" => Ok(SatResult::Unsat),
-            "unknown" => Ok(SatResult::Unknown),
+        let res = match line.trim() {
+            "sat" => SatResult::Sat,
+            "unsat" => SatResult::Unsat,
+            "unknown" => SatResult::Unknown,
             other => bail!("unexpected solver response to (check-sat): {other}"),
+        };
+        if let Some(start) = t0 {
+            vf_ir::log::debug(
+                "smt",
+                format_args!(
+                    "{} -> {:?} ({:.1} ms, {} KB sent)",
+                    if used_tactic {
+                        "check-sat-using(qfbv|smt)"
+                    } else {
+                        "check-sat"
+                    },
+                    res,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    self.bytes_sent / 1024
+                ),
+            );
         }
+        Ok(res)
     }
 
     /// Incremental assumption-based satisfiability check (preserves learned clauses across queries).

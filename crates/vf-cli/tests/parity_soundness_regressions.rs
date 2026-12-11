@@ -366,3 +366,70 @@ fn connectivity_cond_precedence_and_aiger_comb_mem() {
         "expected AIGER/PDR to PROVE comb_mem_writes roundtrip, got {pdr_res:?}"
     );
 }
+
+#[test]
+fn cli_verbose_debug_quiet_and_json_cleanliness() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_veloformal");
+    let sv = write_temp_sv(
+        "verbose_demo",
+        r#"
+module verbose_demo(input logic clk, input logic rst);
+    logic [3:0] cnt = 4'd0;
+    always_ff @(posedge clk) begin
+        if (rst) cnt <= 4'd0;
+        else if (cnt < 4'd5) cnt <= cnt + 4'd1;
+    end
+    always_comb assert (cnt <= 4'd5);
+endmodule
+"#,
+    );
+
+    // 1. `-v` emits timestamped [elab], [kind], [done] progress to stderr while stdout stays clean.
+    let out_v = Command::new(bin)
+        .args(["prove", "-v", "--engine", "kind", sv.to_str().unwrap()])
+        .output()
+        .expect("run -v");
+    assert!(out_v.status.success());
+    let stdout_v = String::from_utf8_lossy(&out_v.stdout);
+    let stderr_v = String::from_utf8_lossy(&out_v.stderr);
+    assert!(stdout_v.contains("PROVED"), "stdout={stdout_v}");
+    assert!(stderr_v.contains("[elab]"), "stderr={stderr_v}");
+    assert!(stderr_v.contains("[kind]"), "stderr={stderr_v}");
+    assert!(stderr_v.contains("[done]"), "stderr={stderr_v}");
+
+    // 2. `-vv` emits [smt] solver diagnostics to stderr and keeps `--format json` stdout valid JSON!
+    let out_vv = Command::new(bin)
+        .args(["-vv", "inspect", "--format", "json", sv.to_str().unwrap()])
+        .output()
+        .expect("run -vv inspect");
+    assert!(out_vv.status.success());
+    let stdout_vv = String::from_utf8_lossy(&out_vv.stdout);
+    let stderr_vv = String::from_utf8_lossy(&out_vv.stderr);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_vv).expect("stdout must remain valid JSON under -vv");
+    assert_eq!(parsed["module_name"], "verbose_demo");
+    assert!(stderr_vv.contains("[elab]"), "stderr={stderr_vv}");
+    assert!(stderr_vv.contains("[prop]"), "stderr={stderr_vv}");
+
+    // 3. `VF_VERBOSE=1` works via environment variable; `-q` keeps stderr silent.
+    let out_env = Command::new(bin)
+        .env("VF_VERBOSE", "1")
+        .args(["bmc", "--depth", "3", sv.to_str().unwrap()])
+        .output()
+        .expect("run VF_VERBOSE=1");
+    assert!(out_env.status.success());
+    let stderr_env = String::from_utf8_lossy(&out_env.stderr);
+    assert!(stderr_env.contains("[bmc]"), "stderr={stderr_env}");
+
+    let out_q = Command::new(bin)
+        .env("VF_VERBOSE", "1")
+        .args(["-q", "bmc", "--depth", "3", sv.to_str().unwrap()])
+        .output()
+        .expect("run -q");
+    assert!(out_q.status.success());
+    let stderr_q = String::from_utf8_lossy(&out_q.stderr);
+    assert!(stderr_q.trim().is_empty(), "expected silent stderr under -q, got: {stderr_q}");
+
+    let _ = fs::remove_file(&sv);
+}
